@@ -1,0 +1,437 @@
+# VLC Tracker → Tauri — plan migracji (parytet)
+
+> **Brief od użytkownika (2026-12-01):** przepisujemy VLC Trackera z C#/.NET na **Rust + Tauri 2**
+> z frontendem w Vue. Prace idą na gałęzi **`refactor/tauri`**, która na czas refaktoru jest
+> „główną” gałęzią. **Najpierw odtwarzamy w Tauri to, co działa dziś** — z opcją poprawienia znanych
+> błędów po drodze (np. wiele instancji). Dopiero po osiągnięciu parytetu mergujemy na `main`
+> i zaczynamy nowe funkcje (pełne menu w trayu, UI à la Last.fm). Użytkownik zna podstawy Rusta
+> sprzed kilku lat — **traktujemy go jak nowicjusza** (patrz §0.3).
+
+**Wartość po zakończeniu planu:** ta sama aplikacja co dziś (te same scrobble, ta sama baza,
+te same ustawienia), ale jako natywna aplikacja desktopowa: ikona w trayu z tooltipem pokazującym
+status, okno z dzisiejszymi statystykami, brak serwera HTTP, instalator kilka–kilkanaście MB
+zamiast 105 MB, jedna instancja naraz, czas oglądania zapisywany także przy wyjściu z aplikacji.
+
+**Poza zakresem tego planu** (osobny plan po merge'u na `main`): pełne menu kontekstowe traya
+(wstrzymaj śledzenie, start z Windows jako przełącznik, ustawienia), UI statystyk à la Last.fm
+(top serie, heatmapa, wykresy), edycja ustawień w UI, grupowanie po serii/anime, **wdrożenie
+obsługi mpv** (w tym planie jest tylko jej analiza — F2.5).
+
+---
+
+## 0. Kontekst
+
+### 0.1 Co dziś działa (= definicja parytetu)
+
+Szczegóły mechanizmów: [`.claude/docs/architectural_patterns.md`](../docs/architectural_patterns.md).
+
+| # | Funkcja dziś (C#) | W Tauri |
+|---|---|---|
+| P1 | Polling VLC `status.json` co 1 s, Basic auth z `vlcPassword` | 1:1 |
+| P2 | Maszyna stanów scrobblowania (mediana 7 próbek, próg `percentageRequiredToScrobble`, cofanie, zapis dwufazowy) | 1:1, jako czysta funkcja z testami |
+| P3 | Zapis do SQLite (`Scrobbles`), ta sama baza (`dbPath`) | ta sama baza, ten sam schemat, ten sam format danych |
+| P4 | `settings.json` w `%LOCALAPPDATA%\VlcTracker\`, tworzony z domyślnymi | ten sam plik i klucze (`serverPort` ignorowany, zachowany) |
+| P5 | `GET /` — status (komunikat, bieżący scrobble, postęp) | tooltip ikony w trayu + karta statusu w oknie |
+| P6 | `GET /scrobbles` z filtrami | widok „Historia” w oknie |
+| P7 | `GET /scrobbles/filenames` z filtrami | widok „Pliki” (zgrupowane) |
+| P8 | `GET /scrobbles/total-time` z filtrami | podsumowanie czasu nad widokami |
+| P9 | `POST /scrobbles/import/csv` | przycisk „Importuj CSV” (systemowe okno wyboru pliku) |
+| P10 | Filtry: regex po nazwie pliku, od/do daty, „bez importowanych” | ten sam formularz filtrów dla P6–P8 |
+| P11 | Logi (konsola, poziom z `logLevel`) | **plik** logów + konsola w dev |
+| P12 | Instalator + autostart (HKCU Run) + skróty | instalator NSIS z Tauri + plugin autostart |
+
+### 0.2 Fakty o danych (sprawdzone na kopii bazy 2026-12-01)
+
+- Prawdziwa baza: `G:\MyStuff\VlcTracker\tracker.db` (wskazana przez `dbPath`), **4010 scrobbli**,
+  od 2025-09-21. Aktualnie zapisywana przez działającą wersję C#. **Nie wolno do niej pisać
+  w trakcie developmentu** — patrz D6.
+- Tabela `"Scrobbles"` (bez schematu — SQLite ignoruje `tracker` z konfiguracji EF):
+  `Id TEXT PK` (GUID wielkimi literami, 36 znaków), `CreatedAt TEXT NOT NULL` (UTC),
+  `Date TEXT NULL` (czas lokalny), `FileName TEXT NOT NULL`, `InRepeat INTEGER`,
+  `ScrobbleDuration REAL NULL`, `Title TEXT NULL`, `VideoDuration REAL NULL`;
+  indeksy `IX_Scrobbles_FileName`, `IX_Scrobbles_Title`.
+- Daty jako tekst w formacie EF: `2026-12-01 13:15:01.1925713` (do 7 cyfr ułamka, końcowe zera
+  obcięte).
+- Tabele EF: `__EFMigrationsHistory` (7 migracji), `__EFMigrationsLock`.
+- 407 scrobbli bez `Date` (import/`saveDate:false`), 277 bez `ScrobbleDuration`.
+- **79 scrobbli z `FileName = "H:\"`** (mają `Title`) — VLC odtwarzający coś z katalogu głównego
+  dysku/płyty zwraca jako `filename` sam dysk. Patrz B5. Według użytkownika powstały przy
+  słuchaniu całego albumu przez VLC „Otwórz folder” (zamiast „Otwórz plik”); dysk `H:` w systemie
+  nie istnieje — VLC raportuje jakąś wirtualną ścieżkę.
+- Treści: głównie openingi/endingi anime (`0377. Witch Hat Atelier OP1.mkv`, ~90 s) — istotne dla
+  przyszłego UI, nie dla parytetu.
+
+### 0.3 Praca z nowicjuszem w Rust — zasady dla wykonawców
+
+- **Prosty, „nudny” Rust ponad sprytny.** Własne typy błędów przez `thiserror`, `?` do propagacji,
+  `Arc<Mutex<…>>` zamiast wymyślnych struktur współbieżnych, żadnych własnych makr, żadnych jawnych
+  lifetime'ów tam, gdzie da się sklonować `String`. `unwrap()`/`expect()` tylko w testach i tam,
+  gdzie błąd jest naprawdę niemożliwy — z komentarzem dlaczego.
+- **Mało zależności, każda nazwana w raporcie z uzasadnieniem.**
+- **Każdy raport fazy kończy się sekcją „Nowe w Rust”** — 3–6 punktów: jakie pojęcia pojawiły się
+  w tej fazie (np. `Result` i `?`, `serde` derive, `Arc<Mutex<T>>`, `async`/`tokio::select!`,
+  trait jako punkt testowalności) i w którym pliku zobaczyć przykład.
+- Kod komentuje *dlaczego*, ale w miejscach typowo „rustowych” (ownership przy przekazaniu do
+  taska, `move` w closure, `Send + 'static`) krótki komentarz *co* jest dozwolony.
+- Te zasady trafiają też do `CLAUDE.md` (F0) — obowiązują po zakończeniu planu.
+
+---
+
+## 1. Decyzje
+
+| # | Decyzja | Uzasadnienie |
+|---|---|---|
+| D1 | **Gałąź `refactor/tauri`** z `main` jako gałąź integracyjna. Fazy commitowane na niej (jeden commit na fazę, za zgodą użytkownika — skill `plan-execution`). Na `main` w tym czasie trafiają tylko pilne poprawki wersji C#. Merge `refactor/tauri` → `main` dopiero po F5. | Wymóg użytkownika. |
+| D2 | **Układ repo: aplikacja Tauri w korzeniu repo** (`package.json`, `src/` = Vue, `src-tauri/` = Rust — standardowy układ `create-tauri-app`). `VlcTracker.Service/` zostaje nietknięte jako **implementacja referencyjna** do F5, gdzie jest usuwane. | Standardowy układ = najmniej konfiguracji i najlepsza dokumentacja dla nowicjusza; stary kod pod ręką do porównań. |
+| D3 | **Frontend: Vue 3 + TypeScript + Vite + Tailwind + shadcn-vue + Zod + ESLint `@antfu/eslint-config`, pnpm** — konwencje jak w `harmonify-frontend`. | Stack, który użytkownik zna; agent `vue-code-reviewer` da się przenieść. |
+| D4 | **Kontrakt Rust ↔ Vue: komendy Tauri (`invoke`) + zdarzenia (`emit`)**. Typy po stronie TS to **schematy Zod** walidujące odpowiedź `invoke` (zasada harmonify: dane z granicy runtime są parsowane, nie castowane). Serde z `#[serde(rename_all = "camelCase")]`. Generatory typów (tauri-specta) — **nie**, na razie. | Zero magii dla nowicjusza; jedno źródło walidacji. Do rozważenia ponownie, gdy liczba komend urośnie. |
+| D5 | **SQLite przez `rusqlite`** (feature `bundled`, `functions`) — synchroniczne, jedno `Connection` w `Mutex`, wołane z `tauri::async_runtime::spawn_blocking` tam, gdzie potrzeba. Migracje jako ręczna tabela wersji (`PRAGMA user_version`). **Nie** `sqlx` (makra wymagające bazy przy kompilacji, async — za dużo naraz). REGEXP rejestrowany jako funkcja SQL z crate'a `regex`. **Uwaga:** składnia `regex` nie ma lookaround ani backreference (.NET ma) — wzorzec filtra działający w C# może tu zwrócić błąd; to nie bug, komunikat błędu ma to mówić. | Najprostszy model mentalny; przy tej skali (tysiące wierszy) wydajność bez znaczenia. |
+| D6 | **Ta sama baza i ten sam schemat — bez żadnej zmiany schematu w tym planie.** Rust pisze `Id` jako GUID wielkimi literami, daty w formacie EF (`YYYY-MM-DD HH:MM:SS.fffffff` — 7 cyfr ułamka; chrono obsługuje gotowe `%.3f/%.6f/%.9f`, więc 7 cyfr składamy ręcznie: `nanos / 100` z dopełnieniem zerami — test), `Date` lokalnie, `CreatedAt` w UTC. Tabel EF nie dotykamy. Dzięki temu można wrócić do wersji C# na **przejętej bazie EF** (rollback). Wersja schematu Tauri startuje od `user_version = 1` = „schemat EF z 7 migracjami”; baza bez tabeli `Scrobbles` jest tworzona tym samym DDL — **taka nowa baza nie ma `__EFMigrationsHistory`, więc wersja C# jej nie otworzy** (to akceptowalne: dotyczy tylko baz dev/testowych). | Bezpieczny rollback, możliwy test równoległy (F5), zero migracji danych. |
+| D7 | **Izolacja dev:** buildy debug (`cfg!(debug_assertions)`) używają katalogu `%LOCALAPPDATA%\VlcTracker-dev\` (własne `settings.json` i `tracker.db`). Release używa `%LOCALAPPDATA%\VlcTracker\` jak dziś. | Development nie może dotknąć prawdziwej historii (`dbPath` → G:). |
+| D8 | **`settings.json`: ten sam plik, te same klucze camelCase, te same domyślne.** `logLevel` przyjmuje nazwy z .NET (`trace`, `debug`, `information`, `warning`, `error`, `critical`, `none`) i mapuje je na `log::LevelFilter`. Nieznane klucze (np. `serverPort`) są ignorowane i **nie są kasowane** z pliku. Błędny JSON → domyślne + wpis w logu **i** komunikat w statusie (dziś ginie w niewidocznej konsoli). Odczyt raz przy starcie, jak dziś. | Parytet + podgląd błędów. |
+| D9 | **Logi: `tauri-plugin-log`** — plik w `<katalog danych>\logs\`, rotacja wg rozmiaru, konsola stdout w dev. | Dziś logi z zainstalowanej wersji nigdzie nie trafiają. |
+| D10 | **Wersja: `src-tauri/Cargo.toml` jest źródłem prawdy** (`tauri.conf.json` bez pola `version` → Tauri bierze ją z Cargo). `package.json` ma `"private": true` bez znaczącej wersji. Pierwsza wersja Tauri: **decyzja przy wydaniu** (propozycja `v1.0.0` jako granica przepisania). | Jedno miejsce, jak dziś `.csproj`. |
+| D11 | **Identyfikator aplikacji `me.skic.vlctracker`**, `productName` `VLC Tracker`, nazwa exe `vlc-tracker`. Ikona z `VlcTracker.Service/Assets/logo.ico` przez `pnpm tauri icon`. | `skic.me` jest już w `.iss` jako URL wydawcy. |
+| D12 | **Przejście z wersji Inno → NSIS: ręczne** — przed instalacją nowej wersji odinstalować starą (jej deinstalator usuwa wpis `VlcTracker` z `HKCU\…\Run`). Punkt na checkliście wydania + instrukcja w CHANGELOG. Nowa wersja na starcie **wykrywa** działającą starą (proces `VlcTracker.exe`) i pokazuje ostrzeżenie w statusie. | Jedyny użytkownik to autor; automatyczna deinstalacja przez hooki NSIS to sporo kruchej pracy dla jednorazowego zdarzenia. |
+
+### 1.1 Poprawki znanych błędów włączone do parytetu
+
+| # | Błąd dziś | Poprawka | Faza |
+|---|---|---|---|
+| B1 | Brak ochrony przed wieloma instancjami (autostart + skrót + „uruchom po instalacji” → dwa pollery, zdublowane scrobble) | `tauri-plugin-single-instance`: druga instancja pokazuje okno pierwszej i kończy się | F0 |
+| B2 | Przy zamknięciu aplikacji `ScrobbleDuration` bieżącego scrobbla nie jest zapisywany | (a) pętla pollingu reaguje na sygnał zamknięcia (`tokio::select!`) i robi flush przed wyjściem — pokrywa „Zakończ” z traya; (b) **decyzja użytkownika (2026-12-01): tak** — po zapisaniu scrobbla dodatkowo zapisywać `ScrobbleDuration` co 20 s — pokrywa też wylogowanie/zamknięcie Windows, crash i zabicie procesu (dla aplikacji z autostartu to najczęstszy koniec). Czy Tauri dostarcza `ExitRequested` przy końcu sesji Windows — **sprawdzić w F2, nie zakładać** | F2 |
+| B3 | Logi tylko na niewidoczną konsolę | D9 | F1 |
+| B4 | `VlcStatus.State` jako surowy string (`// TODO [MS]: Enum`) | enum `PlaybackState { Playing, Paused, Stopped }` z serde, nieznane → `Stopped` + log | F2 |
+| B5 | **Analiza przy poprawce (decyzja użytkownika 2026-12-01).** Tożsamość scrobbla = sama nazwa pliku, więc przy `FileName = "H:\"` (VLC „Otwórz folder” z albumem — patrz §0.2) kolejne utwory nie są rozróżniane: „nowy plik” nie jest wykrywany, nowy scrobble powstaje tylko przez gałąź „cofnięcie”, a gdy poprzedni utwór nie był zapisany — nowy utwór liczy się pod tytułem starego. **Pierwszy krok poprawki:** odtworzyć album przez „Otwórz folder” i zapisać kilka odpowiedzi `status.json` (przy zmianie utworu), żeby zobaczyć, co VLC naprawdę raportuje (`filename`, `title`, `currentplid`, inne pola `meta`). Dopiero na tej podstawie wybór klucza tożsamości: B `(FileName, Title)`, C `currentplid` albo inny. Do tego czasu port silnika zachowuje zachowanie 1:1, a test w F2 dokumentuje obecny błąd. Schemat i stare dane bez zmian. | F2 (analiza + poprawka po porcie 1:1) |
+| B6 | Notatka użytkownika „InRepeat nie do końca działa?” i „nie działa dla plików krótszych niż 7 s” | **Nie naprawiamy w parytecie** — test w F2 dokumentuje obecne zachowanie, poprawka jako osobne zadanie po merge'u | — |
+
+---
+
+## 2. Docelowa struktura
+
+```
+vlc-scrobbler/
+├── package.json, pnpm-lock.yaml, vite.config.ts, tsconfig*.json, eslint.config.js, components.json
+├── index.html
+├── src/                              ← Vue
+│   ├── main.ts, App.vue
+│   ├── lib/                          ← utils (cn), formatowanie czasu
+│   ├── types/                        ← schematy Zod kontraktu z Rustem (status, scrobble, filtry…)
+│   ├── services/tauri.ts             ← jedyne miejsce wołające invoke/listen; parsuje Zodem
+│   ├── stores/                       ← Pinia: status (zdarzenia), stats (dane + filtry)
+│   ├── components/ui/                ← shadcn-vue (generowane)
+│   └── pages/main/                   ← jedno okno parytetu: StatusCard, Filters, HistoryTable, FilesTable, TotalTime, CsvImport
+├── src-tauri/
+│   ├── Cargo.toml, tauri.conf.json, build.rs, capabilities/default.json, icons/
+│   └── src/
+│       ├── main.rs                   ← tylko vlc_tracker_lib::run()
+│       ├── lib.rs                    ← Builder: pluginy, stan, setup, komendy, RunEvent
+│       ├── paths.rs                  ← katalog danych (D7)
+│       ├── settings.rs               ← D8
+│       ├── error.rs                  ← AppError (thiserror) + Serialize dla komend
+│       ├── db/
+│       │   ├── mod.rs                ← otwarcie, REGEXP, migracje (D5/D6)
+│       │   ├── scrobbles.rs          ← insert/update/listy/agregaty
+│       │   ├── filters.rs            ← Filters → fragment WHERE + parametry
+│       │   └── csv_import.rs
+│       ├── vlc/
+│       │   ├── models.rs             ← VlcStatus (serde)
+│       │   └── client.rs             ← reqwest, Basic auth, mapowanie błędów na VlcPoll
+│       ├── scrobbler/
+│       │   ├── engine.rs             ← CZYSTA maszyna stanów + testy
+│       │   └── service.rs            ← pętla tokio: poll → engine → efekty (DB, status)
+│       ├── status.rs                 ← StatusState (Arc<Mutex<Status>>) + emit "status-changed"
+│       ├── commands.rs               ← #[tauri::command] dla UI
+│       └── tray.rs                   ← ikona, tooltip, menu (Pokaż / Zakończ)
+├── VlcTracker.Service/               ← referencja C#, usuwana w F5
+└── .claude/
+```
+
+---
+
+## 3. Fazy
+
+Kolejność ścisła: F0 → F1 → F2 → F2.5 (analiza mpv) → F3 → F4 → F5. F1 i część F3 (frontend) mogłyby iść równolegle,
+ale przy nowicjuszu w Rust wolimy krótkie, czytelne kroki jeden po drugim.
+
+### F0 — Szkielet i narzędzia
+
+**Cel:** pusta aplikacja Tauri uruchamia się z `pnpm tauri dev`, ma ikonę w trayu z „Zakończ”,
+jest tylko jedna instancja; repo i dokumentacja Claude wiedzą o dwóch stackach.
+
+1. **Wymagania:** Visual Studio Build Tools 2022 z narzędziami MSVC C++ i Windows SDK 10.0.22621 —
+   **już zainstalowane** (sprawdzone `vswhere`, 2026-12-01). WebView2 jest w Windows 11. Do
+   doinstalowania tylko `rustup` — przez Scoop (`scoop install rustup`), którym użytkownik zarządza
+   już innymi narzędziami. Weryfikacja: `rustup show` pokazuje host `x86_64-pc-windows-msvc` i
+   toolchain `stable-x86_64-pc-windows-msvc` jako domyślny; `cargo --version` działa.
+2. `pnpm create tauri-app` (Vue + TS, pnpm) do katalogu tymczasowego, przeniesienie do korzenia
+   repo (nie nadpisuje `VlcTracker.Service/`, `.claude/`, `CLAUDE.md`). Ustawienia z D10/D11 w
+   `tauri.conf.json` i `Cargo.toml` (`[lib] name = "vlc_tracker_lib"`).
+3. Frontend jak harmonify: Tailwind, shadcn-vue (`pnpm dlx shadcn-vue@latest init`), Zod, Pinia,
+   `@antfu/eslint-config`; skrypty `lint`, `lint:fix`, `type-check`, `test:unit` (Vitest).
+4. Rust: `rustfmt.toml` (domyślne), `cargo clippy` bez ostrzeżeń jako standard.
+5. `tauri-plugin-single-instance` (B1) — rejestrowany **jako pierwszy** plugin; callback pokazuje
+   i fokusuje główne okno.
+6. Tray (`tray.rs`): ikona aplikacji, tooltip „VLC Tracker”, menu: „Pokaż okno”, „Zakończ”.
+   Zamknięcie okna (X) **chowa je do traya** (`WindowEvent::CloseRequested` → `prevent_close` + `hide`);
+   wyjście tylko z menu traya. Okno startuje ukryte (`"visible": false`) — jak dziś aplikacja bez UI.
+7. `.gitignore`: `node_modules/`, `dist/`, `src-tauri/target/`, `src-tauri/gen/`.
+8. Dokumentacja Claude na okres przejściowy:
+   - `CLAUDE.md` — sekcja „Refactor in progress” (dwa stacki, gdzie co jest, który jest
+     referencją), komendy Tauri, sekcja „Working with the user” (zasady z §0.3);
+   - `implementer.md` — wiersze tabeli dla `src-tauri/` (`cargo fmt`, `cargo clippy -- -D warnings`,
+     `cargo test`) i frontendu (`pnpm lint:fix`, `pnpm type-check`, `pnpm vitest run`), oraz wymóg
+     sekcji „Nowe w Rust” w raporcie;
+   - nowy agent `vue-code-reviewer` — przeniesiony z harmonify, odwołujący się do docs tego repo;
+   - `csharp-code-reviewer` → zastąpiony przez `rust-code-reviewer` (ta sama struktura; sekcje A–E
+     przepisane: ownership/klonowanie, `unwrap` w kodzie produkcyjnym, blokowanie w async,
+     trzymanie `MutexGuard` przez `.await`, zgodność kontraktu serde ↔ Zod);
+   - `plan-execution` — trzy zakresy: Rust / Vue / C#-referencja.
+
+**Kryterium odbioru:** `pnpm tauri dev` → ikona w trayu, „Pokaż okno” pokazuje okno, X chowa,
+„Zakończ” zamyka; drugie uruchomienie nie tworzy drugiej ikony. `cargo clippy -- -D warnings`,
+`pnpm lint`, `pnpm type-check` przechodzą.
+
+**Nowe w Rust (oczekiwane):** struktura crate'a (`main.rs` vs `lib.rs`), `Builder` i closure'y,
+`Result` z `setup`.
+
+### F1 — Ustawienia, ścieżki, logi, baza
+
+**Cel:** Rust czyta te same ustawienia i tę samą bazę co wersja C#, z pełnym pokryciem zapytań testami.
+
+1. `paths.rs` — `data_dir()` wg D7; tworzy katalog, jeśli nie istnieje. **Zmienna środowiskowa
+   `VLC_TRACKER_DATA_DIR`** (jeśli ustawiona) nadpisuje katalog w każdym buildzie — potrzebna do
+   testu równoległego w F5 (build release obok działającej wersji C#).
+2. `settings.rs` — `struct Settings` (serde, camelCase, `#[serde(default)]` na każdym polu)
+   z domyślnymi jak w `Models/Settings.cs` (`percentageRequiredToScrobble` 0.7,
+   `vlcPassword` "password", `saveDate` true, `vlcPort` "9080", `logLevel` warning, `dbPath` None).
+   Brak pliku → zapis domyślnych (camelCase, jak C#). Błędny JSON → domyślne + `SettingsWarning`
+   przekazywany do statusu (D8). Mapowanie `logLevel` (D8). `vlcPort` jako string w JSON (zgodność),
+   walidowany do `u16` przy użyciu.
+3. `tauri-plugin-log` (D9) — poziom z ustawień; ustawienia czytane **przed** zbudowaniem pluginu.
+4. `error.rs` — `AppError` (`thiserror`): `Db`, `Io`, `Json`, `Csv`, `Regex`, `Vlc`; `impl Serialize`
+   (komunikat jako string) — wymagane, żeby komenda Tauri mogła zwrócić `Result<T, AppError>`.
+5. `db/mod.rs`:
+   - otwarcie pliku z `settings.db_path` albo `data_dir()/tracker.db`;
+   - rejestracja funkcji `regexp(pattern, text)` (crate `regex`, cache skompilowanego wzorca
+     przez `rusqlite` aux data albo prosty `HashMap` — wybór wykonawcy, z uzasadnieniem);
+   - migracja wg D6: jeśli `user_version == 0` i tabela `Scrobbles` istnieje → ustaw 1; jeśli nie
+     istnieje → `CREATE TABLE` + indeksy dokładnie jak w §0.2, ustaw 1;
+   - `PRAGMA journal_mode = WAL`? **Nie** — wersja C# go nie używa, a D6 wymaga, żeby rollback
+     działał bez niespodzianek.
+6. `db/filters.rs` — `struct Filters { file_name_regex, from_date, to_date, exclude_imported }`
+   (wszystkie `Option`), zamiana na `WHERE` + parametry; **semantyka 1:1 z `GetFilteredQuery`**
+   (exclude_imported: `Date IS NOT NULL AND ScrobbleDuration IS NOT NULL AND ScrobbleDuration != 0`).
+   Daty filtrów przychodzą z UI jako lokalne `NaiveDateTime` i porównywane z kolumną `Date`
+   tekstowo — format musi być identyczny (test na granicy dnia).
+7. `db/scrobbles.rs` — typy `Scrobble` (wiersz), `ScrobbleModel`, `GroupedByFile`, `TotalTime`
+   (serde camelCase, pola jak `Models/Api/*.cs`) i funkcje:
+   `insert`, `update_scrobble_duration`, `list(filters)` (malejąco po `Date`),
+   `group_by_file(filters)` (śr. `VideoDuration` z pominięciem 0, suma `ScrobbleDuration ?? VideoDuration ?? 0`,
+   `RepeatCount`, `Count`; malejąco po `Count`), `total_time(filters)`.
+8. `db/csv_import.rs` — crate `csv`, nagłówki `FileName,Count,Title,VideoDuration,Date`
+   (tolerancyjnie jak C#: brakujące kolumny → `None`), każdy wiersz rozwinięty `Count` razy,
+   **jedna transakcja**; zwraca liczbę dodanych.
+9. Testy (`cargo test`, baza w pamięci):
+   - każde zapytanie z każdym filtrem osobno i łącznie;
+   - zapis → odczyt formatu daty i GUID zgodny z §0.2;
+   - adopcja bazy EF: test tworzy schemat EF (DDL z §0.2 + tabele `__EF…`) i sprawdza, że migracja
+     go nie zmienia;
+   - CSV: plik z brakującymi kolumnami, `Count = 0`, pusty plik.
+10. **Test ręczny — metoda porównania z C# (obowiązuje też w F3):** zainstalowana wersja C# działa
+    (`VlcTracker.Exe`, API na `localhost:9518`) i trzyma port oraz jedyny `settings.json`, więc
+    **nie uruchamiamy drugiej instancji C#**. Zamiast tego:
+    1. skopiować `G:\MyStuff\VlcTracker\tracker.db` do katalogu tymczasowego;
+    2. **od razu** pobrać z działającej wersji (tylko GET, tylko odczyt) `/scrobbles/filenames`
+       i `/scrobbles/total-time` — bez filtrów i z każdym filtrem z osobna (regex, od/do, `excludeImported=true`);
+    3. uruchomić build dev z `dbPath` w ustawieniach dev wskazującym na kopię i porównać wyniki
+       (skrypt w scratchpadzie, nie w repo). Jedyna dopuszczalna różnica: scrobble dopisany między
+       kopią a zapytaniem.
+
+**Nowe w Rust (oczekiwane):** `serde` derive i atrybuty, `Option`/`#[serde(default)]`, `?` i własny
+typ błędu, `impl From<…>` przez `#[from]`, moduły i widoczność `pub`, testy `#[cfg(test)]`.
+
+### F2 — Silnik scrobblowania
+
+**Cel:** aplikacja scrobbluje dokładnie jak wersja C# (z poprawkami B2, B4, a na końcu fazy — B5 po analizie).
+
+**B5:** port silnika najpierw 1:1; poprawka B5 dopiero po nim, zaczynając od analizy z §1.1 (wymaga udziału użytkownika — odtworzenie albumu przez „Otwórz folder”).
+
+1. `vlc/models.rs` — `VlcStatus { position: f64, repeat: bool, state: PlaybackState, information: Option<…> }`;
+   `meta.filename`, `meta.title: Option<String>`. Brak `information` (VLC otwarty, nic nie gra)
+   modelujemy jawnie jako `None`, a nie jako błąd deserializacji (dziś: `JsonException`).
+2. `vlc/client.rs` — jeden `reqwest::Client` na cały czas życia (timeout ~2 s), Basic auth z pustym
+   użytkownikiem. Wynik jako enum `VlcPoll { Status(VlcStatus), NothingPlaying, Unauthorized, Unreachable, Malformed(String) }`.
+3. `scrobbler/engine.rs` — **czysta** maszyna stanów, bez I/O, bez zegara systemowego:
+   - `struct EngineState` (bieżący scrobble, `current_duration`, `last_position`, kolejka 7 próbek,
+     `saved`), `fn step(&mut self, poll: VlcPoll, now: NaiveDateTime, settings: &EngineSettings) -> Vec<Effect>`;
+   - `enum Effect { Insert(Scrobble), UpdateDuration { id, seconds }, Status(StatusUpdate) }`;
+   - logika przeniesiona **linijka po linijce** z `ScrobblerBackgroundService.cs`
+     (`AnalyzeVlcStatus`, `TryCalculateTotalDuration`, `SetNewScrobble`, `ResetCurrentScrobble`,
+     `TrySaveCurrentScrobbleTime`, mediana `TotalDuration`), z komentarzami odsyłającymi do
+     odpowiednich metod C# — usuwane w F5 razem z referencją;
+   - `fn shutdown(&mut self) -> Vec<Effect>` — flush dla B2;
+   - teksty statusu po angielsku jak dziś („VLC is paused”, „Scrobble progress: …”).
+4. Testy silnika — scenariusze jako sekwencje `VlcPoll`, każdy z oczekiwanymi efektami:
+   pełne obejrzenie → 1 insert + 1 update przy zmianie pliku; pauza nie nalicza; seek wstecz przed
+   zapisem odejmuje; seek wstecz po zapisie = nowy scrobble; VLC zamknięty → flush; mediana
+   odporna na pojedynczy skok; plik < 7 s (dokumentuje B6); `InRepeat` (dokumentuje B6); ta sama nazwa pliku + zmiana tytułu (dokumentuje B5, potem test poprawki).
+5. `status.rs` — `Status { message, current_scrobble: Option<ScrobbleModel>, scrobble_duration, total_duration, warning: Option<String> }`
+   w `Arc<Mutex<…>>` zarządzanym przez Tauri (`app.manage`); każda zmiana → `app.emit("status-changed", &status)`
+   i aktualizacja tooltipu traya (F3 podpina tooltip; tu tylko zdarzenie).
+6. `scrobbler/service.rs` — task `tauri::async_runtime::spawn`: `tokio::time::interval(1 s)`
+   (`MissedTickBehavior::Delay`), `tokio::select!` na ticku i na `CancellationToken`
+   (`tokio-util`); efekty DB wykonywane przez `spawn_blocking`. Po anulowaniu: `engine.shutdown()`,
+   wykonanie efektów, sygnał „gotowe” (`oneshot`).
+7. `lib.rs` — `RunEvent::ExitRequested`: jeśli flush nie zakończony → `api.prevent_exit()`,
+   anuluj token, poczekaj na `oneshot` (limit 3 s), potem `app.exit(0)`. **Strażnik ponownego
+   wejścia** (np. `AtomicBool`): `app.exit(0)` znów wywołuje `ExitRequested` — drugie wywołanie
+   nie może być zablokowane. Jeśli wybrano B2(b): w `engine` okresowy efekt `UpdateDuration`
+   co 20 s po zapisie scrobbla (stała `DURATION_CHECKPOINT_SECS = 20`, test w scenariuszach).
+   Sprawdzić i zapisać w raporcie, czy `ExitRequested` przychodzi przy wylogowaniu Windows.
+8. D12: na starcie sprawdzenie, czy działa proces `VlcTracker.exe` (crate `sysinfo` albo
+   `tasklist` — wybór wykonawcy) → ostrzeżenie w `Status.warning`.
+
+**Kryterium odbioru:** `cargo test` zielony; test ręczny z VLC w buildzie dev: obejrzenie pliku
+tworzy wiersz w bazie dev z poprawnymi polami; „Zakończ” z traya w trakcie oglądania zapisuje
+`ScrobbleDuration` (B2a); B2(b) — zabicie procesu w Menedżerze zadań traci najwyżej 20 s.
+
+**Nowe w Rust (oczekiwane):** enumy z danymi i `match`, `&mut self`, `Vec<Effect>` jako sposób
+oddzielenia logiki od I/O, `async`/`.await`, `tokio::select!`, `Arc<Mutex<T>>`, `move` w taskach.
+
+### F2.5 — Analiza: obsługa odtwarzacza mpv (tylko analiza)
+
+> Dodane na prośbę użytkownika (2026-12-01): znajomi polecają [mpv](https://mpv.io) jako
+> nowocześniejszy i bardzo konfigurowalny odtwarzacz; użytkownik być może przesiądzie się na niego
+> w przyszłości. mpv jest już zainstalowany przez Scoop (0.41.0, `portable_config/` w katalogu Scoopa).
+
+**Cel:** odpowiedź na pytanie „czy i jak VLC Tracker może scrobblować z mpv” na podstawie
+**prawdziwych pomiarów**, a nie pamięci — z rekomendacją i szkicem planu wdrożenia.
+**Faza nie zmienia kodu aplikacji.** Wdrożenie mpv to osobna funkcja **po merge'u na `main`** —
+nie rozszerza parytetu. Jeśli analiza wykaże, że silnik z F2 warto przebudować pod wiele
+odtwarzaczy, ta przebudowa też trafia do planu po merge'u.
+
+**Wykonanie:** sesja główna (supervisor) z udziałem użytkownika, który odtwarza pliki w mpv —
+nie agent `implementer`. Kod próbny (spike) tylko w scratchpadzie albo w osobnym przykładzie
+`src-tauri/examples/mpv_probe.rs`, usuwanym przed końcem fazy, chyba że użytkownik zdecyduje inaczej.
+
+**Pytania, na które analiza odpowiada** (każda odpowiedź z dowodem: fragment dokumentacji mpv
+albo zapis z prawdziwego mpv):
+
+1. **Mechanizm połączenia.** Kandydaci do porównania:
+   - JSON IPC (`--input-ipc-server`, na Windows named pipe, np. `\\.\pipe\mpvsocket`) — klient
+     w Rust przez `tokio::net::windows::named_pipe`;
+   - skrypt Lua/JS uruchamiany przez samo mpv (np. zapisujący stan do pliku albo wysyłający go do
+     aplikacji);
+   - inne (np. zewnętrzne skrypty z HTTP API) — tylko jeśli dokumentacja daje powód.
+   Kryteria: konfiguracja po stronie użytkownika, niezawodność, co się dzieje przy kilku oknach mpv
+   naraz (nazwa pipe'a), wykrywanie „mpv zamknięte”.
+2. **Dostępne dane i mapowanie na `Scrobble`.** Które właściwości mpv odpowiadają polom VLC
+   (kandydaci do sprawdzenia: `path`, `filename`, `media-title`, `duration`, `time-pos`,
+   `percent-pos`, `pause`, `loop-file`, `loop-playlist`, `playlist-pos`, `metadata`). Szczególnie:
+   czy mpv podaje **dokładną długość pliku** — wtedy estymacja medianą z 7 próbek jest potrzebna
+   tylko dla VLC.
+3. **Polling czy zdarzenia.** `get_property` co 1 s (ten sam rytm co VLC, ten sam silnik) vs
+   `observe_property` + zdarzenia (`file-loaded`, `end-file`, `seek`, `pause`). Co prostsze do
+   utrzymania dla nowicjusza w Rust, co dokładniejsze.
+4. **Wpływ na silnik z F2.** Szkic wspólnego, niezależnego od odtwarzacza wejścia silnika (np.
+   `PlayerSnapshot { identity, title, position_secs, duration_secs: Option, state, repeat }`)
+   i oceny, ile kodu F2 trzeba by ruszyć. Gdzie żyje estymacja długości (adapter VLC vs silnik).
+5. **Przypadki brzegowe:** odtwarzanie folderu/playlisty (analogia do B5 — co raportuje mpv przy
+   zmianie pozycji), pętla pliku (`InRepeat`), przewijanie, pauza, strumienie z sieci (np. yt-dlp,
+   który użytkownik ma zainstalowany), pliki bez tytułu.
+6. **Model danych.** Czy potrzebna kolumna „odtwarzacz” w `Scrobbles` (= migracja, łamie D6, więc
+   najwcześniej po merge'u) i co z jednoczesnym odtwarzaniem w VLC i mpv.
+7. **Konfiguracja dla użytkownika.** Co trzeba dopisać w `mpv.conf` (w `portable_config/` instalacji
+   Scoopa), czy aplikacja może to wykryć i podpowiedzieć w statusie.
+
+**Rezultat:** dokument `.claude/.plans/mpv — analiza.md` (po polsku): odpowiedzi 1–7 z dowodami,
+rekomendacja (wspierać / nie wspierać / wspierać inaczej), szacunek pracy i szkic faz wdrożenia
+po merge'u. Krótkie streszczenie decyzji dopisane do §5 tego planu.
+
+**Kryterium odbioru:** użytkownik przeczytał dokument i podjął decyzję (albo świadomie ją odłożył);
+kod aplikacji niezmieniony (`git diff` poza `.claude/` pusty po usunięciu spike'a).
+
+### F3 — Okno i tray (parytet API)
+
+**Cel:** wszystko, co dawało API HTTP, jest dostępne w aplikacji.
+
+1. `commands.rs` — `get_status`, `get_scrobbles(filters)`, `get_scrobbles_by_file(filters)`,
+   `get_total_time(filters)`, `import_csv(path) -> usize`, `open_data_dir`, `open_log_dir`.
+   Każda zwraca `Result<T, AppError>`; DB przez `spawn_blocking`. Uprawnienia w
+   `capabilities/default.json` — tylko to, czego okno potrzebuje.
+2. Tray: tooltip = `"VLC Tracker — {message}"` + tytuł/plik bieżącego scrobbla i postęp
+   (`1:12 / 1:30 ✓` gdy zapisany), **przycięty do 127 znaków** (limit Windows) z `…` — funkcja
+   czysta z testem. Aktualizacja tooltipu tylko przy zmianie tekstu.
+3. Frontend:
+   - `src/types/` — schematy Zod dla `Status`, `ScrobbleModel`, `GroupedByFile`, `TotalTime`, `Filters`;
+   - `src/services/tauri.ts` — opakowania `invoke`/`listen`, parsowanie Zodem, błędy jako `toast.error`;
+   - `stores/status` (subskrypcja `status-changed`, odsubskrybowanie przy dispose), `stores/stats`
+     (filtry + dane + `isLoading`/`loadError`);
+   - `pages/main/` — karta statusu (z ostrzeżeniami z D8/D12), formularz filtrów (regex, od/do, „bez
+     importowanych”), zakładki Historia / Pliki, czas łączny, import CSV (`tauri-plugin-dialog`
+     → ścieżka → `import_csv` → toast z liczbą → odświeżenie), linki „Otwórz folder danych / logów”.
+   - Wygląd: czysto i czytelnie na shadcn-vue, **bez** projektowania pod Last.fm — to następny plan.
+4. Testy: Vitest dla schematów Zod i formatowania czasu; Rust — test tooltipu.
+
+**Kryterium odbioru:** każdy wiersz P5–P10 z §0.1 sprawdzony ręcznie na kopii prawdziwej bazy;
+liczby zgodne z API działającej wersji C# — metoda z F1 pkt 10.
+
+**Nowe w Rust (oczekiwane):** `#[tauri::command]`, `State<'_, T>`, serializacja błędów, `spawn_blocking`.
+
+### F4 — Autostart i instalator
+
+**Cel:** instalowalna wersja release zastępująca wersję Inno.
+
+1. `tauri-plugin-autostart` (Windows: wpis w `HKCU\…\Run`); w parytecie autostart **włączany przy
+   pierwszym uruchomieniu** release (jak dziś robi instalator), bez przełącznika w UI (przełącznik
+   = następny plan). Flaga „już włączono” w pliku stanu w katalogu danych, żeby nie nadpisywać
+   późniejszego wyboru użytkownika.
+2. Bundle: tylko NSIS (`"targets": ["nsis"]`), `installMode: "currentUser"`, skrót w menu Start,
+   ikona z D11. Sprawdzić rozmiar instalatora i zapisać w `build.md`.
+3. Release: `pnpm tauri build` → `src-tauri/target/release/bundle/nsis/VLC Tracker_{VERSION}_x64-setup.exe`
+   (dokładną nazwę potwierdzić po pierwszym buildzie).
+4. `.claude/docs/build.md` przepisany pod Tauri; skill `github-release` — wersja z `Cargo.toml`,
+   artefakt NSIS, krok checklisty D12 („odinstaluj wersję Inno”) w notatkach pierwszego wydania.
+
+**Kryterium odbioru:** instalacja na czystym koncie użytkownika (albo po odinstalowaniu wersji C#):
+aplikacja startuje po zalogowaniu, ikona w trayu, scrobbluje do bazy z `settings.json`.
+
+### F5 — Weryfikacja parytetu, sprzątanie, merge
+
+1. **Test równoległy (1–3 dni, użytkownik):** wersja C# zainstalowana i działająca na prawdziwej
+   bazie; build release Tauri uruchomiony z `VLC_TRACKER_DATA_DIR` (F1) wskazującym na osobny
+   katalog z własną, **pustą** bazą. Porównanie: te same pliki, te same godziny
+   (±2 s), `VideoDuration` równe, `ScrobbleDuration` różnice tylko tam, gdzie B2/B5 to tłumaczą.
+   Skrypt porównujący — Node `node:sqlite`, w scratchpadzie, nie w repo.
+2. Usunięcie `VlcTracker.Service/` i `.config/dotnet-tools.json`; usunięcie komentarzy-odsyłaczy
+   do C# z `engine.rs`.
+3. Dokumentacja Claude docelowa: `CLAUDE.md` i `architectural_patterns.md` przepisane pod Tauri
+   (maszyna stanów, efekty, kontrakt komend/zdarzeń, katalogi danych, D6 jako twarda zasada do
+   czasu pierwszej świadomej migracji schematu), agent `csharp-code-reviewer` usunięty,
+   `plan-execution` z zakresami Rust / Vue.
+4. Wydanie (`github-release`) → odinstalowanie wersji C# → instalacja Tauri na prawdziwych danych.
+5. Merge `refactor/tauri` → `main` (merge commit, bez squasha — historia faz zostaje), usunięcie
+   gałęzi po potwierdzeniu użytkownika.
+
+**Kryterium odbioru planu:** wszystkie wiersze §0.1 zrealizowane, B1–B4 naprawione, B5 przeanalizowane i naprawione wg analizy,
+B6 udokumentowane jako osobne zadanie; `main` zawiera wyłącznie wersję Tauri.
+
+---
+
+## 4. Ryzyka
+
+| Ryzyko | Ograniczenie |
+|---|---|
+| Subtelna zmiana zachowania przy przepisaniu silnika | port linijka po linijce + testy scenariuszy (F2) + test równoległy (F5) |
+| Zapis do prawdziwej bazy w trakcie developmentu | D7, kopie bazy do testów ręcznych; plik na G: tylko do odczytu do F5 |
+| Niezgodny format dat/GUID psuje rollback do C# | D6 + test formatu w F1 + otwarcie bazy przez wersję C# po teście równoległym |
+| Dwa pollery po aktualizacji (stara + nowa wersja) | B1 (w obrębie Tauri), D12 (wykrycie starej wersji) |
+| Nowicjusz w Rust nie rozumie, co dostał | §0.3, sekcja „Nowe w Rust” w każdym raporcie, krótkie fazy |
+| Wolny pierwszy build Rusta (kilka minut) | normalne; `target/` w `.gitignore`, kolejne buildy przyrostowe |
+
+## 5. Otwarte pytania
+
+- **B5** — klucz tożsamości wybierany po analizie odpowiedzi VLC przy „Otwórz folder” (F2).
+- **Wersja pierwszego wydania Tauri** — `v1.0.0`? — przy F5.
+- ~~Commit setupu Claude na `main`~~ — zrobione (`9f39d28`), `refactor/tauri` od tego commita.
