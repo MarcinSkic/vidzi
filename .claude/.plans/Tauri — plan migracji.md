@@ -418,6 +418,43 @@ w F0. Stary katalog `%LOCALAPPDATA%\VlcTracker-dev\` można usunąć.
 8. D12: na starcie sprawdzenie, czy działa proces `VlcTracker.exe` (crate `sysinfo` albo
    `tasklist` — wybór wykonawcy) → ostrzeżenie w `Status.warning`.
 
+#### F2 — doprecyzowania przed realizacją (2026-12-15)
+
+Decyzje użytkownika:
+
+- **B2(b): tak** — `DURATION_CHECKPOINT_SECS = 20`: po zapisaniu scrobbla co 20 s (wg `now`
+  przekazanego do `step`) efekt `UpdateDuration` z tą samą wartością co flush
+  (`min(current_duration, total_duration)`).
+- **B5 dwuetapowo.** Etap 1 (implementer): port 1:1 + test, który **dokumentuje obecny błąd**
+  (ta sama nazwa pliku `H:\`, inny tytuł → brak „nowego pliku”). Etap 2 (analiza `status.json`
+  z użytkownikiem przy „Otwórz folder”, wybór klucza, poprawka) — **sesja główna z użytkownikiem,
+  nie implementer**; implementacja F2 kończy się po etapie 1.
+- **Status ostrzeżeń:** zamiast `warning: Option<String>` pole `warnings: Vec<String>` — ostrzeżenia
+  z `LoadedSettings.warnings` (nieznane klucze) + ostrzeżenie D12. Ustalane raz przy starcie,
+  silnik ich nie zmienia.
+- **Usuwanie nieaktualnego `startup-error.txt`** (otwarty punkt z F1): po udanym `init` usunąć plik
+  z katalogu logów i awaryjny z katalogu tymczasowego; brak pliku to nie błąd, inny błąd → `log::warn!`.
+- **`ExitRequested` przy wylogowaniu Windows:** implementer sprawdza w źródłach `tao`/`tauri-runtime-wry`
+  (rejestr cargo), czy `WM_QUERYENDSESSION`/`WM_ENDSESSION` prowadzi do `ExitRequested`, i zapisuje
+  wynik w raporcie; potwierdzenie empiryczne — w teście ręcznym użytkownika (log na poziomie `info`).
+
+Doprecyzowania z referencji C# (supervisor):
+
+- Czas w silniku: `now: DateTime<Utc>` (nie `NaiveDateTime` — po F1.5 wszystko w UTC). `played_at`
+  = `now` w chwili `SetNewScrobble` (gdy `saveDate`), `created_at` też = ta chwila (w C#
+  `CreatedAt = DateTime.UtcNow` przy konstrukcji encji, nie przy zapisie).
+- `video_duration` przy insercie = `TotalDuration` obcięte do całych sekund (`(int)` w C#).
+- Mapowanie `VlcPoll` na zachowanie C#: `Unauthorized` → tylko status „Can't connect to VLC: incorrect
+  password” (bez resetu, jak `continue`); `Unreachable` → reset (z flushem) + „VLC is disabled”;
+  `Malformed` (w tym odpowiedź HTTP inna niż 2xx/401) → reset + „Could not deserialize VLC status as
+  video” (`log::warn!`); `NothingPlaying` → reset jak `Malformed` (w C# to był ten sam `JsonException`),
+  ale z własnym komunikatem „Nothing is playing in VLC” i bez ostrzeżenia w logu.
+- Status początkowy: „Scrobbler is initializing”. Błąd zapisu efektu w bazie → `log::error!`, pętla
+  działa dalej (stan silnika się nie cofa).
+- D12: nazwa procesu wersji C# to `VlcTracker.Exe` (porównanie bez wielkości liter). Preferowane bez
+  nowego crate'a (`tasklist` z flagą `CREATE_NO_WINDOW`), sprawdzenie w `spawn_blocking`/wątku,
+  żeby nie opóźniać startu.
+
 **Kryterium odbioru:** `cargo test` zielony; test ręczny z VLC w buildzie dev: obejrzenie pliku
 tworzy wiersz w bazie dev z poprawnymi polami; „Zakończ” z traya w trakcie oglądania zapisuje
 `ScrobbleDuration` (B2a); B2(b) — zabicie procesu w Menedżerze zadań traci najwyżej 20 s.
@@ -516,6 +553,9 @@ liczby zgodne z API działającej wersji C# — metoda z F1 pkt 10.
 
 **Cel:** instalowalna wersja release zastępująca wersję Inno.
 
+0. **Najpierw zmiana nazwy i identyfikatora** — patrz §5 „Zmiana nazwy i identyfikatora”
+   (decyzja użytkownika 2026-12-15: wsparcie dla więcej niż VLC).
+
 1. `tauri-plugin-autostart` (Windows: wpis w `HKCU\…\Run`); w parytecie autostart **włączany przy
    pierwszym uruchomieniu** release (jak dziś robi instalator), bez przełącznika w UI (przełącznik
    = następny plan). Flaga „już włączono” w pliku stanu w katalogu danych, żeby nie nadpisywać
@@ -573,4 +613,11 @@ B6 udokumentowane jako osobne zadanie; `main` zawiera wyłącznie wersję Tauri.
 
 - **B5** — klucz tożsamości wybierany po analizie odpowiedzi VLC przy „Otwórz folder” (F2).
 - **Wersja pierwszego wydania Tauri** — `v1.0.0`? — przy F5.
+- **Zmiana nazwy i identyfikatora — przed F4 (pierwszym wydaniem Tauri).** Decyzja użytkownika
+  2026-12-15: nazwa ma się zmienić, bo aplikacja ma wspierać nie tylko VLC (mpv — F2.5 i plan po
+  merge'u). Do ustalenia: nowa nazwa produktu (`productName`), identyfikator (`me.skic.<nazwa>`,
+  bez myślników — D11), nazwa exe, ewentualnie nazwa repo. Zmienić `tauri.conf.json`,
+  `tauri.dev.conf.json` (`.dev`), `Cargo.toml` (nazwa pakietu → exe), teksty w trayu, CLAUDE.md
+  i plan. **Musi być przed pierwszym wydaniem:** identyfikator wyznacza katalogi danych (D7) —
+  zmiana po wydaniu przenosi ustawienia i bazę domyślną. Do tego czasu zostaje `me.skic.vlctracker`.
 - ~~Commit setupu Claude na `main`~~ — zrobione (`9f39d28`), `refactor/tauri` od tego commita.
