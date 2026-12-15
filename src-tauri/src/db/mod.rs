@@ -16,8 +16,6 @@ use rusqlite_migration::{M, Migrations};
 use crate::error::AppError;
 use crate::settings::Settings;
 
-pub const DEFAULT_DB_FILE_NAME: &str = "tracker.db";
-
 /// Any error, as SQLite user functions report them.
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
@@ -44,11 +42,12 @@ const MIGRATION_STEPS: &[M] = &[
 
 pub const MIGRATIONS: Migrations = Migrations::from_slice(MIGRATION_STEPS);
 
-/// Where the database lives: `dbPath` from the settings, otherwise `<data dir>\tracker.db`.
-pub fn db_path(settings: &Settings, data_dir: &Path) -> PathBuf {
+/// Where the database lives: `dbPath` from the settings, otherwise the default file
+/// (`app_local_data_dir()\tracker.db`, see `AppDirs::default_db_file`).
+pub fn db_path(settings: &Settings, default_file: &Path) -> PathBuf {
     match settings.db_path() {
-        Some(path) => PathBuf::from(path),
-        None => data_dir.join(DEFAULT_DB_FILE_NAME),
+        Some(path) => path.to_path_buf(),
+        None => default_file.to_path_buf(),
     }
 }
 
@@ -251,14 +250,13 @@ mod tests {
 
     #[test]
     fn db_path_prefers_settings() {
-        let dir = Path::new(r"C:\data");
+        let default_file = Path::new(r"C:\data\tracker.db");
         let mut settings = Settings::default();
-        assert_eq!(
-            db_path(&settings, dir),
-            PathBuf::from(r"C:\data\tracker.db")
-        );
-        settings.db_path = Some(r"G:\other.db".to_string());
-        assert_eq!(db_path(&settings, dir), PathBuf::from(r"G:\other.db"));
+        assert_eq!(db_path(&settings, default_file), default_file);
+        settings.db_path = Some(PathBuf::from(r"D:\other.db"));
+        assert_eq!(db_path(&settings, default_file), Path::new(r"D:\other.db"));
+        settings.db_path = Some(PathBuf::new());
+        assert_eq!(db_path(&settings, default_file), default_file);
     }
 
     #[test]

@@ -1,113 +1,132 @@
+//! Where the app keeps its files (D7): the standard Tauri directories of the app's
+//! identifier. `pnpm tauri:dev` uses the identifier `me.skic.vlctracker.dev`, so development
+//! gets its own directories and never sees the release data.
+
 use std::path::{Path, PathBuf};
+
+use tauri::{AppHandle, Manager, Runtime};
 
 use crate::error::AppError;
 
-/// Overrides the data directory in every build (used for the side-by-side test in F5).
-pub const DATA_DIR_ENV: &str = "VLC_TRACKER_DATA_DIR";
-
-/// Folder name under `%LOCALAPPDATA%` — the same one the C# version uses.
-const RELEASE_DIR_NAME: &str = "VlcTracker";
-/// Debug builds never touch the real data (D7).
-const DEBUG_DIR_NAME: &str = "VlcTracker-dev";
-
+pub const SETTINGS_FILE_NAME: &str = "settings.json";
+pub const DEFAULT_DB_FILE_NAME: &str = "tracker.db";
 /// Written when the app fails to start, so a release build (no console) leaves a trace.
 pub const STARTUP_ERROR_FILE_NAME: &str = "startup-error.txt";
 /// Name used in the system temp directory, where other apps' files live too.
 const STARTUP_ERROR_TEMP_FILE_NAME: &str = "vlc-tracker-startup-error.txt";
 
-/// Where to write a start-up failure: the data directory if it could be resolved,
-/// otherwise the system temp directory.
-pub fn startup_error_file(data_dir: Option<&Path>, temp_dir: &Path) -> PathBuf {
-    match data_dir {
+/// Identifier suffix of the dev config (`src-tauri/tauri.dev.conf.json`).
+const DEV_IDENTIFIER_SUFFIX: &str = ".dev";
+
+/// The app's directories, resolved once in `setup` and kept as Tauri state.
+#[derive(Debug, Clone)]
+pub struct AppDirs {
+    /// `%APPDATA%\<identifier>\` — settings.
+    pub config: PathBuf,
+    /// `%LOCALAPPDATA%\<identifier>\` — the default database.
+    pub data: PathBuf,
+    /// `%LOCALAPPDATA%\<identifier>\logs\` — log files and `startup-error.txt`.
+    pub logs: PathBuf,
+}
+
+impl AppDirs {
+    /// Asks Tauri for the directories of this app and creates them if needed.
+    pub fn resolve<R: Runtime>(app: &AppHandle<R>) -> Result<Self, AppError> {
+        let path = app.path();
+        let dirs = Self {
+            config: path.app_config_dir()?,
+            data: path.app_local_data_dir()?,
+            logs: path.app_log_dir()?,
+        };
+        for dir in [&dirs.config, &dirs.data, &dirs.logs] {
+            std::fs::create_dir_all(dir).map_err(|source| AppError::File {
+                path: dir.clone(),
+                source,
+            })?;
+        }
+        Ok(dirs)
+    }
+
+    pub fn settings_file(&self) -> PathBuf {
+        self.config.join(SETTINGS_FILE_NAME)
+    }
+
+    pub fn default_db_file(&self) -> PathBuf {
+        self.data.join(DEFAULT_DB_FILE_NAME)
+    }
+}
+
+/// D7 safety net: a debug build must run with the dev identifier, otherwise it would use the
+/// release directories (and through `dbPath` possibly the real database). A plain `cargo run`
+/// builds with the release identifier, so it stops here.
+pub fn check_dev_identifier(identifier: &str, debug_build: bool) -> Result<(), AppError> {
+    if debug_build && !identifier.ends_with(DEV_IDENTIFIER_SUFFIX) {
+        Err(AppError::DevConfigMissing(identifier.to_string()))
+    } else {
+        Ok(())
+    }
+}
+
+/// Where to write a start-up failure: the log directory if it is known, otherwise the system
+/// temp directory (e.g. when the dev check above failed — the release directories must not
+/// even be created then).
+pub fn startup_error_file(logs_dir: Option<&Path>, temp_dir: &Path) -> PathBuf {
+    match logs_dir {
         Some(dir) => dir.join(STARTUP_ERROR_FILE_NAME),
         None => temp_dir.join(STARTUP_ERROR_TEMP_FILE_NAME),
     }
-}
-
-/// Returns the data directory (settings, default DB, logs) and creates it if needed.
-pub fn data_dir() -> Result<PathBuf, AppError> {
-    let dir = resolve_data_dir(
-        std::env::var_os(DATA_DIR_ENV).map(PathBuf::from),
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
-        cfg!(debug_assertions),
-    )?;
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
-}
-
-/// Pure part of [`data_dir`], so it can be tested without touching environment variables.
-fn resolve_data_dir(
-    override_dir: Option<PathBuf>,
-    local_app_data: Option<PathBuf>,
-    debug: bool,
-) -> Result<PathBuf, AppError> {
-    // An empty variable (`set VLC_TRACKER_DATA_DIR=`) counts as "not set".
-    if let Some(dir) = override_dir.filter(|dir| !dir.as_os_str().is_empty()) {
-        return Ok(dir);
-    }
-
-    let base = local_app_data
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .ok_or_else(|| std::io::Error::other("the LOCALAPPDATA environment variable is not set"))?;
-    let name = if debug {
-        DEBUG_DIR_NAME
-    } else {
-        RELEASE_DIR_NAME
-    };
-    Ok(base.join(name))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn debug_build_uses_dev_directory() {
-        let dir = resolve_data_dir(None, Some(PathBuf::from(r"C:\Local")), true).unwrap();
-        assert_eq!(dir, PathBuf::from(r"C:\Local\VlcTracker-dev"));
-    }
-
-    #[test]
-    fn release_build_uses_the_csharp_directory() {
-        let dir = resolve_data_dir(None, Some(PathBuf::from(r"C:\Local")), false).unwrap();
-        assert_eq!(dir, PathBuf::from(r"C:\Local\VlcTracker"));
-    }
-
-    #[test]
-    fn env_override_wins_in_every_build() {
-        for debug in [true, false] {
-            let dir = resolve_data_dir(
-                Some(PathBuf::from(r"D:\Test")),
-                Some(PathBuf::from(r"C:\Local")),
-                debug,
-            )
-            .unwrap();
-            assert_eq!(dir, PathBuf::from(r"D:\Test"));
+    fn dirs() -> AppDirs {
+        AppDirs {
+            config: PathBuf::from(r"C:\Roaming\me.skic.vlctracker.dev"),
+            data: PathBuf::from(r"C:\Local\me.skic.vlctracker.dev"),
+            logs: PathBuf::from(r"C:\Local\me.skic.vlctracker.dev\logs"),
         }
     }
 
     #[test]
-    fn empty_override_is_ignored() {
-        let dir =
-            resolve_data_dir(Some(PathBuf::new()), Some(PathBuf::from(r"C:\Local")), true).unwrap();
-        assert_eq!(dir, PathBuf::from(r"C:\Local\VlcTracker-dev"));
+    fn files_are_built_from_the_directories() {
+        assert_eq!(
+            dirs().settings_file(),
+            PathBuf::from(r"C:\Roaming\me.skic.vlctracker.dev\settings.json")
+        );
+        assert_eq!(
+            dirs().default_db_file(),
+            PathBuf::from(r"C:\Local\me.skic.vlctracker.dev\tracker.db")
+        );
     }
 
     #[test]
-    fn startup_error_goes_to_data_dir_or_temp() {
+    fn debug_build_needs_the_dev_identifier() {
+        assert!(check_dev_identifier("me.skic.vlctracker.dev", true).is_ok());
+        assert!(matches!(
+            check_dev_identifier("me.skic.vlctracker", true),
+            Err(AppError::DevConfigMissing(_))
+        ));
+        // ".dev" must be the suffix, not just somewhere in the name
+        assert!(check_dev_identifier("me.skic.dev.vlctracker", true).is_err());
+    }
+
+    #[test]
+    fn release_build_accepts_any_identifier() {
+        assert!(check_dev_identifier("me.skic.vlctracker", false).is_ok());
+    }
+
+    #[test]
+    fn startup_error_goes_to_logs_or_temp() {
         let temp = Path::new(r"C:\Temp");
         assert_eq!(
-            startup_error_file(Some(Path::new(r"C:\Data")), temp),
-            PathBuf::from(r"C:\Data\startup-error.txt")
+            startup_error_file(Some(&dirs().logs), temp),
+            PathBuf::from(r"C:\Local\me.skic.vlctracker.dev\logs\startup-error.txt")
         );
         assert_eq!(
             startup_error_file(None, temp),
             PathBuf::from(r"C:\Temp\vlc-tracker-startup-error.txt")
         );
-    }
-
-    #[test]
-    fn missing_local_app_data_is_an_error() {
-        assert!(resolve_data_dir(None, None, false).is_err());
     }
 }

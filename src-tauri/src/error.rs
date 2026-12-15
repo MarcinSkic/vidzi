@@ -10,6 +10,21 @@ pub enum AppError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
+    /// An I/O error on a known file or directory — the message names it.
+    #[error("cannot access {}: {source}", path.display())]
+    File {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
+
+    /// `settings.json` exists but is not valid (D8): the app refuses to start rather than
+    /// silently running with defaults (which could e.g. switch `dbPath` to an empty database).
+    #[error("invalid settings file {}: {reason}", path.display())]
+    InvalidSettings {
+        path: std::path::PathBuf,
+        reason: String,
+    },
+
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 
@@ -35,6 +50,16 @@ pub enum AppError {
          (a dev database from F1 can simply be deleted)"
     )]
     LegacySchema,
+
+    /// Resolving the app's directories (`app.path()`) failed.
+    #[error("Tauri error: {0}")]
+    Tauri(#[from] tauri::Error),
+
+    /// A debug build started with the release identifier (D7 safety net).
+    #[error(
+        "debug build without the dev config (identifier \"{0}\") — run it with `pnpm tauri:dev`, which uses its own data directories"
+    )]
+    DevConfigMissing(String),
 }
 
 /// Tauri commands (F3) return `Result<T, AppError>`; Tauri needs the error to be `Serialize`

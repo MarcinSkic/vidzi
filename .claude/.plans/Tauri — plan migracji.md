@@ -30,7 +30,7 @@ Szczegóły mechanizmów: [`.claude/docs/architectural_patterns.md`](../docs/arc
 | P1 | Polling VLC `status.json` co 1 s, Basic auth z `vlcPassword` | 1:1 |
 | P2 | Maszyna stanów scrobblowania (mediana 7 próbek, próg `percentageRequiredToScrobble`, cofanie, zapis dwufazowy) | 1:1, jako czysta funkcja z testami |
 | P3 | Zapis do SQLite (`Scrobbles`), ta sama baza (`dbPath`) | SQLite (`dbPath`), **nowy idiomatyczny schemat**; historia przeniesiona jednorazowo konwerterem (D6, F1.5) |
-| P4 | `settings.json` w `%LOCALAPPDATA%\VlcTracker\`, tworzony z domyślnymi | ten sam plik i klucze (`serverPort` ignorowany, zachowany) |
+| P4 | `settings.json` w `%LOCALAPPDATA%\VlcTracker\`, tworzony z domyślnymi | `settings.json` w katalogu konfiguracji Tauri, odchudzone klucze (D8, F1.6); wartości przepisane ręcznie przy wydaniu |
 | P5 | `GET /` — status (komunikat, bieżący scrobble, postęp) | tooltip ikony w trayu + karta statusu w oknie |
 | P6 | `GET /scrobbles` z filtrami | widok „Historia” w oknie |
 | P7 | `GET /scrobbles/filenames` z filtrami | widok „Pliki” (zgrupowane) |
@@ -87,9 +87,9 @@ Szczegóły mechanizmów: [`.claude/docs/architectural_patterns.md`](../docs/arc
 | D4 | **Kontrakt Rust ↔ Vue: komendy Tauri (`invoke`) + zdarzenia (`emit`)**. Typy po stronie TS to **schematy Zod** walidujące odpowiedź `invoke` (zasada harmonify: dane z granicy runtime są parsowane, nie castowane). Serde z `#[serde(rename_all = "camelCase")]`. Generatory typów (tauri-specta) — **nie**, na razie. | Zero magii dla nowicjusza; jedno źródło walidacji. Do rozważenia ponownie, gdy liczba komend urośnie. |
 | D5 | **SQLite przez `rusqlite`** (feature `bundled`, `functions`) — synchroniczne, jedno `Connection` w `Mutex`, wołane z `tauri::async_runtime::spawn_blocking` tam, gdzie potrzeba. Migracje na `PRAGMA user_version` przez crate `rusqlite_migration` (od F1.5, decyzja użytkownika 2026-12-15; para wersji `rusqlite` ↔ `rusqlite_migration` podbijana razem). **Nie** `sqlx` (makra wymagające bazy przy kompilacji, async — za dużo naraz). REGEXP rejestrowany jako funkcja SQL z crate'a `regex`. **Uwaga:** składnia `regex` nie ma lookaround ani backreference (.NET ma) — wzorzec filtra działający w C# może tu zwrócić błąd; to nie bug, komunikat błędu ma to mówić. | Najprostszy model mentalny; przy tej skali (tysiące wierszy) wydajność bez znaczenia. |
 | D6 | **Zmienione 2026-12-15 (decyzja użytkownika).** ~~Ta sama baza i ten sam schemat co EF~~ → **nowy, idiomatyczny schemat + jednorazowa konwersja.** Tabela `scrobbles` w `snake_case`, `id` = UUID (zostaje, decyzja użytkownika; tekst małymi literami — domyślny format crate'a `uuid`), czasy jako **tekst UTC RFC 3339 ze stałą precyzją milisekund** (`2026-12-01T12:15:01.192Z` — sortowalny tekstowo, czytelny w przeglądarce bazy), migracje przez `PRAGMA user_version`. Aplikacja **nie zna EF**: bazę EF (lub schemat z pierwszej wersji F1) wykrywa i odmawia z komunikatem „uruchom konwerter”. Historia przenoszona osobnym programem `src-tauri/examples/convert_ef_db.rs` (F1.5), który **nigdy nie modyfikuje źródła** i pisze do nowego pliku. Rollback do C# = powrót do nietkniętego pliku EF (tracimy scrobble dopisane po przejściu). | Jedyna produkcyjna baza należy do autora — kompatybilność z EF kosztowała więcej (format dat EF, przejmowanie bazy) niż dawała. |
-| D7 | **Izolacja dev:** buildy debug (`cfg!(debug_assertions)`) używają katalogu `%LOCALAPPDATA%\VlcTracker-dev\` (własne `settings.json` i `tracker.db`). Release używa `%LOCALAPPDATA%\VlcTracker\` jak dziś. | Development nie może dotknąć prawdziwej historii (`dbPath` → G:). |
-| D8 | **`settings.json`: ten sam plik, te same klucze camelCase, te same domyślne.** `logLevel` przyjmuje nazwy z .NET (`trace`, `debug`, `information`, `warning`, `error`, `critical`, `none`) i mapuje je na `log::LevelFilter`. Nieznane klucze (np. `serverPort`) są ignorowane i **nie są kasowane** z pliku. Błędny JSON → domyślne + wpis w logu **i** komunikat w statusie (dziś ginie w niewidocznej konsoli). Odczyt raz przy starcie, jak dziś. | Parytet + podgląd błędów. |
-| D9 | **Logi: `tauri-plugin-log`** — plik w `<katalog danych>\logs\`, rotacja wg rozmiaru, konsola stdout w dev. | Dziś logi z zainstalowanej wersji nigdzie nie trafiają. |
+| D7 | **Zmienione 2026-12-15 (decyzja użytkownika). Katalogi Tauri:** ustawienia w `app_config_dir()` (`%APPDATA%\<identifier>\`), baza domyślnie w `app_local_data_dir()` (`%LOCALAPPDATA%\<identifier>\`), logi w `app_log_dir()` (`%LOCALAPPDATA%\<identifier>\logs\`); `dbPath` w ustawieniach dalej może wskazać inną bazę. **Izolacja dev przez identyfikator:** `pnpm tauri:dev` używa `me.skic.vlctracker.dev` (F0), więc dostaje własne katalogi. Bezpiecznik: build debug z identyfikatorem bez `.dev` (np. gołe `cargo run`) kończy się od razu z komunikatem „użyj `pnpm tauri:dev`”. Wersja Tauri nie dzieli żadnych plików z wersją C# (`%LOCALAPPDATA%\VlcTracker\`). ~~`VlcTracker-dev`, `VLC_TRACKER_DATA_DIR`~~ — usunięte w F1.6. | Standard Tauri zamiast własnej logiki ścieżek; development nie może dotknąć prawdziwej historii. |
+| D8 | **Zmienione 2026-12-15 (decyzja użytkownika). Ustawienia jako własna typowana struktura serde** (nie `tauri-plugin-store`: ustawienia czyta Rust, struktura daje typy, domyślne i walidację w jednym miejscu, a przyszła edycja z UI idzie przez komendę `save_settings`, nie przez bezpośredni zapis pliku z JS; store zostaje kandydatem na preferencje należące do UI, np. zapamiętane filtry). Plik `settings.json` (camelCase) w `app_config_dir()`. Klucze: `dbPath` (opcjonalny), `percentageRequiredToScrobble` (0.7), `vlcPassword`, `saveDate` (true), `vlcPort` (**liczba**, 9080), `logLevel` (**nazwy z Rusta:** `off`, `error`, `warn`, `info`, `debug`, `trace`; domyślnie `warn`). Bez `serverPort` i bez zachowywania nieznanych kluczy — nieznany klucz = ostrzeżenie w logu. Brak pliku → zapis domyślnych. **Błędny JSON / typ / nieznana wartość enuma / wartość spoza zakresu → odmowa startu** z komunikatem (plik i powód) w `startup-error.txt` i w logu; plik zostaje nietknięty (decyzja użytkownika 2026-12-15 po review F1.6 — wcześniej „domyślne + ostrzeżenie”, co przy złym pliku po cichu przełączało `dbPath` na pustą bazę domyślną). Nieznany klucz → tylko ostrzeżenie (log, od F2/F3 także status). Odczyt raz przy starcie. Zgodności z plikiem C# nie ma — wartości przepisywane ręcznie przy wydaniu (F5). | Ustawienia należą do backendu; prostszy kod bez dziedzictwa .NET. |
+| D9 | **Logi: `tauri-plugin-log`** — plik w `app_log_dir()` (cel `LogDir`), rotacja wg rozmiaru, konsola stdout w dev; `startup-error.txt` też w `app_log_dir()` (awaryjnie w katalogu tymczasowym). Od F3 logi frontendu przez `@tauri-apps/plugin-log` do tego samego pliku. `tracing` — nie (więcej pojęć bez potrzeby). | Dziś logi z zainstalowanej wersji nigdzie nie trafiają. |
 | D10 | **Wersja: `src-tauri/Cargo.toml` jest źródłem prawdy** (`tauri.conf.json` bez pola `version` → Tauri bierze ją z Cargo). `package.json` ma `"private": true` bez znaczącej wersji. Pierwsza wersja Tauri: **decyzja przy wydaniu** (propozycja `v1.0.0` jako granica przepisania). | Jedno miejsce, jak dziś `.csproj`. |
 | D11 | **Identyfikator aplikacji `me.skic.vlctracker`**, `productName` `VLC Tracker`, nazwa exe `vlc-tracker`. Ikona z `VlcTracker.Service/Assets/logo.ico` przez `pnpm tauri icon`. | `skic.me` jest już w `.iss` jako URL wydawcy. |
 | D12 | **Przejście z wersji Inno → NSIS: ręczne** — przed instalacją nowej wersji odinstalować starą (jej deinstalator usuwa wpis `VlcTracker` z `HKCU\…\Run`). Punkt na checkliście wydania + instrukcja w CHANGELOG. Nowa wersja na starcie **wykrywa** działającą starą (proces `VlcTracker.exe`) i pokazuje ostrzeżenie w statusie. | Jedyny użytkownik to autor; automatyczna deinstalacja przez hooki NSIS to sporo kruchej pracy dla jednorazowego zdarzenia. |
@@ -151,7 +151,7 @@ vlc-scrobbler/
 
 ## 3. Fazy
 
-Kolejność ścisła: F0 → F1 → F1.5 (nowy schemat + konwerter) → F2 → F2.5 (analiza mpv) → F3 → F4 → F5. F1 i część F3 (frontend) mogłyby iść równolegle,
+Kolejność ścisła: F0 → F1 → F1.5 (nowy schemat + konwerter) → F1.6 (ustawienia, ścieżki i logi po tauriemu) → F2 → F2.5 (analiza mpv) → F3 → F4 → F5. F1 i część F3 (frontend) mogłyby iść równolegle,
 ale przy nowicjuszu w Rust wolimy krótkie, czytelne kroki jeden po drugim.
 
 ### F0 — Szkielet i narzędzia
@@ -330,6 +330,53 @@ filtrów + niezależne liczenie z filtrami). Użytkownik: usuwa bazę dev z F1
 **Nowe w Rust (oczekiwane):** zewnętrzny crate z własnym API (`Migrations`, `M::up`), `DateTime<Utc>`
 vs `NaiveDateTime` i strefy w `chrono`, `&mut Connection` w transakcji między dwiema bazami.
 
+> **Zrealizowane (`9cfc8c6`, 2026-12-15).** Konwersja kopii prawdziwej bazy: 4346 wierszy, wszystkie
+> sumy równe; `dump_stats` zgodny z liczbami z F1.
+
+### F1.6 — Ustawienia, ścieżki i logi po tauriemu
+
+> Dodane 2026-12-15 po zmianie D7–D9 (decyzje użytkownika: standardowe katalogi Tauri z `dbPath`
+> jako opcjonalną inną ścieżką bazy, własna struktura ustawień zamiast `tauri-plugin-store`,
+> poziomy logów z nazwami z Rusta). Zgodność z plikami wersji C# nie jest już potrzebna.
+
+**Cel:** zero własnej logiki katalogów i dziedzictwa .NET w ustawieniach; izolacja dev wynika
+z identyfikatora.
+
+1. **Ścieżki** (`paths.rs`): katalogi z `app.path()` — `app_config_dir()` (ustawienia),
+   `app_local_data_dir()` (domyślna baza `tracker.db`), `app_log_dir()` (logi,
+   `startup-error.txt`); tworzone, jeśli nie istnieją. Mała struktura (np. `AppDirs { config, data,
+   logs }`) budowana raz w `setup` i trzymana w stanie Tauri. Usunięte: `VlcTracker-dev`,
+   `cfg!(debug_assertions)` w ścieżkach, zmienna `VLC_TRACKER_DATA_DIR`.
+2. **Bezpiecznik dev:** w buildzie debug, jeśli `app.config().identifier` nie kończy się na `.dev`
+   → błąd startu „build debug bez configu dev — uruchom `pnpm tauri:dev`” (do `startup-error.txt`
+   w katalogu tymczasowym, bo katalogi release są tu właśnie niedozwolone). Czysta funkcja + test.
+3. **Ustawienia** (`settings.rs`) wg D8: `vlcPort: u16`, `logLevel` jako enum z nazwami z Rusta
+   (`off`/`error`/`warn`/`info`/`debug`/`trace`, bez rozróżniania wielkości liter), `dbPath:
+   Option<PathBuf>` (pusty tekst = brak), bez `serverPort`. Nieznane klucze → ostrzeżenie w logu
+   (np. `#[serde(flatten)]` do mapy reszty — bez nowego crate'a). Walidacja zakresu:
+   `percentageRequiredToScrobble` w (0, 1] — inaczej domyślna + ostrzeżenie. Zachowanie przy
+   braku pliku / błędnym JSON bez zmian (D8). Funkcja `save(&Settings)` **nie** w tej fazie
+   (przyjdzie z edycją w UI).
+4. **Logi:** `tauri-plugin-log` z celem `LogDir { file_name: Some("vlc-tracker") }` + `Stdout`
+   w debug; rotacja jak w F1. `startup-error.txt` w `app_log_dir()`, awaryjnie w katalogu
+   tymczasowym.
+5. **Baza:** `dbPath` z ustawień albo `app_local_data_dir()/tracker.db`.
+6. **Testy:** ustawienia (domyślne, typy, `vlcPort` jako liczba i odrzucenie tekstu, nieznane
+   klucze → ostrzeżenie, zakres procentu, `logLevel` z nazwami Rusta i odrzucenie nazw .NET,
+   pusty `dbPath`), bezpiecznik identyfikatora, składanie ścieżek plików z katalogów.
+7. **Dokumentacja:** `CLAUDE.md` — Runtime i „Hard rules” wg nowych D7–D9 (katalogi Tauri, izolacja
+   przez identyfikator, klucze ustawień); usunięte ostrzeżenie o `VLC_TRACKER_DATA_DIR`.
+   `examples/` bez zmian (biorą ścieżki z argumentów).
+
+**Kryterium odbioru:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+`cargo test` zielone. Użytkownik: `pnpm tauri:dev` tworzy
+`%APPDATA%\me.skic.vlctracker.dev\settings.json` z nowymi kluczami,
+`%LOCALAPPDATA%\me.skic.vlctracker.dev\tracker.db` i `…\logs\vlc-tracker.log`; tray działa jak
+w F0. Stary katalog `%LOCALAPPDATA%\VlcTracker-dev\` można usunąć.
+
+**Nowe w Rust (oczekiwane):** `PathBuf`/`Path`, stan aplikacji z `app.path()`, enum z serde
+(`rename_all = "lowercase"`), `#[serde(flatten)]`.
+
 ### F2 — Silnik scrobblowania
 
 **Cel:** aplikacja scrobbluje dokładnie jak wersja C# (z poprawkami B2, B4, a na końcu fazy — B5 po analizie).
@@ -451,6 +498,9 @@ kod aplikacji niezmieniony (`git diff` poza `.claude/` pusty po usunięciu spike
      importowanych”), zakładki Historia / Pliki, czas łączny, import CSV (`tauri-plugin-dialog`
      → ścieżka → `import_csv` → toast z liczbą → odświeżenie), linki „Otwórz folder danych / logów”.
    - Wygląd: czysto i czytelnie na shadcn-vue, **bez** projektowania pod Last.fm — to następny plan.
+   - **Okno (z review F1.6):** dziś okno z `tauri.conf.json` powstaje przed `setup`, więc gołe exe
+     debug tworzy cache WebView2 w katalogu release, zanim zadziała bezpiecznik D7. Przy pracy nad
+     oknem rozważyć `"create": false` + budowanie okna w `init` po bezpieczniku.
 4. Testy: Vitest dla schematów Zod i formatowania czasu; Rust — test tooltipu.
 5. **Kontrakt dat (po F1.5):** `playedAt`/`createdAt` przychodzą jako RFC 3339 UTC z `Z`
    (`2026-12-01T12:15:01.192Z`) — Zod `z.iso.datetime()`, wyświetlanie w czasie lokalnym po stronie
@@ -483,8 +533,8 @@ aplikacja startuje po zalogowaniu, ikona w trayu, scrobbluje do bazy z `settings
 ### F5 — Weryfikacja parytetu, sprzątanie, merge
 
 1. **Test równoległy (1–3 dni, użytkownik):** wersja C# zainstalowana i działająca na prawdziwej
-   bazie; build release Tauri uruchomiony z `VLC_TRACKER_DATA_DIR` (F1) wskazującym na osobny
-   katalog z własną, **pustą** bazą. Porównanie: te same pliki, te same godziny
+   bazie; build release Tauri z własnymi katalogami (D7 — nie dzieli plików z C#) i własną,
+   **pustą** bazą (bez `dbPath`). Porównanie: te same pliki, te same godziny
    (±2 s), `VideoDuration` równe, `ScrobbleDuration` różnice tylko tam, gdzie B2/B5 to tłumaczą.
    Skrypt porównujący — Node `node:sqlite`, w scratchpadzie, nie w repo; mapuje kolumny EF
    (`FileName`, `Date` lokalny) na nowy schemat (`file_name`, `played_at` UTC).
@@ -496,7 +546,8 @@ aplikacja startuje po zalogowaniu, ikona w trayu, scrobbluje do bazy z `settings
    `plan-execution` z zakresami Rust / Vue.
 4. Wydanie (`github-release`) → odinstalowanie wersji C# → **konwersja prawdziwej bazy**
    (`convert_ef_db G:\MyStuff\VlcTracker\tracker.db <nowy plik>`; oryginał zostaje nietknięty jako
-   kopia na rollback) → `dbPath` w `settings.json` na nowy plik → instalacja Tauri. Po
+   kopia na rollback) → w `settings.json` Tauri (`%APPDATA%\me.skic.vlctracker\`) ręcznie:
+   `dbPath` na nowy plik, `vlcPassword` i ewentualnie próg z pliku C# → instalacja Tauri. Po
    potwierdzeniu, że działa: usunięcie `examples/convert_ef_db.rs` (zostaje w historii git).
 5. Merge `refactor/tauri` → `main` (merge commit, bez squasha — historia faz zostaje), usunięcie
    gałęzi po potwierdzeniu użytkownika.
@@ -511,7 +562,7 @@ B6 udokumentowane jako osobne zadanie; `main` zawiera wyłącznie wersję Tauri.
 | Ryzyko | Ograniczenie |
 |---|---|
 | Subtelna zmiana zachowania przy przepisaniu silnika | port linijka po linijce + testy scenariuszy (F2) + test równoległy (F5) |
-| Zapis do prawdziwej bazy w trakcie developmentu | D7, kopie bazy do testów ręcznych; plik na G: tylko do odczytu do F5 |
+| Zapis do prawdziwej bazy w trakcie developmentu | D7 (identyfikator `.dev` + bezpiecznik w debug), kopie bazy do testów ręcznych; plik na G: tylko do odczytu do F5 |
 | Konwersja gubi albo przekłamuje historię | konwerter nie modyfikuje źródła; kontrola liczby wierszy i sum przed/po (kod wyjścia ≠ 0 przy różnicy); próba na kopii w F1.5; `dump_stats` porównany z liczbami z F1 |
 | Rollback do C# po przejściu | oryginalny plik EF zostaje nietknięty; tracimy tylko scrobble dopisane po konwersji |
 | Dwa pollery po aktualizacji (stara + nowa wersja) | B1 (w obrębie Tauri), D12 (wykrycie starej wersji) |

@@ -5,20 +5,19 @@ pub mod settings;
 pub mod time;
 mod tray;
 
-use std::path::Path;
 use std::sync::Mutex;
 
 use tauri::plugin::TauriPlugin;
 use tauri::{App, AppHandle, Manager, Runtime, WindowEvent};
 use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
 
-use crate::settings::LogLevel;
+use crate::paths::AppDirs;
+use crate::settings::{LogLevel, Settings};
 
 /// Label of the only window, as declared in `tauri.conf.json` (`app.windows[0].label`).
 const MAIN_WINDOW_LABEL: &str = "main";
 
-/// Log files: `<data dir>\logs\vlc-tracker.log`, rotated at ~1 MB, 5 old files kept (D9).
-const LOG_DIR_NAME: &str = "logs";
+/// Log files: `app_log_dir()\vlc-tracker.log`, rotated at ~1 MB, 5 old files kept (D9).
 const LOG_FILE_NAME: &str = "vlc-tracker";
 const LOG_MAX_FILE_SIZE: u128 = 1_000_000;
 const LOG_FILES_KEPT: usize = 5;
@@ -38,7 +37,7 @@ pub fn run() {
         // error and ask the app to exit with code 1.
         .setup(|app| {
             if let Err(error) = init(app) {
-                report_startup_failure(&error.to_string());
+                report_startup_failure(app, &error.to_string());
                 app.handle().exit(1);
             }
             Ok(())
@@ -59,20 +58,38 @@ pub fn run() {
         .expect("error while running tauri application");
 }
 
-/// Start-up work, in order: data directory → settings → logging → database → tray.
-/// Settings come first because they decide the log level.
+/// Start-up work, in order: dev check → directories → settings → logging → database → tray.
+/// Settings come before logging because they decide the log level.
 fn init(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
-    let data_dir = paths::data_dir()?;
-    let loaded = settings::load(&data_dir)?;
+    // Before anything touches the disk: a debug build with the release identifier would
+    // otherwise create and use the release directories.
+    paths::check_dev_identifier(&app.config().identifier, cfg!(debug_assertions))?;
 
-    app.handle()
-        .plugin(log_plugin(&data_dir, loaded.settings.log_level))?;
-    log::info!("Data directory: {}", data_dir.display());
-    if let Some(warning) = &loaded.warning {
+    let dirs = AppDirs::resolve(app.handle())?;
+    // Managed right away so `report_startup_failure` can find the log directory.
+    app.manage(dirs.clone());
+    let loaded = match settings::load(&dirs.settings_file()) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            // The log level comes from the settings we could not read, so start logging at
+            // the default level: the refusal then reaches the log file as well.
+            app.handle()
+                .plugin(log_plugin(Settings::default().log_level))?;
+            return Err(error.into());
+        }
+    };
+
+    app.handle().plugin(log_plugin(loaded.settings.log_level))?;
+    log::info!(
+        "Settings: {}; logs: {}",
+        dirs.settings_file().display(),
+        dirs.logs.display()
+    );
+    for warning in &loaded.warnings {
         log::warn!("{warning}");
     }
 
-    let db_path = db::db_path(&loaded.settings, &data_dir);
+    let db_path = db::db_path(&loaded.settings, &dirs.default_db_file());
     let conn = db::open(&db_path)
         .map_err(|error| format!("cannot open database {}: {error}", db_path.display()))?;
     log::info!("Database: {}", db_path.display());
@@ -87,14 +104,16 @@ fn init(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Makes a start-up failure visible: log file (if the logger is up), stderr (dev only — a
-/// release build has no console) and `startup-error.txt`, which works even before logging.
+/// release build has no console) and `startup-error.txt`, which works even before logging:
+/// in the log directory once it is known, otherwise in the temp directory.
 /// A native error dialog comes with `tauri-plugin-dialog` in F3.
-fn report_startup_failure(error: &str) {
+fn report_startup_failure(app: &App, error: &str) {
     log::error!("Startup failed: {error}");
     eprintln!("VLC Tracker: startup failed: {error}");
 
-    let data_dir = paths::data_dir().ok();
-    let path = paths::startup_error_file(data_dir.as_deref(), &std::env::temp_dir());
+    // `try_state` is `None` when `init` failed before `AppDirs` was managed.
+    let logs_dir = app.try_state::<AppDirs>().map(|dirs| dirs.logs.clone());
+    let path = paths::startup_error_file(logs_dir.as_deref(), &std::env::temp_dir());
     let text = format!(
         "{} VLC Tracker failed to start: {error}\n",
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
@@ -107,13 +126,11 @@ fn report_startup_failure(error: &str) {
     }
 }
 
-/// File logging in the data directory, plus the console in debug builds. Replaces the
-/// plugin's default targets, which would log under the bundle identifier instead.
-fn log_plugin<R: Runtime>(data_dir: &Path, level: LogLevel) -> TauriPlugin<R> {
+/// File logging in `app_log_dir()`, plus the console in debug builds.
+fn log_plugin<R: Runtime>(level: LogLevel) -> TauriPlugin<R> {
     let mut builder = tauri_plugin_log::Builder::new()
         .clear_targets()
-        .target(Target::new(TargetKind::Folder {
-            path: data_dir.join(LOG_DIR_NAME),
+        .target(Target::new(TargetKind::LogDir {
             file_name: Some(LOG_FILE_NAME.to_string()),
         }))
         .level(level.to_level_filter())

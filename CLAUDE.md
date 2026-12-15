@@ -20,8 +20,8 @@ Two stacks live side by side until F5:
 Hard rules from the plan that apply to every phase:
 
 - **Own schema, converted history** (D6): the Tauri app uses its own `scrobbles` table (snake_case, `id` = lowercase UUID v4, times as UTC RFC 3339 text with milliseconds and `Z`, e.g. `2026-12-01T12:15:01.192Z`, formatted only by `time::format_utc`). It refuses a C#/EF database; history is moved once with `convert_ef_db`, which never modifies its source. Schema changes = append a new `M::up` to `MIGRATIONS` in `src-tauri/src/db/mod.rs` — never edit an existing one.
-- **Never write to the real database in development.** Debug builds use `%LOCALAPPDATA%\VlcTracker-dev\` (D7); release builds use `%LOCALAPPDATA%\VlcTracker\` like today.
-- **Same `settings.json`**, same camelCase keys and defaults (D8); unknown keys are ignored, not deleted.
+- **Never write to the real database in development** (D7). The Tauri app uses the standard Tauri directories of its identifier; `pnpm tauri:dev` runs with `me.skic.vlctracker.dev`, so development has its own directories. A debug build with the release identifier (plain `cargo run` / `target\debug\vlc-tracker.exe`) refuses to start. The Tauri app shares no files with the C# version.
+- **Own `settings.json`** (D8): a typed serde struct (not `tauri-plugin-store`), camelCase keys, no compatibility with the C# file. An invalid file (syntax, type, unknown value, out of range) makes the app refuse to start, with the file and reason in `startup-error.txt` and the log; the file is never rewritten. Unknown keys are only warnings.
 - Rust ↔ Vue contract: Tauri commands (`invoke`) and events (`emit`/`listen`); serde with `rename_all = "camelCase"`; the frontend parses every response with a Zod schema (D4).
 
 ## Working with the user
@@ -107,10 +107,9 @@ The first Rust build takes minutes; later builds are incremental. Publish and in
 
 ## Runtime
 
-- App data lives in `%LOCALAPPDATA%\VlcTracker\`: `tracker.db` (unless `dbPath` overrides it) and `settings.json`. Tauri debug builds: `%LOCALAPPDATA%\VlcTracker-dev\`; the env var `VLC_TRACKER_DATA_DIR` overrides the data dir in any build.
-- Tauri logs: `<data dir>\logs\vlc-tracker.log`. A failed start also writes `<data dir>\startup-error.txt` (or `%TEMP%\vlc-tracker-startup-error.txt` if the data dir cannot be resolved).
-- **Before F5, never run a Tauri release build without `VLC_TRACKER_DATA_DIR`** — it would use the shared `settings.json` and, through `dbPath`, the real database.
-- `settings.json` is created with defaults on first run and **read once at startup** — changes need a restart. Keys (camelCase): `dbPath`, `percentageRequiredToScrobble` (0.7), `vlcPassword`, `saveDate`, `vlcPort` (9080), `serverPort` (9518, C# only — Tauri ignores but keeps it), `logLevel`.
+- **Tauri app** (`<id>` = `me.skic.vlctracker`, dev `me.skic.vlctracker.dev`): settings `%APPDATA%\<id>\settings.json`, database `%LOCALAPPDATA%\<id>\tracker.db` (unless `dbPath` points elsewhere), logs `%LOCALAPPDATA%\<id>\logs\vlc-tracker.log`. A failed start also writes `startup-error.txt` to the logs directory (or `%TEMP%\vlc-tracker-startup-error.txt` before the directories are known).
+- Tauri `settings.json` is created with defaults on first run (only when missing) and **read once at startup** — changes need a restart; an invalid file stops the start-up (see `startup-error.txt`). Keys (camelCase): `dbPath` (optional, null), `percentageRequiredToScrobble` (0.7, range (0, 1]), `vlcPassword` ("password"), `saveDate` (true), `vlcPort` (number, 9080), `logLevel` (`off`/`error`/`warn`/`info`/`debug`/`trace`, default `warn`).
+- **C# reference:** data in `%LOCALAPPDATA%\VlcTracker\` (`tracker.db` unless its `dbPath` overrides it, `settings.json` with its own keys incl. `serverPort`).
 - VLC must run with its HTTP interface enabled (Preferences → All → Interface → Main interfaces → Web, with a Lua HTTP password) on `vlcPort`. `VlcTracker.Service/example.http` is a ready request against VLC's `status.json`.
 - C# reference: EF migrations are applied automatically on startup (`Database.MigrateAsync()`).
 

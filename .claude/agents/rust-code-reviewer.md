@@ -64,13 +64,21 @@ compiler would have caught; report their real output in its own section.
 - **Task lifecycle:** spawned tasks whose `JoinHandle`/errors are dropped silently; a loop not
   reacting to cancellation; shutdown flush (B2) bypassed; `RunEvent::ExitRequested` handling that
   can block re-entry.
-- **Data (D6):** any schema change; `Id` not an uppercase GUID; dates not in the EF format with 7
-  fractional digits; `Date` written in UTC or `CreatedAt` in local time; EF tables touched.
-- **Isolation (D7):** the *default* data dir of a debug build must be `%LOCALAPPDATA%\VlcTracker-dev\`.
-  Explicit overrides are allowed by design (`dbPath` in the dev `settings.json`,
-  `VLC_TRACKER_DATA_DIR`). Flag code that hardcodes the release dir (`%LOCALAPPDATA%\VlcTracker\`)
-  in debug, or falls back to it or to the release `settings.json`.
-- **Settings (D8):** keys renamed, defaults changed, unknown keys dropped on write.
+- **Data (D6):** a schema change that is not a new `M::up` appended to `MIGRATIONS` (editing an
+  existing step is 🔴); `id` not a lowercase UUID; times not written through `time::format_utc`
+  (UTC RFC 3339, fixed milliseconds, `Z`) or stored in local time; EF knowledge leaking back into the
+  app crate (it lives only in `examples/convert_ef_db.rs`); `rusqlite` and `rusqlite_migration`
+  versions bumped separately.
+- **Isolation (D7):** directories come only from Tauri for the app's identifier
+  (`app_config_dir` for settings, `app_local_data_dir` for the default DB, `app_log_dir` for logs) —
+  no hand-built paths, no `%LOCALAPPDATA%\VlcTracker\`. Development is isolated by the identifier:
+  `pnpm tauri:dev` uses `me.skic.vlctracker.dev` (`tauri.dev.conf.json`). The debug guard
+  (`paths::check_dev_identifier`) must run before anything touches the disk; flag code that bypasses
+  it or writes before it. `dbPath` in `settings.json` is the only, deliberate override of the DB location.
+- **Settings (D8):** keys or defaults changed without the plan saying so; an invalid file
+  (syntax, type, enum value, range) silently falling back to defaults instead of refusing to start;
+  the settings file rewritten when it already exists; settings written from the frontend other than
+  through a Rust command.
 - **Scrobbling semantics:** `scrobbler/engine.rs` must stay pure — no I/O, no system clock, no
   Tauri types; a change in when a scrobble is saved or how `ScrobbleDuration` is computed that the
   plan does not call for.

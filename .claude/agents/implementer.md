@@ -99,10 +99,13 @@ Before you add anything:
 - **DI lifetimes:** never capture a scoped service (`DbContext`, `IScrobblesService`) in a
   singleton or hosted service — create a scope.
 - Data crossing a runtime boundary (VLC HTTP, CSV, `settings.json`) is validated, not trusted.
-- Dates: `Scrobble.Date` is local time, `CreatedAt` is UTC — be explicit about which one you use.
-- Database: the Tauri app makes **no schema change** during the refactor (D6 — same file and
-  schema as the C# version, uppercase GUIDs, EF date format). In the C# reference any model change
-  needs a migration (`dotnet ef migrations add <Name>`); never edit an applied migration.
+- Dates: in the Tauri app all stored times are UTC, written only through `time::format_utc`;
+  local time is converted at the edges (CSV import, filters from the UI). In the C# reference
+  `Scrobble.Date` is local and `CreatedAt` UTC.
+- Database (D6): the Tauri app has its own schema; a schema change = a new `M::up` appended to
+  `MIGRATIONS` in `db/mod.rs`, never an edit of an existing step. EF knowledge lives only in
+  `examples/convert_ef_db.rs`. In the C# reference any model change needs a migration
+  (`dotnet ef migrations add <Name>`); never edit an applied migration.
 - Cleanup: `IDisposable`s disposed, event handlers unsubscribed, timers stopped.
 - **Rust async:** no blocking work (rusqlite, file I/O) directly on the async runtime — use
   `spawn_blocking`; never hold a `MutexGuard` across `.await`.
