@@ -15,7 +15,8 @@ zamiast 105 MB, jedna instancja naraz, czas oglądania zapisywany także przy wy
 **Poza zakresem tego planu** (osobny plan po merge'u na `main`): pełne menu kontekstowe traya
 (wstrzymaj śledzenie, start z Windows jako przełącznik, ustawienia), UI statystyk à la Last.fm
 (top serie, heatmapa, wykresy), edycja ustawień w UI, grupowanie po serii/anime, **wdrożenie
-obsługi mpv** (w tym planie jest tylko jej analiza — F2.5).
+obsługi mpv** (w tym planie jest tylko jej analiza — F2.5), **edycja scrobbli w UI**, **folder
+pliku w scrobblach** z odtworzeniem dla historii (§5 „Folder pliku”).
 
 ---
 
@@ -99,7 +100,7 @@ Szczegóły mechanizmów: [`.claude/docs/architectural_patterns.md`](../docs/arc
 | # | Błąd dziś | Poprawka | Faza |
 |---|---|---|---|
 | B1 | Brak ochrony przed wieloma instancjami (autostart + skrót + „uruchom po instalacji” → dwa pollery, zdublowane scrobble) | `tauri-plugin-single-instance`: druga instancja pokazuje okno pierwszej i kończy się | F0 |
-| B2 | Przy zamknięciu aplikacji `ScrobbleDuration` bieżącego scrobbla nie jest zapisywany | (a) pętla pollingu reaguje na sygnał zamknięcia (`tokio::select!`) i robi flush przed wyjściem — pokrywa „Zakończ” z traya; (b) **decyzja użytkownika (2026-12-01): tak** — po zapisaniu scrobbla dodatkowo zapisywać `ScrobbleDuration` co 20 s — pokrywa też wylogowanie/zamknięcie Windows, crash i zabicie procesu (dla aplikacji z autostartu to najczęstszy koniec). Czy Tauri dostarcza `ExitRequested` przy końcu sesji Windows — **sprawdzone w F2 (źródła): nie.** tao 0.38 nie obsługuje `WM_QUERYENDSESSION`, a `WM_ENDSESSION` daje tylko `RunEvent::Exit` i od razu `std::process::exit(0)` (`tao-0.38.0/src/platform_impl/windows/event_loop.rs:2341-2353`, `tauri-runtime-wry-2.14.0/src/lib.rs:3863`). Przy wylogowaniu chroni więc tylko B2(b); potwierdzenie empiryczne w teście ręcznym F2 | F2 |
+| B2 | Przy zamknięciu aplikacji `ScrobbleDuration` bieżącego scrobbla nie jest zapisywany | (a) pętla pollingu reaguje na sygnał zamknięcia (`tokio::select!`) i robi flush przed wyjściem — pokrywa „Zakończ” z traya; (b) **decyzja użytkownika (2026-12-01): tak** — po zapisaniu scrobbla dodatkowo zapisywać `ScrobbleDuration` co 20 s — pokrywa też wylogowanie/zamknięcie Windows, crash i zabicie procesu (dla aplikacji z autostartu to najczęstszy koniec). Czy Tauri dostarcza `ExitRequested` przy końcu sesji Windows — **sprawdzone w F2 (źródła): nie.** tao 0.38 nie obsługuje `WM_QUERYENDSESSION`, a `WM_ENDSESSION` daje tylko `RunEvent::Exit` i od razu `std::process::exit(0)` (`tao-0.38.0/src/platform_impl/windows/event_loop.rs:2341-2353`, `tauri-runtime-wry-2.14.0/src/lib.rs:3863`). Przy wylogowaniu chroni więc tylko B2(b); test ręczny wylogowania pominięty (decyzja użytkownika 2026-12-15: edge case bez znaczenia). Test ręczny F2: „Zakończ” zapisał czas (B2a), zabicie procesu straciło ~2 s (B2b) | F2 |
 | B3 | Logi tylko na niewidoczną konsolę | D9 | F1 |
 | B4 | `VlcStatus.State` jako surowy string (`// TODO [MS]: Enum`) | enum `PlaybackState { Playing, Paused, Stopped }` z serde, nieznane → `Stopped` + log | F2 |
 | B5 | **Analiza przy poprawce (decyzja użytkownika 2026-12-01).** Tożsamość scrobbla = sama nazwa pliku, więc przy `FileName = "H:\"` (VLC „Otwórz folder” z albumem — patrz §0.2) kolejne utwory nie są rozróżniane: „nowy plik” nie jest wykrywany, nowy scrobble powstaje tylko przez gałąź „cofnięcie”, a gdy poprzedni utwór nie był zapisany — nowy utwór liczy się pod tytułem starego. **Pierwszy krok poprawki:** odtworzyć album przez „Otwórz folder” i zapisać kilka odpowiedzi `status.json` (przy zmianie utworu), żeby zobaczyć, co VLC naprawdę raportuje (`filename`, `title`, `currentplid`, inne pola `meta`). Dopiero na tej podstawie wybór klucza tożsamości: B `(FileName, Title)`, C `currentplid` albo inny. Do tego czasu port silnika zachowuje zachowanie 1:1, a test w F2 dokumentuje obecny błąd. Schemat i stare dane bez zmian. | F2 (analiza + poprawka po porcie 1:1) |
@@ -483,7 +484,9 @@ z etapu 2 B5 (scratchpad, nie repo) zbiera też dane do tej fazy. Do sprawdzenia
   może być zbędna;
 - co VLC raportuje po „Stop” bez zamykania programu (Q8): czy znika `information`, jaki `state`
   i `position`;
-- co raportuje przy końcu pliku, przy przejściu do następnego w playliście i w pętli (Q7).
+- co raportuje przy końcu pliku, przy przejściu do następnego w playliście i w pętli (Q7);
+- przy okazji (dla funkcji po merge'u, §5 „Folder pliku”): czy pełna ścieżka bieżącego pliku jest
+  gdzieś dostępna (`uri` w `playlist.json`?) — tylko zanotować, bez zmian w kodzie.
 
 **Dziwactwa do przeglądu** (test dokumentujący → nazwa w `engine.rs`):
 
@@ -499,6 +502,16 @@ z etapu 2 B5 (scratchpad, nie repo) zbiera też dane do tej fazy. Do sprawdzenia
 | Q8 | Tylko `paused` wstrzymuje liczenie; **`stopped` idzie ścieżką odtwarzania** | jeśli VLC po „Stop” zostawia `information`: pozycja 0 → odjęcie, potem +1 s co tick w zatrzymaniu → niedokończony plik może się zapisać | `stopped` jak `paused` (lub jak „nic nie gra”) — po sprawdzeniu w zrzutach | `stopped_state_counts_like_playing` |
 | Q9 | Flush przy zmianie pliku/resecie = `min(obejrzane, długość)`, liczony starą długością przed wyczyszczeniem kolejki; świeży scrobble ma w pamięci `video_duration = 0` do zapisu | sensowne (ochrona przed zawieszonym VLC); `0` widać tylko w statusie | zostawić z komentarzem; status bez długości (`null`) zamiast `0` | `flush_is_capped_at_the_file_length` |
 | Q10 | Checkpoint B2(b) tylko na ścieżce liczącej (nie w pauzie) | po crashu w pauzie ginie do 20 s sprzed pauzy | flush przy przejściu w pauzę (jeden `UpdateDuration`) | `checkpoint_every_20_seconds_after_save` |
+| Q11 | Tytuł brany tylko z pierwszej odpowiedzi VLC przy starcie scrobbla | **zaobserwowane w teście F2:** VLC podał `title` dopiero sekundę po `filename` → scrobble zapisany z `title = NULL` | brać tytuł przy zapisie (insert), nie przy starcie | — (dopisać) |
+| Q12 | Stop w VLC (bez zamykania) = „nic nie gra” → reset; niezapisany postęp przepada | wznowienie tego samego pliku liczy od zera | zostawić albo pamiętać postęp tego samego pliku przez krótki czas | `nothing_playing_resets` |
+
+**Ustalenia z testu ręcznego F2 (2026-12-15, VLC 3.0.24, zrzuty `status.json`):**
+- `status.json` ma **`length`** (całe sekundy; plik 82 s — estymacja dała 80), **`time`**, **`rate`**,
+  a obok `repeat` także **`loop`** (pętla playlisty) — istotne dla Q1–Q3 i Q7.
+- **Q8 rozstrzygnięte w praktyce:** zarówno koniec pliku, jak i ręczny Stop dają `state: stopped`
+  **bez `information`** (`currentplid: -1`) → `NothingPlaying`; gałąź „stopped liczy jak
+  odtwarzanie” się nie uruchamia. Do decyzji zostaje tylko, czy dla porządku traktować ją jak pauzę.
+- Pauza nie nalicza (11 s pauzy → 0 s); B2(a) i B2(b) działają (patrz B2).
 
 **Wykonanie:**
 1. **Analiza (sesja główna z użytkownikiem):** na podstawie zrzutów VLC i tabeli — dla każdego Q
@@ -671,4 +684,18 @@ B6 i pozostałe dziwactwa silnika (F2.1) przeanalizowane, każde poprawione albo
   `tauri.dev.conf.json` (`.dev`), `Cargo.toml` (nazwa pakietu → exe), teksty w trayu, CLAUDE.md
   i plan. **Musi być przed pierwszym wydaniem:** identyfikator wyznacza katalogi danych (D7) —
   zmiana po wydaniu przenosi ustawienia i bazę domyślną. Do tego czasu zostaje `me.skic.vlctracker`.
+- **Folder pliku w scrobblach — po merge'u.** Życzenie użytkownika 2026-12-15: oprócz nazwy pliku
+  przechowywać też jego **folder**. Kolejność (decyzja użytkownika):
+  1. **Edycja scrobbli w UI** (nowa funkcja po merge'u) — najpierw, bo użytkownik musi ręcznie
+     posprzątać część wpisów (m.in. 79 × `H:\` z §0.2).
+  2. **Nowa kolumna** (np. `folder TEXT NULL`) = nowe `M::up` w `MIGRATIONS`; silnik zapisuje folder
+     dla nowych scrobbli. Do sprawdzenia: skąd go wziąć — `status.json` daje tylko `meta.filename`,
+     pełna ścieżka jest prawdopodobnie w `uri` z `playlist.json` (zrzuty z etapu 2 B5 / F2.1 to
+     pokażą); to samo pytanie dla mpv (`path`, F2.5).
+  3. **Odtworzenie folderów dla istniejących scrobbli** — jednorazowy skrypt/program (np.
+     `examples/`), który szuka plików o danej nazwie w **obecnej lokalizacji** na dysku (wskazane
+     przez użytkownika katalogi) i uzupełnia `folder`. Zasady: najpierw tryb „na sucho” z raportem
+     (znaleziono / brak / kilka kandydatów), niejednoznaczne i nieznalezione zostają `NULL` (albo
+     do ręcznego rozstrzygnięcia w edycji z pkt 1); działa na kopii bazy, a na prawdziwej dopiero
+     po akceptacji raportu przez użytkownika. Uruchamiany **po** sprzątaniu z pkt 1.
 - ~~Commit setupu Claude na `main`~~ — zrobione (`9f39d28`), `refactor/tauri` od tego commita.
