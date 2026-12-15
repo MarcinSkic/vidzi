@@ -1,0 +1,18 @@
+# Supply-chain hardening (same settings as harmonify-frontend):
+# - minimumReleaseAge: a version must be at least 7 days old. Setting it explicitly
+#   also turns on minimumReleaseAgeStrict, so a younger version needs an approval
+#   prompt instead of being silently auto-excluded. For an urgent fix, exclude the
+#   exact version: minimumReleaseAgeExclude: ['vite@x.y.z']
+# - blockExoticSubdeps / strictDepBuilds: pnpm 11 defaults, spelled out explicitly.
+blockExoticSubdeps: true
+minimumReleaseAge: 10080
+minimumReleaseAgeExcludePrune: true
+trustPolicy: no-downgrade
+trustPolicyIgnoreAfter: 525600
+shellEmulator: true
+strictDepBuilds: true
+
+# No dependency currently needs an install script (Vite 8 bundles with Rolldown, not esbuild).
+# If `pnpm install` fails on an unlisted build script, add exactly that package here:
+# allowBuilds:
+#   <package>: true

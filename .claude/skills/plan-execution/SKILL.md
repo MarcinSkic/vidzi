@@ -7,17 +7,26 @@ description: "Standard workflow when executing a plan. TRIGGER when: user asks t
 
 You are the **supervisor** of this workflow. You plan, delegate, verify and report — you do
 **not** write feature code yourself. Implementation goes to the `implementer` agent, review goes
-to the `csharp-code-reviewer` agent (see §3).
+to the reviewer agent(s) for the scopes touched (see §3).
 
 ## 0. Determine scope
 
-Read `CLAUDE.md` and the plan. Identify which project(s) the plan touches (today there is one:
-`VlcTracker.Service/`; the desktop plan may add more — check the tree, not this sentence) and which
-phase(s) the user wants executed. If the user did not say which phase, ask with AskUserQuestion,
-listing the plan's phases that are not yet marked done.
+Read `CLAUDE.md` and the plan. Identify which scope(s) the plan touches and which phase(s) the
+user wants executed. If the user did not say which phase, ask with AskUserQuestion, listing the
+plan's phases that are not yet marked done.
 
-**Commands:** `dotnet csharpier format .` (repo root), `dotnet build`, `dotnet test` (once a test
-project exists) — from the root of each `.csproj` / solution.
+During the Tauri refactor there are three scopes (check the tree, not this table — parts of the
+Tauri app land phase by phase):
+
+| Scope | Root | Checks | Reviewer |
+|---|---|---|---|
+| **Rust** (Tauri backend) | `src-tauri/` | `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test` | `rust-code-reviewer` |
+| **Vue** (Tauri frontend) | repo root (`package.json`, `src/`) | `pnpm lint`, `pnpm type-check`, `pnpm vitest run` | `vue-code-reviewer` |
+| **C# reference** (read-only until F5) | `VlcTracker.Service/` | `dotnet csharpier check .` (repo root), `dotnet build` | `csharp-code-reviewer` |
+
+The implementer runs the fixing variants (`cargo fmt`, `pnpm lint:fix`,
+`dotnet csharpier format .`); the supervisor and reviewers run the checking ones above. The C#
+scope is normally untouched on `refactor/tauri` — a diff there needs a reason in the plan.
 
 ## 1. Ensure a detailed plan exists
 
@@ -26,7 +35,8 @@ project exists) — from the root of each `.csproj` / solution.
 - **Do not write any code without a detailed implementation plan.** A plan must specify:
   - concrete phases/steps with clear scope;
   - which files to create, modify, or delete;
-  - key implementation details (types, interfaces, DI registrations, migrations, NuGet packages);
+  - key implementation details (types, commands/events and their Zod schemas, crates and npm
+    packages, settings keys);
   - dependencies between phases;
   - acceptance criteria, including what must be **checked manually** (tray, UI, live VLC).
 - If the user provides a plan file — read it fully and verify it has enough detail. If anything is
@@ -84,11 +94,16 @@ for a clearly different part of the tree.
 After each report: if the agent flags a blocker, an unsanctioned deviation, or a failing check it
 could not fix, **stop and surface it to the user** instead of starting the next phase.
 
-### 3.2 Review — `csharp-code-reviewer`
+### 3.2 Review — reviewer per scope
 
-When all phases are implemented, spawn one `csharp-code-reviewer` agent for a **diff review** of
-everything the plan produced. Give it the plan file path, the project root(s), and the diff base
-(normally the uncommitted working tree; name a base commit if part of the work is committed).
+When all phases are implemented, pick reviewers by the scopes the diff touches (§0 table):
+`src-tauri/` → `rust-code-reviewer`; `src/`, `package.json` or frontend config →
+`vue-code-reviewer`; `VlcTracker.Service/` → `csharp-code-reviewer`. Several scopes touched →
+spawn several reviewers, in parallel. A change to the Rust ↔ Vue contract (command, event, serde
+type, Zod schema) always gets both the Rust and the Vue reviewer. Each runs a **diff review** of
+its scope; give it the plan file path, the scope root, and the diff base (normally the
+uncommitted working tree; name a base commit if part of the work is committed — never `main`,
+which on `refactor/tauri` contains the whole rewrite).
 
 - 🔴 and 🟡 findings you agree with → back to an `implementer` (preferably the one that wrote the
   code, via `SendMessage`) as a fix brief.
@@ -101,13 +116,17 @@ everything the plan produced. Give it the plan file path, the project root(s), a
 After each phase, a short Polish summary of what changed and anything worth attention. Do not paste
 agent reports verbatim unless that is genuinely clearest.
 
+**If the phase touched Rust, the summary ends with „Nowe w Rust”** — 3–6 points (concept → file
+with an example), built from the implementer's section of the same name. The user is a Rust
+novice; this is how they follow along (`CLAUDE.md`, „Working with the user”).
+
 ## 4. Final verification
 
-Run the checks yourself over the whole solution:
+Run the checks yourself for every scope the plan touched (§0 table), from its root:
 
-- `dotnet csharpier check .`
-- `dotnet build`
-- `dotnet test` if tests exist
+- **Rust** (`src-tauri/`): `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`
+- **Vue** (repo root): `pnpm lint`, `pnpm type-check`, `pnpm vitest run`
+- **C# reference** (`VlcTracker.Service/`): `dotnet csharpier check .` (repo root), `dotnet build`
 
 Anything failing goes back to an `implementer`, not into a hand fix by you.
 

@@ -2,68 +2,116 @@
 
 ## Project Overview
 
-VLC Tracker is a personal, Last.fm-style "scrobbler" for VLC on Windows. It polls VLC's built-in HTTP interface once a second, decides when a file has been watched/listened to long enough to count, and stores each such play ("scrobble") in a local SQLite database. Statistics are read back through a small localhost HTTP API (with a Scalar UI at `/api`).
+VLC Tracker is a personal, Last.fm-style "scrobbler" for VLC on Windows. It polls VLC's built-in HTTP interface once a second, decides when a file has been watched/listened to long enough to count, and stores each such play ("scrobble") in a local SQLite database.
 
-The HTTP API exists only because it was the quickest way to expose data — it is **not** a product requirement. The direction of travel is a proper desktop app: tray icon with a context menu and a hover tooltip showing the current scrobble, plus a Last.fm-like statistics window. Plans for that live in `.claude/.plans/`.
+The released version (C#/.NET) exposes statistics through a small localhost HTTP API (Scalar UI at `/api`). That API exists only because it was the quickest way to expose data — it is **not** a product requirement. The app is being rewritten as a native desktop app (Rust + Tauri 2 + Vue): tray icon with a tooltip showing the current scrobble, plus a statistics window. New features (full tray menu, Last.fm-like stats UI) come only after the rewrite reaches parity.
+
+## Refactor in progress
+
+Branch `refactor/tauri` is the integration branch for the rewrite; it merges into `main` only after parity is verified. The plan — phases F0–F5, decisions D1–D12, bug fixes B1–B6 — is [`.claude/.plans/Tauri — plan migracji.md`](<.claude/.plans/Tauri — plan migracji.md>). Read it before working on this branch.
+
+Two stacks live side by side until F5:
+
+| Stack | Where | Status |
+|---|---|---|
+| **Tauri app** — Rust backend + Vue frontend | repo root: `package.json`, `src/` (Vue), `src-tauri/` (Rust) | the app being built; all new work goes here |
+| **C# reference** | `VlcTracker.Service/`, `.config/dotnet-tools.json` | **read-only reference** for porting behaviour 1:1; deleted in F5. Only urgent fixes of the released version touch it, and those go to `main` |
+
+Hard rules from the plan that apply to every phase:
+
+- **Same database, same schema** (D6): the Tauri app reads and writes the existing SQLite file without any schema change — uppercase GUID `Id`, EF date format with 7 fractional digits, `Date` local, `CreatedAt` UTC, EF tables left alone.
+- **Never write to the real database in development.** Debug builds will use `%LOCALAPPDATA%\VlcTracker-dev\` (D7, lands in F1); release builds use `%LOCALAPPDATA%\VlcTracker\` like today.
+- **Same `settings.json`**, same camelCase keys and defaults (D8); unknown keys are ignored, not deleted.
+- Rust ↔ Vue contract: Tauri commands (`invoke`) and events (`emit`/`listen`); serde with `rename_all = "camelCase"`; the frontend parses every response with a Zod schema (D4).
+
+## Working with the user
+
+The user knows basic Rust from years ago — **treat them as a Rust novice**. These rules outlive the refactor:
+
+- **Simple, boring Rust over clever Rust.** Own error types via `thiserror`, `?` for propagation, `Arc<Mutex<…>>` instead of fancy concurrency structures, no custom macros, no explicit lifetimes where cloning a `String` works.
+- `unwrap()` / `expect()` only in tests, or where failure is genuinely impossible — with a comment saying why.
+- **Few dependencies**; every new crate or npm package is named in the report with a justification.
+- Comments explain *why*; at typically "Rust-y" spots (ownership when handing data to a task, `move` closures, `Send + 'static`) a short comment on *what* is also welcome.
+- **Every phase report that touched Rust ends with a „Nowe w Rust” section** — 3–6 points: which concepts appeared (e.g. `Result` and `?`, serde derive, `Arc<Mutex<T>>`, `tokio::select!`) and in which file to see an example.
 
 ## Repository Structure
 
-There is no `.sln` — the repo is a single C# project. **Run every `dotnet` command from `VlcTracker.Service/`** (except `dotnet tool restore` / csharpier, whose manifest is at the root).
+Target layout of the Tauri app is in §2 of the plan; parts of it land phase by phase — check the tree.
 
 ```
 vlc-scrobbler/
-├── .config/dotnet-tools.json        ← local tools: csharpier
-├── .claude/                         ← Claude setup (docs, agents, skills, plans)
-└── VlcTracker.Service/              ← the app (namespace VlcTracker.Service)
-    ├── Program.cs                   ← composition root: settings, DbContext, services, migrate, endpoints
-    ├── Constants.cs                 ← app-data path, shared JsonSerializerOptions
-    ├── Extensions/                  ← startup extensions (LoadSettings, ConfigureLogging)
-    ├── Models/
-    │   ├── Settings.cs / ISettings.cs
-    │   ├── Api/                     ← DTOs returned by the HTTP API + Core/Filters
-    │   └── Vlc/                     ← VLC status.json wire model
-    ├── Persistence/                 ← TrackingContext, entities, IEntityTypeConfiguration
-    ├── Migrations/                  ← EF Core migrations (generated — don't hand-edit)
-    ├── Services/                    ← ScrobblerBackgroundService, ScrobblesService, StatusService
-    ├── Web/Router.cs                ← minimal-API endpoint mapping
-    ├── Assets/logo.ico              ← app + installer icon
-    ├── vlc-tracker.iss              ← Inno Setup installer script
-    └── installer-vars.iss           ← GENERATED on every build from the .csproj (name, version)
+├── package.json, vite.config.ts, …  ← frontend tooling (pnpm), run pnpm from here
+├── src/                             ← Vue 3 frontend (main.ts, App.vue)
+│   ├── lib/                         ← utils (cn), time formatting
+│   ├── types/                       ← Zod schemas of the Rust contract (planned, F3)
+│   ├── services/tauri.ts            ← the only place calling invoke/listen (planned, F3)
+│   ├── stores/                      ← Pinia (planned, F3)
+│   ├── components/ui/               ← shadcn-vue (generated, as components are added)
+│   └── pages/main/                  ← the main window (planned, F3)
+├── src-tauri/                       ← Rust crate (lib `vlc_tracker_lib`), run cargo from here
+│   ├── Cargo.toml, tauri.conf.json, capabilities/, icons/
+│   └── src/                         ← main.rs → lib.rs; db/, vlc/, scrobbler/, tray.rs, …
+├── VlcTracker.Service/              ← C# REFERENCE (read-only, removed in F5)
+│   ├── Program.cs                   ← composition root: settings, DbContext, services, migrate, endpoints
+│   ├── Models/                      ← Settings, Api DTOs + Core/Filters, Vlc status.json wire model
+│   ├── Persistence/                 ← TrackingContext, entities, IEntityTypeConfiguration
+│   ├── Migrations/                  ← EF Core migrations (generated — don't hand-edit)
+│   ├── Services/                    ← ScrobblerBackgroundService, ScrobblesService, StatusService
+│   ├── Web/Router.cs                ← minimal-API endpoint mapping
+│   ├── Assets/logo.ico              ← app + installer icon
+│   ├── vlc-tracker.iss              ← Inno Setup installer script
+│   └── installer-vars.iss           ← GENERATED on every build from the .csproj (name, version)
+├── .config/dotnet-tools.json        ← local tools for the reference: csharpier
+└── .claude/                         ← Claude setup (docs, agents, skills, plans)
 ```
 
 ## Tech Stack
 
-- .NET 9, C# (`Nullable` + `ImplicitUsings` enabled), `Microsoft.NET.Sdk.Web` (Kestrel + minimal APIs)
-- EF Core 9 + SQLite (`Microsoft.EntityFrameworkCore.Sqlite`), code-first migrations
-- CsvHelper (CSV import of historical scrobbles)
-- `Microsoft.AspNetCore.OpenApi` + Scalar (API explorer at `http://localhost:9518/api`)
-- Formatting: CSharpier (local dotnet tool)
-- Distribution: self-contained single-file `win-x64` exe wrapped by an Inno Setup installer, autostarted via `HKCU\...\Run`
-- **No tests yet.**
+**Tauri app (being built):**
+
+- Rust (stable, `x86_64-pc-windows-msvc`), Tauri 2, `serde`; from F1 `rusqlite` (SQLite) and `thiserror`; tray, single-instance, log, autostart plugins as the phases add them
+- Vue 3 + TypeScript + Vite, Tailwind + shadcn-vue, Pinia, Zod, ESLint `@antfu/eslint-config`, Vitest; package manager **pnpm**
+- Version source of truth: `src-tauri/Cargo.toml` (D10); identifier `me.skic.vlctracker` (D11)
+- Distribution (F4): NSIS installer from `pnpm tauri build`
+
+**C# reference:** .NET 9 (`Microsoft.NET.Sdk.Web`, Kestrel + minimal APIs), EF Core 9 + SQLite, CsvHelper, OpenAPI + Scalar, CSharpier; self-contained single-file exe in an Inno Setup installer. No tests.
 
 ## Commands
 
 ```bash
-# from the repo root
-dotnet tool restore                 # once — installs csharpier
-dotnet csharpier format .           # format all C# (run after every change)
+# Tauri app — from the repo root
+pnpm install
+pnpm tauri:dev                      # run the app (Vite + Rust debug build, dev identifier)
+pnpm tauri build                    # release build + installer
+pnpm lint                           # eslint;  pnpm lint:fix to fix
+pnpm type-check                     # vue-tsc
+pnpm test:unit                      # Vitest, single run; pnpm vitest run <path> to scope it
+pnpm build                          # frontend build only
 
-# from VlcTracker.Service/
+# Rust — from src-tauri/
+cargo fmt                           # format (never format by hand)
+cargo clippy -- -D warnings         # must be warning-free
+cargo test
+cargo build
+
+# C# reference — csharpier from the repo root, the rest from VlcTracker.Service/
+dotnet tool restore && dotnet csharpier format .
 dotnet build
 dotnet run                          # needs VLC with the web interface on (see Runtime below)
-dotnet ef migrations add <Name>     # requires the dotnet-ef global tool
 ```
 
-Publish and installer build: see [.claude/docs/build.md](.claude/docs/build.md).
+The first Rust build takes minutes; later builds are incremental. Publish and installer build of the C# version: see [.claude/docs/build.md](.claude/docs/build.md).
 
 ## Runtime
 
-- App data lives in `%LOCALAPPDATA%\VlcTracker\`: `tracker.db` (unless `dbPath` overrides it) and `settings.json`.
-- `settings.json` is created with defaults on first run and **read once at startup** — changes need a restart. Keys (camelCase): `dbPath`, `percentageRequiredToScrobble` (0.7), `vlcPassword`, `saveDate`, `vlcPort` (9080), `serverPort` (9518), `logLevel`.
+- App data lives in `%LOCALAPPDATA%\VlcTracker\`: `tracker.db` (unless `dbPath` overrides it) and `settings.json`. Tauri debug builds: `%LOCALAPPDATA%\VlcTracker-dev\` (planned, F1).
+- `settings.json` is created with defaults on first run and **read once at startup** — changes need a restart. Keys (camelCase): `dbPath`, `percentageRequiredToScrobble` (0.7), `vlcPassword`, `saveDate`, `vlcPort` (9080), `serverPort` (9518, C# only — Tauri ignores but keeps it), `logLevel`.
 - VLC must run with its HTTP interface enabled (Preferences → All → Interface → Main interfaces → Web, with a Lua HTTP password) on `vlcPort`. `VlcTracker.Service/example.http` is a ready request against VLC's `status.json`.
-- Migrations are applied automatically on startup (`Database.MigrateAsync()`).
+- C# reference: EF migrations are applied automatically on startup (`Database.MigrateAsync()`).
 
-## Key Conventions
+## Key Conventions (C# reference)
+
+These describe the reference implementation — what to port, not how to write Rust. Tauri-side conventions are in the plan (§1, §2) and in [.claude/docs/frontend_conventions.md](.claude/docs/frontend_conventions.md); they move here in F5.
 
 - **Interface + implementation** for every service (`IScrobblesService`/`ScrobblesService`), registered in `Program.cs`. Primary constructors for DI.
 - **Lifetimes matter:** `StatusService` is a singleton (shared live state), `ScrobblesService` is scoped (owns a `DbContext`). The hosted `ScrobblerBackgroundService` reaches scoped services through `IServiceScopeFactory`, never by direct injection.
@@ -77,8 +125,15 @@ Publish and installer build: see [.claude/docs/build.md](.claude/docs/build.md).
 
 | File | When to check |
 |---|---|
-| [.claude/docs/architectural_patterns.md](.claude/docs/architectural_patterns.md) | Touching the scrobbling logic, services, persistence, statistics, or adding a feature |
-| [.claude/docs/build.md](.claude/docs/build.md) | Publishing, building the installer, versioning, releasing |
+| [.claude/.plans/Tauri — plan migracji.md](<.claude/.plans/Tauri — plan migracji.md>) | Any work on `refactor/tauri` |
+| [.claude/docs/architectural_patterns.md](.claude/docs/architectural_patterns.md) | Porting or touching the scrobbling logic, persistence, statistics (describes the C# reference until F5) |
+| [.claude/docs/frontend_conventions.md](.claude/docs/frontend_conventions.md) | Writing or reviewing Vue/TypeScript in `src/` |
+| [.claude/docs/build.md](.claude/docs/build.md) | Publishing, building the installer, versioning, releasing (C# until F4) |
+
+## Agents
+
+- `implementer` — writes code in any scope.
+- Reviewers (read-only) by scope: `rust-code-reviewer` (`src-tauri/`), `vue-code-reviewer` (`src/` and frontend config), `csharp-code-reviewer` (`VlcTracker.Service/`, kept until F5).
 
 ## Skills
 

@@ -1,5 +1,7 @@
 # Build Documentation — vlc-scrobbler
 
+> **Tauri refactor:** this file describes the build and release of the **C# version** (still the released one). It is rewritten for `pnpm tauri build` + NSIS in F4 of [the migration plan](<../.plans/Tauri — plan migracji.md>).
+
 ## Prerequisites
 
 - .NET 9 SDK (10.0 SDK is also installed on the dev machine)

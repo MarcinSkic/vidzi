@@ -1,5 +1,7 @@
 # Architectural Patterns
 
+> **Tauri refactor:** this file describes the **C# reference** (`VlcTracker.Service/`) — the behaviour the Tauri app ports 1:1. It is rewritten for the Tauri app in F5 of [the migration plan](<../.plans/Tauri — plan migracji.md>).
+
 Companion to `CLAUDE.md`. `CLAUDE.md` states the conventions; this file explains the mechanisms behind them.
 
 Paths are relative to `VlcTracker.Service/` and given without line numbers — grep for the named symbol. If a path here disagrees with the actual tree, the tree wins; fix this file.

@@ -156,7 +156,7 @@ ale przy nowicjuszu w Rust wolimy krótkie, czytelne kroki jeden po drugim.
 
 ### F0 — Szkielet i narzędzia
 
-**Cel:** pusta aplikacja Tauri uruchamia się z `pnpm tauri dev`, ma ikonę w trayu z „Zakończ”,
+**Cel:** pusta aplikacja Tauri uruchamia się z `pnpm tauri:dev`, ma ikonę w trayu z „Zakończ”,
 jest tylko jedna instancja; repo i dokumentacja Claude wiedzą o dwóch stackach.
 
 1. **Wymagania:** Visual Studio Build Tools 2022 z narzędziami MSVC C++ i Windows SDK 10.0.22621 —
@@ -183,12 +183,14 @@ jest tylko jedna instancja; repo i dokumentacja Claude wiedzą o dwóch stackach
      `cargo test`) i frontendu (`pnpm lint:fix`, `pnpm type-check`, `pnpm vitest run`), oraz wymóg
      sekcji „Nowe w Rust” w raporcie;
    - nowy agent `vue-code-reviewer` — przeniesiony z harmonify, odwołujący się do docs tego repo;
-   - `csharp-code-reviewer` → zastąpiony przez `rust-code-reviewer` (ta sama struktura; sekcje A–E
+   - nowy `rust-code-reviewer` obok `csharp-code-reviewer` (**decyzja użytkownika 2026-12-01:**
+     agent C# zostaje dla referencji i znika w F5) — ta sama struktura; sekcje A–E
      przepisane: ownership/klonowanie, `unwrap` w kodzie produkcyjnym, blokowanie w async,
      trzymanie `MutexGuard` przez `.await`, zgodność kontraktu serde ↔ Zod);
    - `plan-execution` — trzy zakresy: Rust / Vue / C#-referencja.
 
-**Kryterium odbioru:** `pnpm tauri dev` → ikona w trayu, „Pokaż okno” pokazuje okno, X chowa,
+**Kryterium odbioru:** `pnpm tauri:dev` (dev z identyfikatorem `me.skic.vlctracker.dev` — z review F0,
+żeby single-instance nie kolidował z zainstalowanym release) → ikona w trayu, „Pokaż okno” pokazuje okno, X chowa,
 „Zakończ” zamyka; drugie uruchomienie nie tworzy drugiej ikony. `cargo clippy -- -D warnings`,
 `pnpm lint`, `pnpm type-check` przechodzą.
 
