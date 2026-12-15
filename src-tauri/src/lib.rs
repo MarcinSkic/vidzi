@@ -1,18 +1,26 @@
 pub mod db;
 pub mod error;
+mod old_version;
 pub mod paths;
+pub mod scrobbler;
 pub mod settings;
+pub mod status;
 pub mod time;
 mod tray;
+pub mod vlc;
 
+use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use tauri::plugin::TauriPlugin;
-use tauri::{App, AppHandle, Manager, Runtime, WindowEvent};
+use tauri::{App, AppHandle, ExitRequestApi, Manager, RunEvent, Runtime, WindowEvent};
 use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
 
 use crate::paths::AppDirs;
+use crate::scrobbler::service::ScrobblerHandle;
 use crate::settings::{LogLevel, Settings};
+use crate::status::StatusState;
 
 /// Label of the only window, as declared in `tauri.conf.json` (`app.windows[0].label`).
 const MAIN_WINDOW_LABEL: &str = "main";
@@ -21,6 +29,9 @@ const MAIN_WINDOW_LABEL: &str = "main";
 const LOG_FILE_NAME: &str = "vlc-tracker";
 const LOG_MAX_FILE_SIZE: u128 = 1_000_000;
 const LOG_FILES_KEPT: usize = 5;
+
+/// How long closing the app waits for the scrobbler's final flush (B2a).
+const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -45,21 +56,71 @@ pub fn run() {
         .on_window_event(|window, event| {
             // X hides the window to the tray instead of closing it; the app keeps running.
             // `app.exit(0)` from the tray menu does not go through `CloseRequested`,
-            // so this does not block quitting. It does emit `RunEvent::ExitRequested
-            // { code: Some(0), .. }` — the F2 shutdown flush must not `prevent_exit()` forever on it.
+            // so this does not block quitting; it goes through `on_exit_requested` below.
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();
             }
         })
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         // The only place we let the app panic: if the Tauri runtime itself cannot
         // start, there is nothing to fall back to.
-        .expect("error while running tauri application");
+        .expect("error while building tauri application")
+        // Called on the main thread for app-level events; nothing here may block it.
+        .run(|app, event| match event {
+            RunEvent::ExitRequested { code, api, .. } => on_exit_requested(app, code, &api),
+            RunEvent::Exit => {
+                // At a Windows logoff/shutdown this comes without `ExitRequested` before it,
+                // and the process ends right after, so the line is flushed by hand. Source:
+                // tao 0.38 `platform_impl/windows/event_loop.rs` — `WM_QUERYENDSESSION` is not
+                // handled, `WM_ENDSESSION` calls `loop_destroyed()` (→ `RunEvent::Exit`) and
+                // then `std::process::exit(0)`. To be confirmed by the manual logoff test.
+                log::info!("Exit");
+                log::logger().flush();
+            }
+            _ => {}
+        });
 }
 
-/// Start-up work, in order: dev check → directories → settings → logging → database → tray.
-/// Settings come before logging because they decide the log level.
+/// B2(a): before the app exits, let the scrobbler store the watched time of the current
+/// scrobble. The exit is put on hold, the task is told to stop, and once it reports back (or
+/// after `EXIT_FLUSH_TIMEOUT`) we exit again with the original code. That second
+/// `ExitRequested` passes straight through, because `stop()` hands out the receiver only once.
+/// Not reached at a Windows logoff according to the tao 0.38 sources (see the `RunEvent::Exit`
+/// arm; to be confirmed by the manual logoff test) — B2(b) covers that case.
+fn on_exit_requested(app: &AppHandle, code: Option<i32>, api: &ExitRequestApi) {
+    // `None` when `init` failed before the scrobbler started: nothing to flush.
+    let Some(scrobbler) = app.try_state::<ScrobblerHandle>() else {
+        return;
+    };
+    let Some(done) = scrobbler.stop() else {
+        return;
+    };
+    // `code` is `None` when the last window closed by itself; ours only hides, but if it
+    // happens it is a normal exit.
+    let code = code.unwrap_or(0);
+    log::info!("Exit requested (code {code}), flushing current scrobble");
+    api.prevent_exit();
+
+    // Waiting here would block the main thread, which the flush needs (status events), so
+    // the wait runs as a task. `move` gives the task its own `AppHandle` clone and `done`.
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        match tokio::time::timeout(EXIT_FLUSH_TIMEOUT, done).await {
+            // `Err` inside `Ok` = the task ended without reporting (it panicked) — also done.
+            Ok(_) => log::info!("Current scrobble flushed, exiting"),
+            Err(_) => log::warn!(
+                "Scrobbler did not stop within {} s, exiting anyway",
+                EXIT_FLUSH_TIMEOUT.as_secs()
+            ),
+        }
+        app.exit(code);
+    });
+}
+
+/// Start-up work, in order: dev check → directories → settings → logging → database → tray →
+/// status → scrobbler. Settings come before logging because they decide the log level.
+/// The scrobbler starts last: a failure before it leaves no poller running.
 fn init(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     // Before anything touches the disk: a debug build with the release identifier would
     // otherwise create and use the release directories.
@@ -97,10 +158,48 @@ fn init(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     // `manage` hands the value over to Tauri (it moves in); commands get it back later
     // through `State<…>`. `Mutex` because commands may run on several threads at once.
     app.manage(Mutex::new(conn));
-    app.manage(loaded);
 
     tray::create(app)?;
+
+    let status = StatusState::new(loaded.warnings.clone());
+    app.manage(status.clone());
+    let scrobbler = scrobbler::service::start(app.handle(), &loaded.settings, status.clone())?;
+    app.manage(scrobbler);
+    app.manage(loaded);
+
+    check_old_version(app.handle(), status);
+    remove_stale_startup_errors(&dirs.logs, &std::env::temp_dir());
     Ok(())
+}
+
+/// D12: warns in the status when the old C# version still runs. `tasklist` takes a moment,
+/// so it runs on a blocking thread and the start-up does not wait for it.
+fn check_old_version(app: &AppHandle, status: StatusState) {
+    // `move`: the closure runs on another thread, so it takes its own `AppHandle` and status.
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || match old_version::is_running() {
+        Ok(true) => {
+            log::warn!("{}", old_version::WARNING);
+            status.add_warning(&app, old_version::WARNING.to_string());
+        }
+        Ok(false) => {}
+        Err(error) => log::warn!("Cannot check for the old version (tasklist): {error}"),
+    });
+}
+
+/// A successful start makes an earlier `startup-error.txt` misleading, so it goes — both the
+/// one in the log directory and the temp-directory fallback.
+fn remove_stale_startup_errors(logs_dir: &Path, temp_dir: &Path) {
+    for path in [
+        paths::startup_error_file(Some(logs_dir), temp_dir),
+        paths::startup_error_file(None, temp_dir),
+    ] {
+        match std::fs::remove_file(&path) {
+            Ok(()) => log::info!("Removed stale {}", path.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => log::warn!("Cannot remove {}: {error}", path.display()),
+        }
+    }
 }
 
 /// Makes a start-up failure visible: log file (if the logger is up), stderr (dev only — a

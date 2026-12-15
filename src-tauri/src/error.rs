@@ -51,6 +51,10 @@ pub enum AppError {
     )]
     LegacySchema,
 
+    /// Building the HTTP client for VLC failed.
+    #[error("HTTP client error: {0}")]
+    Http(#[from] reqwest::Error),
+
     /// Resolving the app's directories (`app.path()`) failed.
     #[error("Tauri error: {0}")]
     Tauri(#[from] tauri::Error),

@@ -99,11 +99,11 @@ Szczegóły mechanizmów: [`.claude/docs/architectural_patterns.md`](../docs/arc
 | # | Błąd dziś | Poprawka | Faza |
 |---|---|---|---|
 | B1 | Brak ochrony przed wieloma instancjami (autostart + skrót + „uruchom po instalacji” → dwa pollery, zdublowane scrobble) | `tauri-plugin-single-instance`: druga instancja pokazuje okno pierwszej i kończy się | F0 |
-| B2 | Przy zamknięciu aplikacji `ScrobbleDuration` bieżącego scrobbla nie jest zapisywany | (a) pętla pollingu reaguje na sygnał zamknięcia (`tokio::select!`) i robi flush przed wyjściem — pokrywa „Zakończ” z traya; (b) **decyzja użytkownika (2026-12-01): tak** — po zapisaniu scrobbla dodatkowo zapisywać `ScrobbleDuration` co 20 s — pokrywa też wylogowanie/zamknięcie Windows, crash i zabicie procesu (dla aplikacji z autostartu to najczęstszy koniec). Czy Tauri dostarcza `ExitRequested` przy końcu sesji Windows — **sprawdzić w F2, nie zakładać** | F2 |
+| B2 | Przy zamknięciu aplikacji `ScrobbleDuration` bieżącego scrobbla nie jest zapisywany | (a) pętla pollingu reaguje na sygnał zamknięcia (`tokio::select!`) i robi flush przed wyjściem — pokrywa „Zakończ” z traya; (b) **decyzja użytkownika (2026-12-01): tak** — po zapisaniu scrobbla dodatkowo zapisywać `ScrobbleDuration` co 20 s — pokrywa też wylogowanie/zamknięcie Windows, crash i zabicie procesu (dla aplikacji z autostartu to najczęstszy koniec). Czy Tauri dostarcza `ExitRequested` przy końcu sesji Windows — **sprawdzone w F2 (źródła): nie.** tao 0.38 nie obsługuje `WM_QUERYENDSESSION`, a `WM_ENDSESSION` daje tylko `RunEvent::Exit` i od razu `std::process::exit(0)` (`tao-0.38.0/src/platform_impl/windows/event_loop.rs:2341-2353`, `tauri-runtime-wry-2.14.0/src/lib.rs:3863`). Przy wylogowaniu chroni więc tylko B2(b); potwierdzenie empiryczne w teście ręcznym F2 | F2 |
 | B3 | Logi tylko na niewidoczną konsolę | D9 | F1 |
 | B4 | `VlcStatus.State` jako surowy string (`// TODO [MS]: Enum`) | enum `PlaybackState { Playing, Paused, Stopped }` z serde, nieznane → `Stopped` + log | F2 |
 | B5 | **Analiza przy poprawce (decyzja użytkownika 2026-12-01).** Tożsamość scrobbla = sama nazwa pliku, więc przy `FileName = "H:\"` (VLC „Otwórz folder” z albumem — patrz §0.2) kolejne utwory nie są rozróżniane: „nowy plik” nie jest wykrywany, nowy scrobble powstaje tylko przez gałąź „cofnięcie”, a gdy poprzedni utwór nie był zapisany — nowy utwór liczy się pod tytułem starego. **Pierwszy krok poprawki:** odtworzyć album przez „Otwórz folder” i zapisać kilka odpowiedzi `status.json` (przy zmianie utworu), żeby zobaczyć, co VLC naprawdę raportuje (`filename`, `title`, `currentplid`, inne pola `meta`). Dopiero na tej podstawie wybór klucza tożsamości: B `(FileName, Title)`, C `currentplid` albo inny. Do tego czasu port silnika zachowuje zachowanie 1:1, a test w F2 dokumentuje obecny błąd. Schemat i stare dane bez zmian. | F2 (analiza + poprawka po porcie 1:1) |
-| B6 | Notatka użytkownika „InRepeat nie do końca działa?” i „nie działa dla plików krótszych niż 7 s” | **Nie naprawiamy w parytecie** — test w F2 dokumentuje obecne zachowanie, poprawka jako osobne zadanie po merge'u | — |
+| B6 | Notatka użytkownika „InRepeat nie do końca działa?” i „nie działa dla plików krótszych niż 7 s” | ~~Nie naprawiamy w parytecie~~ → **zmienione 2026-12-15 (decyzja użytkownika):** test w F2 dokumentuje obecne zachowanie, analiza i poprawka w F2.1 (Q3, Q7) razem z pozostałymi dziwactwami silnika | F2.1 |
 
 ---
 
@@ -140,6 +140,7 @@ vlc-scrobbler/
 │       ├── scrobbler/
 │       │   ├── engine.rs             ← CZYSTA maszyna stanów + testy
 │       │   └── service.rs            ← pętla tokio: poll → engine → efekty (DB, status)
+│       ├── old_version.rs            ← D12: wykrycie działającej wersji C# (tasklist)
 │       ├── status.rs                 ← StatusState (Arc<Mutex<Status>>) + emit "status-changed"
 │       ├── commands.rs               ← #[tauri::command] dla UI
 │       └── tray.rs                   ← ikona, tooltip, menu (Pokaż / Zakończ)
@@ -151,7 +152,7 @@ vlc-scrobbler/
 
 ## 3. Fazy
 
-Kolejność ścisła: F0 → F1 → F1.5 (nowy schemat + konwerter) → F1.6 (ustawienia, ścieżki i logi po tauriemu) → F2 → F2.5 (analiza mpv) → F3 → F4 → F5. F1 i część F3 (frontend) mogłyby iść równolegle,
+Kolejność ścisła: F0 → F1 → F1.5 (nowy schemat + konwerter) → F1.6 (ustawienia, ścieżki i logi po tauriemu) → F2 → F2.1 (dziwactwa silnika z C#) → F2.5 (analiza mpv) → F3 → F4 → F5. F1 i część F3 (frontend) mogłyby iść równolegle,
 ale przy nowicjuszu w Rust wolimy krótkie, czytelne kroki jeden po drugim.
 
 ### F0 — Szkielet i narzędzia
@@ -462,6 +463,56 @@ tworzy wiersz w bazie dev z poprawnymi polami; „Zakończ” z traya w trakcie 
 **Nowe w Rust (oczekiwane):** enumy z danymi i `match`, `&mut self`, `Vec<Effect>` jako sposób
 oddzielenia logiki od I/O, `async`/`.await`, `tokio::select!`, `Arc<Mutex<T>>`, `move` w taskach.
 
+### F2.1 — Dziwactwa silnika z C#: analiza i poprawki
+
+> Dodane 2026-12-15 na prośbę użytkownika, po porcie 1:1 w F2. Port zachował świadomie
+> nieintuicyjne zachowania wersji C#; każde z nich ma w `src-tauri/src/scrobbler/engine.rs` test,
+> który je dokumentuje. Ta faza przegląda je jedno po drugim: **co nie ma sensu — poprawiamy, co
+> ma — zostaje z komentarzem „dlaczego”**. Rozszerza parytet (wcześniej B6 było „po merge'u”).
+
+**Cel:** silnik liczy to, co użytkownik intuicyjnie uważa za „obejrzane”, a każde zachowanie
+odbiegające od intuicji jest albo poprawione, albo opisane jako świadoma decyzja.
+
+**Kolejność:** po F2 (w tym etapie 2 B5 — oba zmieniają `engine.rs`, a poprawka B5 może zmienić
+odpowiedzi na Q1/Q2), przed F2.5.
+
+**Wejście do analizy — dane z prawdziwego VLC.** Skrypt zbierający `status.json` + `playlist.json`
+z etapu 2 B5 (scratchpad, nie repo) zbiera też dane do tej fazy. Do sprawdzenia w zrzutach:
+- czy `status.json` podaje **`length`** (długość w sekundach), **`time`** i **`rate`** (szybkość
+  odtwarzania) — C# ich nie używa; jeśli są wiarygodne, estymacja długości (Q2) i część Q1/Q3
+  może być zbędna;
+- co VLC raportuje po „Stop” bez zamykania programu (Q8): czy znika `information`, jaki `state`
+  i `position`;
+- co raportuje przy końcu pliku, przy przejściu do następnego w playliście i w pętli (Q7).
+
+**Dziwactwa do przeglądu** (test dokumentujący → nazwa w `engine.rs`):
+
+| # | Zachowanie dziś (C# = Rust po F2) | Skutek | Kierunek do oceny | Test |
+|---|---|---|---|---|
+| Q1 | Czas oglądania = liczba odpytań, w których VLC „grał” (+1 s na tick), nie zegar ani `time` z VLC | przy `rate` ≠ 1 liczy czas rzeczywisty, nie czas filmu; wolne odpowiedzi VLC zaniżają wynik | liczyć z `now` (różnica czasu między tickami, z limitem) albo z `time`/`rate` VLC | `full_watch_inserts_once_and_updates_on_file_change`, `checkpoint_uses_time_not_poll_count` |
+| Q2 | Długość pliku **szacowana**: `1 s / zmiana position`, mediana z 7 ostatnich; `video_duration` obcięte do pełnych sekund | długość przybliżona; pierwsze sekundy każdego pliku bez długości | `length` z VLC, jeśli wiarygodne (fallback: obecna estymacja); bez obcinania | `median_ignores_a_single_jump`, `flush_is_capped_at_the_file_length` |
+| Q3 | Zapis wymaga **dokładnie 7** pomiarów długości | plik < ~7 s nigdy się nie zapisze (B6); każdy plik musi grać ≥ ~7 s, nawet gdy próg minął wcześniej | z dokładną długością (Q2) warunek znika; inaczej mniejsze minimum | `b6_short_file_played_once_is_never_saved`, `b6_short_file_on_repeat_is_saved_only_on_the_third_loop` |
+| Q4 | W pauzie (i przy `total == 0`) `last_position` nie jest aktualizowane | przewinięcie w pauzie „wychodzi” po wznowieniu: do tyłu odejmuje czas, do przodu daje fałszywy pomiar długości | aktualizować pozycję także w pauzie | `pause_does_not_count` |
+| Q5 | Przewinięcie do tyłu przed zapisem: `max(current − cofnięty fragment − 1, 0)`, potem `+1` w tym samym ticku | wynik poprawny, zapis mylący | uprościć zapis (bez zmiany wyniku) | `seek_back_before_save_subtracts`, `seek_back_further_than_counted_floors_at_zero` |
+| Q6 | Przewinięcie do tyłu **po** zapisie = nowy scrobble (od razu, o dowolną odległość) | cofnięcie o 5 s po zapisie zaczyna nowy scrobble, a stary dostaje czas do chwili cofnięcia | nowy scrobble tylko przy powrocie blisko początku (próg do ustalenia); mały seek = odejmowanie jak przed zapisem | `seek_back_after_save_is_a_new_scrobble` |
+| Q7 | `in_repeat` czytane tylko przy starcie scrobbla (notatka użytkownika: „InRepeat nie do końca działa?”, B6) | włączenie pętli w trakcie nie oznacza bieżącego odtworzenia; pierwsze odtworzenie przed pętlą nigdy nie ma `in_repeat` | ustalić, co `in_repeat` ma znaczyć (statystyka „powtórki”?), potem: `repeat` przy zapisie albo „to samo pole co poprzedni scrobble” | `b6_in_repeat_is_taken_when_the_scrobble_starts` |
+| Q8 | Tylko `paused` wstrzymuje liczenie; **`stopped` idzie ścieżką odtwarzania** | jeśli VLC po „Stop” zostawia `information`: pozycja 0 → odjęcie, potem +1 s co tick w zatrzymaniu → niedokończony plik może się zapisać | `stopped` jak `paused` (lub jak „nic nie gra”) — po sprawdzeniu w zrzutach | `stopped_state_counts_like_playing` |
+| Q9 | Flush przy zmianie pliku/resecie = `min(obejrzane, długość)`, liczony starą długością przed wyczyszczeniem kolejki; świeży scrobble ma w pamięci `video_duration = 0` do zapisu | sensowne (ochrona przed zawieszonym VLC); `0` widać tylko w statusie | zostawić z komentarzem; status bez długości (`null`) zamiast `0` | `flush_is_capped_at_the_file_length` |
+| Q10 | Checkpoint B2(b) tylko na ścieżce liczącej (nie w pauzie) | po crashu w pauzie ginie do 20 s sprzed pauzy | flush przy przejściu w pauzę (jeden `UpdateDuration`) | `checkpoint_every_20_seconds_after_save` |
+
+**Wykonanie:**
+1. **Analiza (sesja główna z użytkownikiem):** na podstawie zrzutów VLC i tabeli — dla każdego Q
+   decyzja: poprawić (jak) / zostawić (dlaczego). Decyzje dopisane do tej sekcji.
+2. **Poprawki (implementer):** każda zmiana = zmieniony test dokumentujący (nazwa i asercja mówią
+   o nowym zachowaniu) + nowy test przypadku, który był błędny. Q, które zostają, dostają komentarz
+   „dlaczego” w kodzie. Bez zmian schematu bazy i kontraktu (chyba że Q9 zmieni `Status`).
+3. **F5:** test równoległy z wersją C# — różnice wyjaśnione przez poprawione Q są oczekiwane
+   (jak przy B2/B5); lista Q z decyzją „poprawić” trafia do kryteriów porównania.
+
+**Kryterium odbioru:** każde Q ma zapisaną decyzję; `cargo fmt --check`, `cargo clippy
+--all-targets -- -D warnings`, `cargo test` zielone; test ręczny z VLC dla poprawionych Q (np. krótki
+plik < 7 s, Stop bez zamykania VLC, przewinięcie w pauzie).
+
 ### F2.5 — Analiza: obsługa odtwarzacza mpv (tylko analiza)
 
 > Dodane na prośbę użytkownika (2026-12-01): znajomi polecają [mpv](https://mpv.io) jako
@@ -593,7 +644,7 @@ aplikacja startuje po zalogowaniu, ikona w trayu, scrobbluje do bazy z `settings
    gałęzi po potwierdzeniu użytkownika.
 
 **Kryterium odbioru planu:** wszystkie wiersze §0.1 zrealizowane, B1–B4 naprawione, B5 przeanalizowane i naprawione wg analizy,
-B6 udokumentowane jako osobne zadanie; `main` zawiera wyłącznie wersję Tauri.
+B6 i pozostałe dziwactwa silnika (F2.1) przeanalizowane, każde poprawione albo opisane jako świadoma decyzja; `main` zawiera wyłącznie wersję Tauri.
 
 ---
 

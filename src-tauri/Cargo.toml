@@ -38,6 +38,12 @@ regex = "1"
 chrono = { version = "0.4", features = ["serde"] }
 csv = "1"
 uuid = { version = "1", features = ["v4"] }
+# HTTP client for VLC's status.json. Plain HTTP to localhost only, so no TLS, no HTTP/2 and
+# no system proxy (default features would compile in rustls with a C crypto library).
+reqwest = { version = "0.13", default-features = false }
+# Already pulled in by Tauri (its async runtime); listed directly for the features Tauri does
+# not enable: `time` (interval, timeout), `macros` (`tokio::select!`). `sync` = oneshot channels.
+tokio = { version = "1", features = ["time", "macros", "sync"] }
 
 [dev-dependencies]
 tempfile = "3"
