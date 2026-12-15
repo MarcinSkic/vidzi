@@ -5,8 +5,10 @@
 //! (database, status). That split is what makes the logic testable without VLC or a database.
 //!
 //! The comments `// C#: Name` point to the C# method each part comes from; they go away in F5
-//! together with the C# reference. Known quirks of the C# version are kept on purpose (B5, B6
-//! and the tests at the bottom document them).
+//! together with the C# reference. Known quirks of the C# version are kept on purpose (B6 —
+//! the tests at the bottom document them). Deliberate differences from C#: the **B5 fix**
+//! (identity = VLC playlist item + file name, title refreshed until the save), B2(b)
+//! checkpoints, and the `TimedOut` / `NothingPlaying` handling.
 
 use std::collections::VecDeque;
 
@@ -67,6 +69,9 @@ pub struct Engine {
     total_duration_queue: VecDeque<f64>,
     /// B2(b): when the watched time was last written (the insert counts). `None` until saved.
     last_checkpoint: Option<DateTime<Utc>>,
+    /// B5 fix: VLC's playlist item id (`currentplid`) of the current scrobble. Kept only here,
+    /// not in the database.
+    current_plid: Option<i64>,
 }
 
 impl Engine {
@@ -139,14 +144,17 @@ impl Engine {
         settings: &EngineSettings,
         effects: &mut Vec<Effect>,
     ) {
-        // B5: the identity of a scrobble is the file name only. When VLC plays a folder
-        // ("Open folder"), every track reports the same name (e.g. `H:\`), so a track change
-        // is not seen here. Kept 1:1 until the B5 analysis.
+        // B5 fix (C# compared the file name only): the identity of a scrobble is the file name
+        // *and* VLC's playlist item. Every track of an audio CD has the same "file name" (`H:\`),
+        // but its own `currentplid`; looping or seeking keeps the `currentplid`.
         // Decided first and acted on after the `match`: `set_new_scrobble` needs `&mut self`,
         // which is not allowed while `&self.current` is still borrowed by the `match`.
         let new_scrobble_message = match &self.current {
             None => Some("New Scrobble: opened VLC"),
-            Some(scrobble) if scrobble.file_name != meta.filename => {
+            Some(scrobble)
+                if scrobble.file_name != meta.filename
+                    || plid_changed(self.current_plid, status.current_plid) =>
+            {
                 Some("New Scrobble: changed file")
             }
             Some(_) => None,
@@ -155,6 +163,15 @@ impl Engine {
             self.set_new_scrobble(status, meta, now, settings, effects);
             self.set_status(message, effects);
             return;
+        }
+
+        // Q11: VLC may send the title a poll or two after the file name, so until the insert
+        // the title follows VLC. A missing title does not wipe one we already have. After the
+        // insert the title stays as written (no extra database update for it).
+        if !self.saved
+            && let (Some(scrobble), Some(title)) = (self.current.as_mut(), meta.title.clone())
+        {
+            scrobble.title = Some(title);
         }
 
         self.try_calculate_total_duration(status.position);
@@ -267,6 +284,7 @@ impl Engine {
         self.last_position = status.position;
         self.saved = false;
         self.last_checkpoint = None;
+        self.current_plid = status.current_plid;
 
         // Built by hand rather than with `Scrobble::new`, which reads the system clock.
         // `video_duration` is the (just cleared, so 0) median, as in C#; the insert overwrites it.
@@ -296,6 +314,7 @@ impl Engine {
         self.last_position = 0.0;
         self.saved = false;
         self.last_checkpoint = None;
+        self.current_plid = None;
     }
 
     // C#: TrySaveCurrentScrobbleTime — only a saved scrobble has a row to update.
@@ -327,6 +346,16 @@ impl Engine {
     }
 }
 
+/// B5 fix: has VLC moved to another playlist item? When either id is unknown (an old VLC or an
+/// odd answer without `currentplid`) we cannot tell, so only the file name decides — the old
+/// behaviour.
+fn plid_changed(current: Option<i64>, new: Option<i64>) -> bool {
+    match (current, new) {
+        (Some(current), Some(new)) => current != new,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,6 +371,9 @@ mod tests {
         }
     }
 
+    /// Playlist item id used by the helpers that do not care about it.
+    const PLID: i64 = 4;
+
     fn poll(file: &str, title: Option<&str>, position: f64, state: PlaybackState) -> VlcPoll {
         poll_repeat(file, title, position, state, false)
     }
@@ -353,10 +385,27 @@ mod tests {
         state: PlaybackState,
         repeat: bool,
     ) -> VlcPoll {
+        poll_full(Some(PLID), file, title, position, state, repeat)
+    }
+
+    /// A playing poll with an explicit playlist item id (B5 tests).
+    fn poll_plid(plid: Option<i64>, file: &str, title: Option<&str>, position: f64) -> VlcPoll {
+        poll_full(plid, file, title, position, PlaybackState::Playing, false)
+    }
+
+    fn poll_full(
+        plid: Option<i64>,
+        file: &str,
+        title: Option<&str>,
+        position: f64,
+        state: PlaybackState,
+        repeat: bool,
+    ) -> VlcPoll {
         VlcPoll::Status(VlcStatus {
             position,
             repeat,
             state,
+            current_plid: plid,
             information: Some(VlcInformation {
                 category: VlcCategory {
                     meta: VlcMeta {
@@ -730,45 +779,114 @@ mod tests {
         assert!(second[0].in_repeat);
     }
 
+    /// Audio CD in VLC: every track has the file name `H:\`, but its own playlist item id.
+    const CD: &str = r"H:\";
+
+    /// Plays one CD track (64 s) from second `from` to `to`, one poll per second.
+    fn play_cd_track(run: &mut Run, plid: i64, title: &str, from: u32, to: u32) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        for second in from..=to {
+            let position = f64::from(second) / 64.0;
+            effects.extend(run.tick(poll_plid(Some(plid), CD, Some(title), position)));
+        }
+        effects
+    }
+
     #[test]
-    fn b5_same_file_name_new_title_is_not_a_new_scrobble() {
-        // B5 (documents the current BUG): VLC "Open folder" reports the folder (`H:\`) as the
-        // file name of every track. Track 2 starting is not seen as a new file; its position
-        // going back to 0 is taken as a seek back of track 1, so track 2 is counted under
-        // track 1's title and id. Expected after the B5 fix: a new scrobble "Track 2".
-        let folder = r"H:\";
+    fn b5_cd_tracks_with_the_same_file_name_are_separate_scrobbles() {
+        let mut run = Run::new();
+        let track_1 = play_cd_track(&mut run, 10, "Track 1", 0, 50);
+        let first = inserts(&track_1);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].file_name, CD);
+        assert_eq!(first[0].title.as_deref(), Some("Track 1"));
+
+        // VLC moves to track 2: same file name, new playlist item
+        let change = run.tick(poll_plid(Some(11), CD, Some("Track 2"), 0.0));
+        assert_eq!(updates(&change), vec![(first[0].id.clone(), 50.0)]);
+        assert_eq!(last_status(&change).message, "New Scrobble: changed file");
+
+        let track_2 = play_cd_track(&mut run, 11, "Track 2", 1, 45);
+        let second = inserts(&track_2);
+        assert_eq!(second.len(), 1);
+        assert_ne!(second[0].id, first[0].id);
+        assert_eq!(second[0].file_name, CD);
+        assert_eq!(second[0].title.as_deref(), Some("Track 2"));
+    }
+
+    #[test]
+    fn b5_unsaved_track_is_replaced_not_continued() {
+        // Before the fix, track 2 was counted under track 1's id and title.
+        let mut run = Run::new();
+        let track_1 = play_cd_track(&mut run, 10, "Track 1", 0, 20);
+        let id_1 = last_status(&track_1).current_scrobble.unwrap().id;
+
+        let change = run.tick(poll_plid(Some(11), CD, Some("Track 2"), 0.0));
+        assert!(updates(&change).is_empty(), "track 1 was never saved");
+        let status = last_status(&change);
+        assert_eq!(status.message, "New Scrobble: changed file");
+        assert_eq!(status.scrobble_duration, 0.0);
+        let current = status.current_scrobble.unwrap();
+        assert_ne!(current.id, id_1);
+        assert_eq!(current.title.as_deref(), Some("Track 2"));
+    }
+
+    #[test]
+    fn b5_loop_of_the_same_item_is_still_moved_back() {
+        // A loop keeps `currentplid`: the position going back after the save is the old
+        // "moved back" branch, not a changed file.
+        let mut run = Run::new();
+        let first = play_cd_track(&mut run, 10, "Track 1", 0, 50);
+        let id = inserts(&first)[0].id.clone();
+
+        let looped = run.tick(poll_plid(Some(10), CD, Some("Track 1"), 0.0));
+        assert_eq!(updates(&looped), vec![(id.clone(), 50.0)]);
+        let status = last_status(&looped);
+        assert_eq!(status.message, "New Scrobble: moved back scrobbled file");
+        assert_ne!(status.current_scrobble.unwrap().id, id);
+    }
+
+    #[test]
+    fn b5_without_plid_only_the_file_name_counts() {
+        // Old behaviour when VLC sends no `currentplid` on either side: same name = same scrobble.
         let mut run = Run::new();
         let mut effects = Vec::new();
         for second in 0..=20 {
             let position = f64::from(second) / 64.0;
-            effects = run.tick(poll(
-                folder,
-                Some("Track 1"),
-                position,
-                PlaybackState::Playing,
-            ));
+            effects = run.tick(poll_plid(None, CD, Some("Track 1"), position));
         }
-        let track_1 = last_status(&effects).current_scrobble.unwrap();
-        assert_eq!(track_1.title.as_deref(), Some("Track 1"));
+        let id = last_status(&effects).current_scrobble.unwrap().id;
 
-        let mut track_2 = Vec::new();
-        for second in 0..=10 {
+        let next = run.tick(poll_plid(None, CD, Some("Track 2"), 21.0 / 64.0));
+        let status = last_status(&next);
+        assert!(status.message.starts_with("Scrobble progress"));
+        assert_eq!(status.current_scrobble.unwrap().id, id);
+
+        // known on one side only — still cannot tell, so no new scrobble either
+        let mixed = run.tick(poll_plid(Some(7), CD, Some("Track 2"), 22.0 / 64.0));
+        assert_eq!(last_status(&mixed).current_scrobble.unwrap().id, id);
+    }
+
+    #[test]
+    fn q11_title_arriving_late_is_taken_until_the_save() {
+        let mut run = Run::new();
+        // first answer without a title, then with it (seen with real VLC)
+        run.tick(poll_plid(Some(PLID), FILE, None, 0.0));
+        let mut effects = Vec::new();
+        for second in 1..=45 {
             let position = f64::from(second) / 64.0;
-            track_2.extend(run.tick(poll(
-                folder,
-                Some("Track 2"),
-                position,
-                PlaybackState::Playing,
-            )));
+            // the title disappears once more; that must not wipe it
+            let title = if second == 20 { None } else { Some("OP1") };
+            effects.extend(run.tick(poll_plid(Some(PLID), FILE, title, position)));
         }
-        assert!(inserts(&track_2).is_empty());
-        assert!(track_2.iter().all(|effect| !matches!(
-            effect,
-            Effect::Status(status) if status.message.starts_with("New Scrobble")
-        )));
-        let current = last_status(&track_2).current_scrobble.unwrap();
-        assert_eq!(current.id, track_1.id);
-        assert_eq!(current.title.as_deref(), Some("Track 1"));
+        let inserted = inserts(&effects);
+        assert_eq!(inserted.len(), 1);
+        assert_eq!(inserted[0].title.as_deref(), Some("OP1"));
+
+        // after the save the title stays as written
+        let later = run.tick(poll_plid(Some(PLID), FILE, Some("Other"), 46.0 / 64.0));
+        let current = last_status(&later).current_scrobble.unwrap();
+        assert_eq!(current.title.as_deref(), Some("OP1"));
     }
 
     #[test]

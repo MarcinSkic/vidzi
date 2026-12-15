@@ -13,6 +13,11 @@ pub struct VlcStatus {
     #[serde(default)]
     pub repeat: bool,
     pub state: PlaybackState,
+    /// Id of the playlist item being played (`-1` when nothing is). Changes on every track
+    /// change, stays on loop and seek — part of the scrobble identity (B5 fix). Not in C#;
+    /// optional because older VLC versions or odd answers may lack it.
+    #[serde(default, rename = "currentplid")]
+    pub current_plid: Option<i64>,
     /// `None` when VLC is open but nothing is loaded — VLC then leaves the key out.
     /// C# treated that as a deserialization error; here it is `VlcPoll::NothingPlaying`.
     pub information: Option<VlcInformation>,
@@ -154,6 +159,31 @@ mod tests {
         let meta = status.information.unwrap().category.meta;
         assert_eq!(meta.filename, "0377. Witch Hat Atelier OP1.mkv");
         assert_eq!(meta.title.as_deref(), Some("Witch Hat Atelier OP1"));
+        assert_eq!(status.current_plid, Some(4));
+    }
+
+    #[test]
+    fn audio_cd_track_has_the_drive_as_file_name_and_its_own_plid() {
+        // Hand-written, not captured from a real VLC: modelled on the shape of status.json for
+        // an audio CD (`cdda://H:/` → filename "H:\"); the plid, title and numbers are made up.
+        let body = r#"{
+            "apiversion": 3, "currentplid": 37, "time": 41, "length": 254,
+            "state": "playing", "loop": false, "repeat": false, "position": 0.1614,
+            "information": {
+                "chapter": 0, "chapters": [], "title": 0, "titles": [],
+                "category": {
+                    "meta": { "filename": "H:\\", "title": "Track 3" },
+                    "Stream 0": { "Type": "Audio", "Codec": "PCM S16 LE (araw)" }
+                }
+            }
+        }"#;
+        let VlcPoll::Status(status) = parse_status(body.as_bytes()) else {
+            panic!("expected Status");
+        };
+        assert_eq!(status.current_plid, Some(37));
+        let meta = status.information.unwrap().category.meta;
+        assert_eq!(meta.filename, r"H:\");
+        assert_eq!(meta.title.as_deref(), Some("Track 3"));
     }
 
     #[test]
@@ -169,7 +199,8 @@ mod tests {
             panic!("expected Status");
         };
         assert_eq!(status.state, PlaybackState::Paused);
-        // `repeat` missing → false, like C#'s default
+        // `repeat` and `currentplid` missing → false / None
+        assert_eq!(status.current_plid, None);
         assert!(!status.repeat);
         let meta = status.information.unwrap().category.meta;
         assert_eq!(meta.filename, r"H:\");
