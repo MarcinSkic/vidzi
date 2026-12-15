@@ -1,12 +1,12 @@
 use std::io::Read;
 
-use chrono::{NaiveDate, NaiveDateTime};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use rusqlite::Connection;
 use serde::Deserialize;
 
-use super::parse_ef_datetime;
 use super::scrobbles::{Scrobble, insert};
 use crate::error::AppError;
+use crate::time::{local_to_utc, parse_utc};
 
 /// One CSV row (`Models/Api/ImportedScrobblesDto.cs`): header `FileName,Count,Title,VideoDuration,Date`.
 /// Like the C# import (`MissingFieldFound = null`), a missing column is not an error: optional
@@ -80,15 +80,24 @@ pub fn import_csv(conn: &mut Connection, input: impl Read) -> Result<usize, AppE
     Ok(scrobbles.len())
 }
 
-/// Accepted date formats: `2026-12-01 13:15:01[.fraction]`, the same with `T` instead of the
-/// space (ISO 8601), and a bare date `2026-12-01` (midnight).
-fn parse_csv_date(text: &str) -> Option<NaiveDateTime> {
+/// Accepted date formats:
+/// - RFC 3339 with an offset (`2026-12-01T13:15:01+01:00`, `…Z`) — an exact instant;
+/// - local time (as the C# version wrote it): `2026-12-01 13:15:01[.fraction]`, the same
+///   with `T` instead of the space, or a bare date `2026-12-01` (midnight) — converted to UTC
+///   in the computer's time zone.
+fn parse_csv_date(text: &str) -> Option<DateTime<Utc>> {
     let text = text.trim();
-    if let Ok(date) = parse_ef_datetime(text) {
-        return Some(date);
+    if let Ok(instant) = parse_utc(text) {
+        return Some(instant);
     }
-    if let Ok(date) = NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f") {
-        return Some(date);
+    parse_local(text).map(|local| local_to_utc(local).0)
+}
+
+fn parse_local(text: &str) -> Option<NaiveDateTime> {
+    for format in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"] {
+        if let Ok(local) = NaiveDateTime::parse_from_str(text, format) {
+            return Some(local);
+        }
     }
     NaiveDate::parse_from_str(text, "%Y-%m-%d")
         .ok()
@@ -118,14 +127,14 @@ mod tests {
             && row.video_duration == Some(90)
             && row.scrobble_duration.is_none()
             && !row.in_repeat
-            && row.date == Some("2025-09-21T10:00:00".parse().unwrap())));
+            && row.played_at == Some(local("2025-09-21T10:00:00"))));
         // every copy gets its own id
         assert_ne!(a[0].id, a[1].id);
 
         let b = rows.iter().find(|row| row.file_name == "b.mkv").unwrap();
         // empty cell → "" like CsvHelper; only a missing column gives None
         assert_eq!(b.title.as_deref(), Some(""));
-        assert_eq!(b.date, None);
+        assert_eq!(b.played_at, None);
     }
 
     #[test]
@@ -134,11 +143,9 @@ mod tests {
         let csv = "FileName,Count\nonly-name.mkv,2\n";
         assert_eq!(import_csv(&mut conn, csv.as_bytes()).unwrap(), 2);
         let rows = list(&conn, &Filters::default()).unwrap();
-        assert!(
-            rows.iter().all(|row| row.title.is_none()
-                && row.video_duration.is_none()
-                && row.date.is_none())
-        );
+        assert!(rows.iter().all(|row| row.title.is_none()
+            && row.video_duration.is_none()
+            && row.played_at.is_none()));
     }
 
     #[test]
@@ -169,17 +176,34 @@ mod tests {
         );
     }
 
+    /// A local time from the CSV, as the model shows it: converted to UTC in the machine's
+    /// zone (so the test does not depend on which zone that is) and formatted.
+    fn local(text: &str) -> String {
+        crate::time::format_utc(local_to_utc(text.parse().unwrap()).0)
+    }
+
     #[test]
-    fn accepts_iso_and_date_only_formats() {
-        assert_eq!(
-            parse_csv_date("2025-09-21T10:00:00.5"),
-            Some("2025-09-21T10:00:00.5".parse().unwrap())
-        );
+    fn local_dates_are_converted_to_utc() {
+        let expected = local_to_utc("2025-09-21T10:00:00.5".parse().unwrap()).0;
+        assert_eq!(parse_csv_date("2025-09-21T10:00:00.5"), Some(expected));
+        assert_eq!(parse_csv_date("2025-09-21 10:00:00.5"), Some(expected));
         assert_eq!(
             parse_csv_date("2025-09-21"),
-            Some("2025-09-21T00:00:00".parse().unwrap())
+            Some(local_to_utc("2025-09-21T00:00:00".parse().unwrap()).0)
         );
         assert_eq!(parse_csv_date("21.09.2025"), None);
+    }
+
+    #[test]
+    fn dates_with_an_offset_are_taken_as_is() {
+        assert_eq!(
+            parse_csv_date("2025-09-21T10:00:00+02:00"),
+            Some(parse_utc("2025-09-21T08:00:00Z").unwrap())
+        );
+        assert_eq!(
+            parse_csv_date("2025-09-21T08:00:00Z"),
+            Some(parse_utc("2025-09-21T08:00:00Z").unwrap())
+        );
     }
 
     #[test]

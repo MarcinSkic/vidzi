@@ -25,11 +25,16 @@ pub enum AppError {
     #[error("CSV import, row {row}: {message}")]
     CsvValue { row: u64, message: String },
 
-    /// An EF database last opened by an older C# version (before all 7 migrations).
+    #[error("schema migration failed: {0}")]
+    Migration(#[from] rusqlite_migration::Error),
+
+    /// The C# (EF) database or a dev database from F1. The app does not read those (D6).
     #[error(
-        "database schema is from an older C# version (missing columns: {0}) — run the C# app once to migrate it"
+        "the database is in the old format (C# / F1). Convert a copy of it from src-tauri/ with \
+         `cargo run --example convert_ef_db -- <EF db> <new file>` and point dbPath at the new file \
+         (a dev database from F1 can simply be deleted)"
     )]
-    OutdatedSchema(String),
+    LegacySchema,
 }
 
 /// Tauri commands (F3) return `Result<T, AppError>`; Tauri needs the error to be `Serialize`

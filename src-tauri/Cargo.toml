@@ -30,7 +30,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 # bundled: compiles SQLite in, no system library needed; functions: lets us register REGEXP.
-rusqlite = { version = "0.44", features = ["bundled", "functions"] }
+# Bump together with rusqlite_migration, which requires a specific rusqlite minor (2.9 → ^0.43).
+rusqlite = { version = "0.43", features = ["bundled", "functions"] }
+# Schema migrations on PRAGMA user_version, each step in a transaction (D5).
+rusqlite_migration = "2.9"
 regex = "1"
 chrono = { version = "0.4", features = ["serde"] }
 csv = "1"
@@ -38,6 +41,13 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3"
+# Real time-zone rules (Europe/Warsaw) so DST tests do not depend on the machine's zone.
+chrono-tz = "0.10"
+
+# Unit tests inside this example run with `cargo test` (examples are only built by default).
+[[example]]
+name = "convert_ef_db"
+test = true
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]

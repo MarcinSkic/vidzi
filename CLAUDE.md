@@ -19,7 +19,7 @@ Two stacks live side by side until F5:
 
 Hard rules from the plan that apply to every phase:
 
-- **Same database, same schema** (D6): the Tauri app reads and writes the existing SQLite file without any schema change — uppercase GUID `Id`, EF date format with 7 fractional digits, `Date` local, `CreatedAt` UTC, EF tables left alone.
+- **Own schema, converted history** (D6): the Tauri app uses its own `scrobbles` table (snake_case, `id` = lowercase UUID v4, times as UTC RFC 3339 text with milliseconds and `Z`, e.g. `2026-12-01T12:15:01.192Z`, formatted only by `time::format_utc`). It refuses a C#/EF database; history is moved once with `convert_ef_db`, which never modifies its source. Schema changes = append a new `M::up` to `MIGRATIONS` in `src-tauri/src/db/mod.rs` — never edit an existing one.
 - **Never write to the real database in development.** Debug builds use `%LOCALAPPDATA%\VlcTracker-dev\` (D7); release builds use `%LOCALAPPDATA%\VlcTracker\` like today.
 - **Same `settings.json`**, same camelCase keys and defaults (D8); unknown keys are ignored, not deleted.
 - Rust ↔ Vue contract: Tauri commands (`invoke`) and events (`emit`/`listen`); serde with `rename_all = "camelCase"`; the frontend parses every response with a Zod schema (D4).
@@ -69,7 +69,7 @@ vlc-scrobbler/
 
 **Tauri app (being built):**
 
-- Rust (stable, `x86_64-pc-windows-msvc`), Tauri 2, `serde`, `rusqlite` (SQLite), `thiserror`; tray, single-instance, log, autostart plugins as the phases add them
+- Rust (stable, `x86_64-pc-windows-msvc`), Tauri 2, `serde`, `rusqlite` (SQLite) + `rusqlite_migration` (a version pair — bump together), `thiserror`; tray, single-instance, log, autostart plugins as the phases add them
 - Vue 3 + TypeScript + Vite, Tailwind + shadcn-vue, Pinia, Zod, ESLint `@antfu/eslint-config`, Vitest; package manager **pnpm**
 - Tauri versions are pinned to one minor on both sides — `tauri = "~2.x"` in `Cargo.toml`, `@tauri-apps/api` / `@tauri-apps/cli` `~2.x.0` in `package.json` — and always bumped together (the Tauri CLI refuses a major.minor mismatch)
 - Version source of truth: `src-tauri/Cargo.toml` (D10); identifier `me.skic.vlctracker` (D11)
@@ -95,6 +95,7 @@ cargo clippy -- -D warnings         # must be warning-free
 cargo test
 cargo build
 cargo run --example dump_stats -- <db copy> [--regex R] [--from …] [--to …] [--exclude-imported]  # stats as JSON; read-only, only on DB copies
+cargo run --example convert_ef_db -- <EF db copy> <new file>   # one-time EF → new schema; source read-only, target must not exist
 
 # C# reference — csharpier from the repo root, the rest from VlcTracker.Service/
 dotnet tool restore && dotnet csharpier format .

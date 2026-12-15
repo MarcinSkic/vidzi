@@ -29,7 +29,7 @@ Szczegóły mechanizmów: [`.claude/docs/architectural_patterns.md`](../docs/arc
 |---|---|---|
 | P1 | Polling VLC `status.json` co 1 s, Basic auth z `vlcPassword` | 1:1 |
 | P2 | Maszyna stanów scrobblowania (mediana 7 próbek, próg `percentageRequiredToScrobble`, cofanie, zapis dwufazowy) | 1:1, jako czysta funkcja z testami |
-| P3 | Zapis do SQLite (`Scrobbles`), ta sama baza (`dbPath`) | ta sama baza, ten sam schemat, ten sam format danych |
+| P3 | Zapis do SQLite (`Scrobbles`), ta sama baza (`dbPath`) | SQLite (`dbPath`), **nowy idiomatyczny schemat**; historia przeniesiona jednorazowo konwerterem (D6, F1.5) |
 | P4 | `settings.json` w `%LOCALAPPDATA%\VlcTracker\`, tworzony z domyślnymi | ten sam plik i klucze (`serverPort` ignorowany, zachowany) |
 | P5 | `GET /` — status (komunikat, bieżący scrobble, postęp) | tooltip ikony w trayu + karta statusu w oknie |
 | P6 | `GET /scrobbles` z filtrami | widok „Historia” w oknie |
@@ -85,8 +85,8 @@ Szczegóły mechanizmów: [`.claude/docs/architectural_patterns.md`](../docs/arc
 | D2 | **Układ repo: aplikacja Tauri w korzeniu repo** (`package.json`, `src/` = Vue, `src-tauri/` = Rust — standardowy układ `create-tauri-app`). `VlcTracker.Service/` zostaje nietknięte jako **implementacja referencyjna** do F5, gdzie jest usuwane. | Standardowy układ = najmniej konfiguracji i najlepsza dokumentacja dla nowicjusza; stary kod pod ręką do porównań. |
 | D3 | **Frontend: Vue 3 + TypeScript + Vite + Tailwind + shadcn-vue + Zod + ESLint `@antfu/eslint-config`, pnpm** — konwencje jak w `harmonify-frontend`. | Stack, który użytkownik zna; agent `vue-code-reviewer` da się przenieść. |
 | D4 | **Kontrakt Rust ↔ Vue: komendy Tauri (`invoke`) + zdarzenia (`emit`)**. Typy po stronie TS to **schematy Zod** walidujące odpowiedź `invoke` (zasada harmonify: dane z granicy runtime są parsowane, nie castowane). Serde z `#[serde(rename_all = "camelCase")]`. Generatory typów (tauri-specta) — **nie**, na razie. | Zero magii dla nowicjusza; jedno źródło walidacji. Do rozważenia ponownie, gdy liczba komend urośnie. |
-| D5 | **SQLite przez `rusqlite`** (feature `bundled`, `functions`) — synchroniczne, jedno `Connection` w `Mutex`, wołane z `tauri::async_runtime::spawn_blocking` tam, gdzie potrzeba. Migracje jako ręczna tabela wersji (`PRAGMA user_version`). **Nie** `sqlx` (makra wymagające bazy przy kompilacji, async — za dużo naraz). REGEXP rejestrowany jako funkcja SQL z crate'a `regex`. **Uwaga:** składnia `regex` nie ma lookaround ani backreference (.NET ma) — wzorzec filtra działający w C# może tu zwrócić błąd; to nie bug, komunikat błędu ma to mówić. | Najprostszy model mentalny; przy tej skali (tysiące wierszy) wydajność bez znaczenia. |
-| D6 | **Ta sama baza i ten sam schemat — bez żadnej zmiany schematu w tym planie.** Rust pisze `Id` jako GUID wielkimi literami, daty w formacie EF (`YYYY-MM-DD HH:MM:SS.fffffff` — 7 cyfr ułamka; chrono obsługuje gotowe `%.3f/%.6f/%.9f`, więc 7 cyfr składamy ręcznie: `nanos / 100` z dopełnieniem zerami — test), `Date` lokalnie, `CreatedAt` w UTC. Tabel EF nie dotykamy. Dzięki temu można wrócić do wersji C# na **przejętej bazie EF** (rollback). Wersja schematu Tauri startuje od `user_version = 1` = „schemat EF z 7 migracjami”; baza bez tabeli `Scrobbles` jest tworzona tym samym DDL — **taka nowa baza nie ma `__EFMigrationsHistory`, więc wersja C# jej nie otworzy** (to akceptowalne: dotyczy tylko baz dev/testowych). | Bezpieczny rollback, możliwy test równoległy (F5), zero migracji danych. |
+| D5 | **SQLite przez `rusqlite`** (feature `bundled`, `functions`) — synchroniczne, jedno `Connection` w `Mutex`, wołane z `tauri::async_runtime::spawn_blocking` tam, gdzie potrzeba. Migracje na `PRAGMA user_version` przez crate `rusqlite_migration` (od F1.5, decyzja użytkownika 2026-12-15; para wersji `rusqlite` ↔ `rusqlite_migration` podbijana razem). **Nie** `sqlx` (makra wymagające bazy przy kompilacji, async — za dużo naraz). REGEXP rejestrowany jako funkcja SQL z crate'a `regex`. **Uwaga:** składnia `regex` nie ma lookaround ani backreference (.NET ma) — wzorzec filtra działający w C# może tu zwrócić błąd; to nie bug, komunikat błędu ma to mówić. | Najprostszy model mentalny; przy tej skali (tysiące wierszy) wydajność bez znaczenia. |
+| D6 | **Zmienione 2026-12-15 (decyzja użytkownika).** ~~Ta sama baza i ten sam schemat co EF~~ → **nowy, idiomatyczny schemat + jednorazowa konwersja.** Tabela `scrobbles` w `snake_case`, `id` = UUID (zostaje, decyzja użytkownika; tekst małymi literami — domyślny format crate'a `uuid`), czasy jako **tekst UTC RFC 3339 ze stałą precyzją milisekund** (`2026-12-01T12:15:01.192Z` — sortowalny tekstowo, czytelny w przeglądarce bazy), migracje przez `PRAGMA user_version`. Aplikacja **nie zna EF**: bazę EF (lub schemat z pierwszej wersji F1) wykrywa i odmawia z komunikatem „uruchom konwerter”. Historia przenoszona osobnym programem `src-tauri/examples/convert_ef_db.rs` (F1.5), który **nigdy nie modyfikuje źródła** i pisze do nowego pliku. Rollback do C# = powrót do nietkniętego pliku EF (tracimy scrobble dopisane po przejściu). | Jedyna produkcyjna baza należy do autora — kompatybilność z EF kosztowała więcej (format dat EF, przejmowanie bazy) niż dawała. |
 | D7 | **Izolacja dev:** buildy debug (`cfg!(debug_assertions)`) używają katalogu `%LOCALAPPDATA%\VlcTracker-dev\` (własne `settings.json` i `tracker.db`). Release używa `%LOCALAPPDATA%\VlcTracker\` jak dziś. | Development nie może dotknąć prawdziwej historii (`dbPath` → G:). |
 | D8 | **`settings.json`: ten sam plik, te same klucze camelCase, te same domyślne.** `logLevel` przyjmuje nazwy z .NET (`trace`, `debug`, `information`, `warning`, `error`, `critical`, `none`) i mapuje je na `log::LevelFilter`. Nieznane klucze (np. `serverPort`) są ignorowane i **nie są kasowane** z pliku. Błędny JSON → domyślne + wpis w logu **i** komunikat w statusie (dziś ginie w niewidocznej konsoli). Odczyt raz przy starcie, jak dziś. | Parytet + podgląd błędów. |
 | D9 | **Logi: `tauri-plugin-log`** — plik w `<katalog danych>\logs\`, rotacja wg rozmiaru, konsola stdout w dev. | Dziś logi z zainstalowanej wersji nigdzie nie trafiają. |
@@ -130,7 +130,7 @@ vlc-scrobbler/
 │       ├── settings.rs               ← D8
 │       ├── error.rs                  ← AppError (thiserror) + Serialize dla komend
 │       ├── db/
-│       │   ├── mod.rs                ← otwarcie, REGEXP, migracje (D5/D6)
+│       │   ├── mod.rs                ← otwarcie, REGEXP, migracje rusqlite_migration, ochrona przed bazą EF (D5/D6)
 │       │   ├── scrobbles.rs          ← insert/update/listy/agregaty
 │       │   ├── filters.rs            ← Filters → fragment WHERE + parametry
 │       │   └── csv_import.rs
@@ -151,7 +151,7 @@ vlc-scrobbler/
 
 ## 3. Fazy
 
-Kolejność ścisła: F0 → F1 → F2 → F2.5 (analiza mpv) → F3 → F4 → F5. F1 i część F3 (frontend) mogłyby iść równolegle,
+Kolejność ścisła: F0 → F1 → F1.5 (nowy schemat + konwerter) → F2 → F2.5 (analiza mpv) → F3 → F4 → F5. F1 i część F3 (frontend) mogłyby iść równolegle,
 ale przy nowicjuszu w Rust wolimy krótkie, czytelne kroki jeden po drugim.
 
 ### F0 — Szkielet i narzędzia
@@ -198,6 +198,9 @@ jest tylko jedna instancja; repo i dokumentacja Claude wiedzą o dwóch stackach
 `Result` z `setup`.
 
 ### F1 — Ustawienia, ścieżki, logi, baza
+
+> **Zrealizowane (`2c3a8b9`, 2026-12-15) według pierwotnego D6** (schemat EF). Warstwę bazy przerabia
+> F1.5 po zmianie D6; ustawienia, ścieżki, logi i `AppError` zostają bez zmian.
 
 **Cel:** Rust czyta te same ustawienia i tę samą bazę co wersja C#, z pełnym pokryciem zapytań testami.
 
@@ -252,6 +255,80 @@ jest tylko jedna instancja; repo i dokumentacja Claude wiedzą o dwóch stackach
 
 **Nowe w Rust (oczekiwane):** `serde` derive i atrybuty, `Option`/`#[serde(default)]`, `?` i własny
 typ błędu, `impl From<…>` przez `#[from]`, moduły i widoczność `pub`, testy `#[cfg(test)]`.
+
+### F1.5 — Nowy schemat bazy i konwerter EF
+
+> Dodane 2026-12-15 po zmianie D6 (decyzje użytkownika: wchodzimy w nowy schemat, czas jako tekst
+> UTC, UUID zostaje, migracje przez crate `rusqlite_migration`).
+
+**Cel:** aplikacja ma idiomatyczny schemat z migracjami i nie wie nic o EF. Historia z bazy EF
+przechodzi jednorazowo przez osobny konwerter, który da się sprawdzić liczbami.
+
+1. **Zależności:** crate `rusqlite_migration` (2.9 — migracje na `PRAGMA user_version`, każdy krok
+   w transakcji, `validate()` do testów). Wymaga `rusqlite ^0.43` → **`rusqlite` cofnięty z 0.44 na
+   0.43**; komentarz w `Cargo.toml`: oba crate'y podbijane razem. Własna obsługa `user_version`
+   z F1 usunięta.
+2. **Schemat v1** (`db/mod.rs`, `MIGRATIONS` jako `Migrations::new(vec![M::up(…)])`; kolejne
+   zmiany schematu = nowy `M::up` na końcu listy, wcześniejszych się nie edytuje):
+   ```sql
+   CREATE TABLE scrobbles (
+     id                TEXT PRIMARY KEY NOT NULL, -- UUID v4, małe litery, z myślnikami
+     file_name         TEXT NOT NULL,
+     title             TEXT,
+     played_at         TEXT,                      -- UTC 'YYYY-MM-DDTHH:MM:SS.mmmZ'; NULL = brak daty (import / saveDate=false)
+     created_at        TEXT NOT NULL,             -- UTC, ten sam format; chwila zapisu wiersza
+     video_duration    REAL,
+     scrobble_duration REAL,
+     in_repeat         INTEGER NOT NULL DEFAULT 0 CHECK (in_repeat IN (0, 1))
+   );
+   CREATE INDEX ix_scrobbles_file_name ON scrobbles (file_name);
+   CREATE INDEX ix_scrobbles_played_at ON scrobbles (played_at);
+   ```
+   Format czasu tylko przez jedną funkcję (`chrono` `to_rfc3339_opts(SecondsFormat::Millis, true)`)
+   + test, że wynik sortuje się tekstowo jak czas.
+3. **Ochrona przed starą bazą:** przed migracją, jeśli istnieje `__EFMigrationsHistory` albo tabela
+   `scrobbles` ma kolumnę `FileName` (SQLite nie rozróżnia wielkości liter w nazwach tabel — to też
+   łapie bazy dev z F1) → `AppError::LegacySchema` z komunikatem „baza w starym formacie — przekonwertuj
+   ją `convert_ef_db` (bazę dev z F1 można po prostu usunąć)”. Usunięte: adopcja EF,
+   `EXPECTED_COLUMNS`/`OutdatedSchema`, `format_ef_datetime`/`parse_ef_datetime`.
+4. **Typy i zapytania** (`db/scrobbles.rs`, `db/filters.rs`): `DateTime<Utc>` zamiast
+   `NaiveDateTime`; pole kontraktu `date` → `playedAt`, doszło `createdAt` (serde camelCase, RFC 3339
+   z `Z`). Filtry `from_date`/`to_date` jako `DateTime<Utc>` (serde przyjmuje dowolny offset i
+   normalizuje do UTC), porównywane tekstowo po sformatowaniu tą samą funkcją. Semantyka 1:1 z
+   `GetFilteredQuery` na nowych nazwach (`exclude_imported`: `played_at IS NOT NULL AND
+   scrobble_duration IS NOT NULL AND scrobble_duration != 0`). Agregaty bez zmian.
+5. **Import CSV:** nagłówki bez zmian (format plików użytkownika). `Date` z CSV = czas lokalny →
+   UTC przez `chrono::Local`; akceptowany też RFC 3339 z offsetem. Pusty `Title` → `""` (jak F1).
+6. **Konwerter `src-tauri/examples/convert_ef_db.rs <baza EF> <nowy plik>`:**
+   - źródło otwierane **tylko do odczytu**; odmowa, jeśli plik docelowy istnieje; cel tworzony
+     przez `db::open` (te same migracje co aplikacja);
+   - wiersze w jednej transakcji: `Id` → małe litery; `Date` (lokalny) → UTC przez `chrono::Local`
+     (niejednoznaczna godzina przy zmianie czasu → wcześniejsza; nieistniejąca → przesunięta, obie
+     liczone w raporcie); `CreatedAt` jako UTC; reszta pól bez zmian;
+   - raport na stdout: liczba wierszy, sumy `scrobble_duration` i `video_duration`, liczba `NULL`
+     w `played_at` — przed i po (muszą być równe, inaczej kod wyjścia ≠ 0 i plik docelowy usunięty);
+     informacyjnie liczba wierszy, gdzie |`played_at` − `created_at`| > 5 s (oczekiwane dla importów
+     i wierszy sprzed migracji `AddCreatedAtColumn` z 2025-09-28);
+   - testy na bazie EF z fixture'a (DDL EF z testów F1 przeniesiony tutaj albo do wspólnego modułu
+     testowego).
+7. **`dump_stats`** działa na nowym schemacie; `--from/--to` przyjmują lokalne `YYYY-MM-DDTHH:MM:SS`
+   (jak dawne API C#) i zamieniają na UTC. Porównanie z API C# = najpierw konwersja kopii bazy.
+8. **Dokumentacja:** `CLAUDE.md` — reguła D6 w „Hard rules” przepisana (nowy schemat, czas UTC
+   RFC 3339, UUID, migracje tylko przez dopisanie `M::up`), linia komendy `convert_ef_db`; wzmianka
+   o parze `rusqlite` ↔ `rusqlite_migration`.
+9. **Testy:** `MIGRATIONS.validate()`; świeża baza ma schemat v1; odmowa dla bazy EF i dla schematu
+   z F1; format i sortowanie czasu; zapytania i filtry jak w F1 (przeniesione na nowy schemat, w tym
+   granica dnia — teraz w UTC); CSV z lokalną datą; konwerter: liczby i sumy, małe litery `id`,
+   przeliczenie strefy (zima i lato), źródło niezmienione, odmowa przy istniejącym celu.
+
+**Kryterium odbioru:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+`cargo test` zielone. Supervisor: konwersja **kopii** prawdziwej bazy przechodzi z równymi liczbami;
+`dump_stats` na skonwertowanej kopii daje te same wyniki co porównanie z F1 pkt 10 (API v0.2.0 bez
+filtrów + niezależne liczenie z filtrami). Użytkownik: usuwa bazę dev z F1
+(`%LOCALAPPDATA%\VlcTracker-dev\tracker.db`), `pnpm tauri:dev` tworzy nową w schemacie v1.
+
+**Nowe w Rust (oczekiwane):** zewnętrzny crate z własnym API (`Migrations`, `M::up`), `DateTime<Utc>`
+vs `NaiveDateTime` i strefy w `chrono`, `&mut Connection` w transakcji między dwiema bazami.
 
 ### F2 — Silnik scrobblowania
 
@@ -342,8 +419,8 @@ albo zapis z prawdziwego mpv):
 5. **Przypadki brzegowe:** odtwarzanie folderu/playlisty (analogia do B5 — co raportuje mpv przy
    zmianie pozycji), pętla pliku (`InRepeat`), przewijanie, pauza, strumienie z sieci (np. yt-dlp,
    który użytkownik ma zainstalowany), pliki bez tytułu.
-6. **Model danych.** Czy potrzebna kolumna „odtwarzacz” w `Scrobbles` (= migracja, łamie D6, więc
-   najwcześniej po merge'u) i co z jednoczesnym odtwarzaniem w VLC i mpv.
+6. **Model danych.** Czy potrzebna kolumna „odtwarzacz” w `scrobbles` (= zwykła migracja `M::up`,
+   ale jako nowa funkcja najwcześniej po merge'u) i co z jednoczesnym odtwarzaniem w VLC i mpv.
 7. **Konfiguracja dla użytkownika.** Co trzeba dopisać w `mpv.conf` (w `portable_config/` instalacji
    Scoopa), czy aplikacja może to wykryć i podpowiedzieć w statusie.
 
@@ -375,11 +452,10 @@ kod aplikacji niezmieniony (`git diff` poza `.claude/` pusty po usunięciu spike
      → ścieżka → `import_csv` → toast z liczbą → odświeżenie), linki „Otwórz folder danych / logów”.
    - Wygląd: czysto i czytelnie na shadcn-vue, **bez** projektowania pod Last.fm — to następny plan.
 4. Testy: Vitest dla schematów Zod i formatowania czasu; Rust — test tooltipu.
-5. **Kontrakt dat (ustalenie z review F1):** `NaiveDateTime` serializuje się bez strefy
-   (`2026-12-01T13:15:01.192571300`, nie format .NET `…01.1925713`), a filtry `fromDate`/`toDate`
-   z `Z` albo offsetem są odrzucane przy deserializacji. Zod: `z.iso.datetime({ local: true })`;
-   frontend **nie** wysyła `toISOString()` (UTC), tylko lokalny czas bez strefy. `id` przychodzi
-   wielkimi literami (jak w bazie; API C# zwracało małe).
+5. **Kontrakt dat (po F1.5):** `playedAt`/`createdAt` przychodzą jako RFC 3339 UTC z `Z`
+   (`2026-12-01T12:15:01.192Z`) — Zod `z.iso.datetime()`, wyświetlanie w czasie lokalnym po stronie
+   UI. Filtry `fromDate`/`toDate`: frontend zamienia lokalny wybór (np. „od początku dnia”) na UTC
+   i wysyła `toISOString()`. `id` — UUID małymi literami.
 
 **Kryterium odbioru:** każdy wiersz P5–P10 z §0.1 sprawdzony ręcznie na kopii prawdziwej bazy;
 liczby zgodne z API działającej wersji C# — metoda z F1 pkt 10.
@@ -410,14 +486,18 @@ aplikacja startuje po zalogowaniu, ikona w trayu, scrobbluje do bazy z `settings
    bazie; build release Tauri uruchomiony z `VLC_TRACKER_DATA_DIR` (F1) wskazującym na osobny
    katalog z własną, **pustą** bazą. Porównanie: te same pliki, te same godziny
    (±2 s), `VideoDuration` równe, `ScrobbleDuration` różnice tylko tam, gdzie B2/B5 to tłumaczą.
-   Skrypt porównujący — Node `node:sqlite`, w scratchpadzie, nie w repo.
+   Skrypt porównujący — Node `node:sqlite`, w scratchpadzie, nie w repo; mapuje kolumny EF
+   (`FileName`, `Date` lokalny) na nowy schemat (`file_name`, `played_at` UTC).
 2. Usunięcie `VlcTracker.Service/` i `.config/dotnet-tools.json`; usunięcie komentarzy-odsyłaczy
    do C# z `engine.rs`.
 3. Dokumentacja Claude docelowa: `CLAUDE.md` i `architectural_patterns.md` przepisane pod Tauri
-   (maszyna stanów, efekty, kontrakt komend/zdarzeń, katalogi danych, D6 jako twarda zasada do
-   czasu pierwszej świadomej migracji schematu), agent `csharp-code-reviewer` usunięty,
+   (maszyna stanów, efekty, kontrakt komend/zdarzeń, katalogi danych, schemat i zasada migracji
+   „tylko dopisujemy `M::up`”), agent `csharp-code-reviewer` usunięty,
    `plan-execution` z zakresami Rust / Vue.
-4. Wydanie (`github-release`) → odinstalowanie wersji C# → instalacja Tauri na prawdziwych danych.
+4. Wydanie (`github-release`) → odinstalowanie wersji C# → **konwersja prawdziwej bazy**
+   (`convert_ef_db G:\MyStuff\VlcTracker\tracker.db <nowy plik>`; oryginał zostaje nietknięty jako
+   kopia na rollback) → `dbPath` w `settings.json` na nowy plik → instalacja Tauri. Po
+   potwierdzeniu, że działa: usunięcie `examples/convert_ef_db.rs` (zostaje w historii git).
 5. Merge `refactor/tauri` → `main` (merge commit, bez squasha — historia faz zostaje), usunięcie
    gałęzi po potwierdzeniu użytkownika.
 
@@ -432,7 +512,8 @@ B6 udokumentowane jako osobne zadanie; `main` zawiera wyłącznie wersję Tauri.
 |---|---|
 | Subtelna zmiana zachowania przy przepisaniu silnika | port linijka po linijce + testy scenariuszy (F2) + test równoległy (F5) |
 | Zapis do prawdziwej bazy w trakcie developmentu | D7, kopie bazy do testów ręcznych; plik na G: tylko do odczytu do F5 |
-| Niezgodny format dat/GUID psuje rollback do C# | D6 + test formatu w F1 + otwarcie bazy przez wersję C# po teście równoległym |
+| Konwersja gubi albo przekłamuje historię | konwerter nie modyfikuje źródła; kontrola liczby wierszy i sum przed/po (kod wyjścia ≠ 0 przy różnicy); próba na kopii w F1.5; `dump_stats` porównany z liczbami z F1 |
+| Rollback do C# po przejściu | oryginalny plik EF zostaje nietknięty; tracimy tylko scrobble dopisane po konwersji |
 | Dwa pollery po aktualizacji (stara + nowa wersja) | B1 (w obrębie Tauri), D12 (wykrycie starej wersji) |
 | Nowicjusz w Rust nie rozumie, co dostał | §0.3, sekcja „Nowe w Rust” w każdym raporcie, krótkie fazy |
 | Wolny pierwszy build Rusta (kilka minut) | normalne; `target/` w `.gitignore`, kolejne buildy przyrostowe |

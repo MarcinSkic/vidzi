@@ -2,6 +2,7 @@ pub mod db;
 pub mod error;
 pub mod paths;
 pub mod settings;
+pub mod time;
 mod tray;
 
 use std::path::Path;
