@@ -375,6 +375,11 @@ kod aplikacji niezmieniony (`git diff` poza `.claude/` pusty po usunięciu spike
      → ścieżka → `import_csv` → toast z liczbą → odświeżenie), linki „Otwórz folder danych / logów”.
    - Wygląd: czysto i czytelnie na shadcn-vue, **bez** projektowania pod Last.fm — to następny plan.
 4. Testy: Vitest dla schematów Zod i formatowania czasu; Rust — test tooltipu.
+5. **Kontrakt dat (ustalenie z review F1):** `NaiveDateTime` serializuje się bez strefy
+   (`2026-12-01T13:15:01.192571300`, nie format .NET `…01.1925713`), a filtry `fromDate`/`toDate`
+   z `Z` albo offsetem są odrzucane przy deserializacji. Zod: `z.iso.datetime({ local: true })`;
+   frontend **nie** wysyła `toISOString()` (UTC), tylko lokalny czas bez strefy. `id` przychodzi
+   wielkimi literami (jak w bazie; API C# zwracało małe).
 
 **Kryterium odbioru:** każdy wiersz P5–P10 z §0.1 sprawdzony ręcznie na kopii prawdziwej bazy;
 liczby zgodne z API działającej wersji C# — metoda z F1 pkt 10.

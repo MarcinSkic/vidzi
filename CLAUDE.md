@@ -20,7 +20,7 @@ Two stacks live side by side until F5:
 Hard rules from the plan that apply to every phase:
 
 - **Same database, same schema** (D6): the Tauri app reads and writes the existing SQLite file without any schema change — uppercase GUID `Id`, EF date format with 7 fractional digits, `Date` local, `CreatedAt` UTC, EF tables left alone.
-- **Never write to the real database in development.** Debug builds will use `%LOCALAPPDATA%\VlcTracker-dev\` (D7, lands in F1); release builds use `%LOCALAPPDATA%\VlcTracker\` like today.
+- **Never write to the real database in development.** Debug builds use `%LOCALAPPDATA%\VlcTracker-dev\` (D7); release builds use `%LOCALAPPDATA%\VlcTracker\` like today.
 - **Same `settings.json`**, same camelCase keys and defaults (D8); unknown keys are ignored, not deleted.
 - Rust ↔ Vue contract: Tauri commands (`invoke`) and events (`emit`/`listen`); serde with `rename_all = "camelCase"`; the frontend parses every response with a Zod schema (D4).
 
@@ -69,8 +69,9 @@ vlc-scrobbler/
 
 **Tauri app (being built):**
 
-- Rust (stable, `x86_64-pc-windows-msvc`), Tauri 2, `serde`; from F1 `rusqlite` (SQLite) and `thiserror`; tray, single-instance, log, autostart plugins as the phases add them
+- Rust (stable, `x86_64-pc-windows-msvc`), Tauri 2, `serde`, `rusqlite` (SQLite), `thiserror`; tray, single-instance, log, autostart plugins as the phases add them
 - Vue 3 + TypeScript + Vite, Tailwind + shadcn-vue, Pinia, Zod, ESLint `@antfu/eslint-config`, Vitest; package manager **pnpm**
+- Tauri versions are pinned to one minor on both sides — `tauri = "~2.x"` in `Cargo.toml`, `@tauri-apps/api` / `@tauri-apps/cli` `~2.x.0` in `package.json` — and always bumped together (the Tauri CLI refuses a major.minor mismatch)
 - Version source of truth: `src-tauri/Cargo.toml` (D10); identifier `me.skic.vlctracker` (D11)
 - Distribution (F4): NSIS installer from `pnpm tauri build`
 
@@ -93,6 +94,7 @@ cargo fmt                           # format (never format by hand)
 cargo clippy -- -D warnings         # must be warning-free
 cargo test
 cargo build
+cargo run --example dump_stats -- <db copy> [--regex R] [--from …] [--to …] [--exclude-imported]  # stats as JSON; read-only, only on DB copies
 
 # C# reference — csharpier from the repo root, the rest from VlcTracker.Service/
 dotnet tool restore && dotnet csharpier format .
@@ -104,7 +106,9 @@ The first Rust build takes minutes; later builds are incremental. Publish and in
 
 ## Runtime
 
-- App data lives in `%LOCALAPPDATA%\VlcTracker\`: `tracker.db` (unless `dbPath` overrides it) and `settings.json`. Tauri debug builds: `%LOCALAPPDATA%\VlcTracker-dev\` (planned, F1).
+- App data lives in `%LOCALAPPDATA%\VlcTracker\`: `tracker.db` (unless `dbPath` overrides it) and `settings.json`. Tauri debug builds: `%LOCALAPPDATA%\VlcTracker-dev\`; the env var `VLC_TRACKER_DATA_DIR` overrides the data dir in any build.
+- Tauri logs: `<data dir>\logs\vlc-tracker.log`. A failed start also writes `<data dir>\startup-error.txt` (or `%TEMP%\vlc-tracker-startup-error.txt` if the data dir cannot be resolved).
+- **Before F5, never run a Tauri release build without `VLC_TRACKER_DATA_DIR`** — it would use the shared `settings.json` and, through `dbPath`, the real database.
 - `settings.json` is created with defaults on first run and **read once at startup** — changes need a restart. Keys (camelCase): `dbPath`, `percentageRequiredToScrobble` (0.7), `vlcPassword`, `saveDate`, `vlcPort` (9080), `serverPort` (9518, C# only — Tauri ignores but keeps it), `logLevel`.
 - VLC must run with its HTTP interface enabled (Preferences → All → Interface → Main interfaces → Web, with a Lua HTTP password) on `vlcPort`. `VlcTracker.Service/example.http` is a ready request against VLC's `status.json`.
 - C# reference: EF migrations are applied automatically on startup (`Database.MigrateAsync()`).
