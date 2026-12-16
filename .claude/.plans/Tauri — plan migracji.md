@@ -548,6 +548,9 @@ plik < 7 s, Stop bez zamykania VLC, przewinięcie w pauzie).
 
 ### F2.5 — Analiza: obsługa odtwarzacza mpv (tylko analiza)
 
+> **Zrobione 2026-12-16:** [`mpv — analiza.md`](<mpv — analiza.md>), decyzje użytkownika w §9
+> analizy i w §5 tego planu („mpv — wynik F2.5”).
+
 > Dodane na prośbę użytkownika (2026-12-01): znajomi polecają [mpv](https://mpv.io) jako
 > nowocześniejszy i bardzo konfigurowalny odtwarzacz; użytkownik być może przesiądzie się na niego
 > w przyszłości. mpv jest już zainstalowany przez Scoop (0.41.0, `portable_config/` w katalogu Scoopa).
@@ -711,10 +714,11 @@ B6 i pozostałe dziwactwa silnika (F2.1) przeanalizowane, każde poprawione albo
   przechowywać też jego **folder**. Kolejność (decyzja użytkownika):
   1. **Edycja scrobbli w UI** (nowa funkcja po merge'u) — najpierw, bo użytkownik musi ręcznie
      posprzątać część wpisów (m.in. 79 × `H:\` z §0.2).
-  2. **Nowa kolumna** (np. `folder TEXT NULL`) = nowe `M::up` w `MIGRATIONS`; silnik zapisuje folder
-     dla nowych scrobbli. Do sprawdzenia: skąd go wziąć — `status.json` daje tylko `meta.filename`,
-     pełna ścieżka jest prawdopodobnie w `uri` z `playlist.json` (zrzuty z etapu 2 B5 / F2.1 to
-     pokażą); to samo pytanie dla mpv (`path`, F2.5).
+  2. **Nowe kolumny** = nowe `M::up` w `MIGRATIONS`. **Zmienione decyzją F2.5 (2026-12-16):**
+     zamiast samej `folder` — `source` (`file`/`stream`/`disc`, NULL dla historii), `location`
+     (pełna ścieżka albo URL; folder wyliczany z niej), `live`, `player` — szczegóły
+     [`mpv — analiza.md`](<mpv — analiza.md>) §8. Skąd ścieżka: VLC — `uri` z `playlist.json`
+     (potwierdzone w zrzutach B5: `file:///…`, `cdda://H:/`), mpv — `path`.
   3. **Odtworzenie folderów dla istniejących scrobbli** — jednorazowy skrypt/program (np.
      `examples/`), który szuka plików o danej nazwie w **obecnej lokalizacji** na dysku (wskazane
      przez użytkownika katalogi) i uzupełnia `folder`. Zasady: najpierw tryb „na sucho” z raportem
@@ -728,5 +732,13 @@ B6 i pozostałe dziwactwa silnika (F2.1) przeanalizowane, każde poprawione albo
      albo leży na odłączonym dysku; gdzie i jak cache'ować wynik (katalog danych aplikacji,
      a nie baza); jak podać obrazek do Vue (protokół `asset:` albo własna komenda) i czy ładować
      leniwie tylko widoczne wiersze. Wynik analizy: rekomendacja + koszt (nowe zależności,
-     wydajność przy długiej liście) do decyzji użytkownika.
+     wydajność przy długiej liście) do decyzji użytkownika. Dla streamów z YouTube yt-dlp podaje
+     gotowy URL `thumbnail` (F2.5, §8 analizy).
+- **mpv — wynik F2.5 (2026-12-16).** Analiza: [`mpv — analiza.md`](<mpv — analiza.md>).
+  Decyzje użytkownika: **wspieramy mpv po merge'u** (JSON IPC przez named pipe, polling co 1 s,
+  ten sam silnik z wejściem niezależnym od odtwarzacza); **transmisje na żywo** scrobblowane po
+  stałym czasie oglądania (wartość przy wdrożeniu), `video_duration` = NULL; **model danych**
+  `source`/`location`/`live`/`player` zamiast samej `folder` (punkt wyżej); **`file_name` streamu
+  = tytuł**. Do potwierdzenia przy planie wdrożenia: skrypt Lua (jeden pipe na okno) i czy
+  aplikacja ma go sama instalować. Szkic faz: §10 analizy.
 - ~~Commit setupu Claude na `main`~~ — zrobione (`9f39d28`), `refactor/tauri` od tego commita.
