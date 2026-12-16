@@ -20,6 +20,7 @@ pub struct Status {
     pub current_scrobble: Option<ScrobbleModel>,
     /// `None` only before the first poll (as in C#).
     pub scrobble_duration: Option<f64>,
+    /// `None` also while the length of the current file is unknown (F2.1 Q9).
     pub total_duration: Option<f64>,
     /// Start-up problems the user should see: unknown keys in `settings.json`, the old C#
     /// version still running (D12). The scrobbler never changes these.
@@ -43,7 +44,7 @@ impl Status {
         self.message = update.message;
         self.current_scrobble = update.current_scrobble;
         self.scrobble_duration = Some(update.scrobble_duration);
-        self.total_duration = Some(update.total_duration);
+        self.total_duration = update.total_duration;
     }
 
     pub fn add_warning(&mut self, warning: String) {
@@ -102,7 +103,7 @@ mod tests {
             message: message.to_string(),
             current_scrobble: None,
             scrobble_duration: 12.0,
-            total_duration: 90.0,
+            total_duration: Some(90.0),
         }
     }
 

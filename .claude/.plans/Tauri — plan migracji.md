@@ -512,6 +512,26 @@ z etapu 2 B5 (scratchpad, nie repo) zbiera też dane do tej fazy. Do sprawdzenia
   **bez `information`** (`currentplid: -1`) → `NothingPlaying`; gałąź „stopped liczy jak
   odtwarzanie” się nie uruchamia. Do decyzji zostaje tylko, czy dla porządku traktować ją jak pauzę.
 - Pauza nie nalicza (11 s pauzy → 0 s); B2(a) i B2(b) działają (patrz B2).
+- We wszystkich ~120 zrzutach: `length` > 0 od pierwszej odpowiedzi z `information` (82 s przy
+  estymacji 80), `time` rośnie równo, `rate` zawsze 1. Zliczanie ticków dokładne przy `rate` 1
+  (227 s przy 228 s w VLC, 67 s przy 67 s).
+
+**Decyzje (użytkownik, 2026-12-16):**
+
+| # | Decyzja |
+|---|---|
+| Q1 | **zostaje** — zliczanie ticków (dokładne przy `rate` 1); komentarz „dlaczego” w kodzie |
+| Q2 | **`length` z VLC**, gdy > 0: `total_duration = length`, `video_duration = length`. Estymacja medianą zostaje wyłącznie jako zapas, gdy `length` ≤ 0 (strumienie) |
+| Q3 | przy znanym `length` **bez wymogu 7 próbek** — zapis, gdy `current / length > pct`; wymóg 7 próbek tylko na ścieżce estymacji |
+| Q4 | **zostaje** z komentarzem (cofnięcie w pauzie poprawnie odejmie po wznowieniu; fałszywa próbka przy przewinięciu do przodu bez znaczenia przy `length`) |
+| Q5 | uproszczony zapis odejmowania przy cofnięciu przed zapisem — **ten sam wynik** (test bez zmian) |
+| Q6 | po zapisie cofnięcie zaczyna nowy scrobble **tylko, gdy z nowej pozycji da się jeszcze osiągnąć próg**: `1 − position ≥ percentageRequiredToScrobble` (przy 0,7 → cofnięcie do pierwszych 30%). Mniejsze cofnięcie = ten sam scrobble, czas dalej liczony (flush i tak `min(current, total)`). Pętla (powrót do ~0) = nowy scrobble jak dotąd |
+| Q7 | `in_repeat` = wartość `repeat` **w chwili zapisu** (insert); tylko `repeat`, nie `loop` (pętla playlisty) |
+| Q8 | `stopped` **jak `paused`** (nie liczy) |
+| Q9 | `video_duration` w pamięci = `None`, dopóki długość nieznana (ścieżka estymacji); status pokazuje `null` zamiast 0 |
+| Q10 | przy przejściu w pauzę (lub `stopped`) zapisanego scrobbla — **jeden** `UpdateDuration`, jeśli czas zmienił się od ostatniego zapisu |
+| Q11 | zrobione w F2 (B5) |
+| Q12 | **zostaje** — Stop kończy niezapisane odtworzenie (świadome zakończenie) |
 
 **Wykonanie:**
 1. **Analiza (sesja główna z użytkownikiem):** na podstawie zrzutów VLC i tabeli — dla każdego Q
@@ -607,6 +627,9 @@ kod aplikacji niezmieniony (`git diff` poza `.claude/` pusty po usunięciu spike
    (`2026-12-01T12:15:01.192Z`) — Zod `z.iso.datetime()`, wyświetlanie w czasie lokalnym po stronie
    UI. Filtry `fromDate`/`toDate`: frontend zamienia lokalny wybór (np. „od początku dnia”) na UTC
    i wysyła `toISOString()`. `id` — UUID małymi literami.
+6. **Kontrakt `Status` (po F2/F2.1):** `totalDuration`, `scrobbleDuration` i `currentScrobble` mogą
+   być `null` (`z.number().nullable()`), a `currentScrobble.videoDuration` też, dopóki długość nieznana;
+   `warnings: string[]`. Komunikaty statusu to stałe angielskie teksty z `engine.rs`.
 
 **Kryterium odbioru:** każdy wiersz P5–P10 z §0.1 sprawdzony ręcznie na kopii prawdziwej bazy;
 liczby zgodne z API działającej wersji C# — metoda z F1 pkt 10.
@@ -698,4 +721,12 @@ B6 i pozostałe dziwactwa silnika (F2.1) przeanalizowane, każde poprawione albo
      (znaleziono / brak / kilka kandydatów), niejednoznaczne i nieznalezione zostają `NULL` (albo
      do ręcznego rozstrzygnięcia w edycji z pkt 1); działa na kopii bazy, a na prawdziwej dopiero
      po akceptacji raportu przez użytkownika. Uruchamiany **po** sprzątaniu z pkt 1.
+  4. **Miniaturki filmików na liście scrobbli — do analizy** (życzenie użytkownika 2026-12-16),
+     dopiero gdy jest `folder` (pkt 2–3), bo potrzebna jest pełna ścieżka do pliku. Do sprawdzenia:
+     skąd wziąć miniaturkę (cache miniatur Windows przez Shell API, klatka wyciągnięta np. przez
+     ffmpeg, okładka z metadanych / `artwork_url` z VLC dla audio); co, gdy plik już nie istnieje
+     albo leży na odłączonym dysku; gdzie i jak cache'ować wynik (katalog danych aplikacji,
+     a nie baza); jak podać obrazek do Vue (protokół `asset:` albo własna komenda) i czy ładować
+     leniwie tylko widoczne wiersze. Wynik analizy: rekomendacja + koszt (nowe zależności,
+     wydajność przy długiej liście) do decyzji użytkownika.
 - ~~Commit setupu Claude na `main`~~ — zrobione (`9f39d28`), `refactor/tauri` od tego commita.

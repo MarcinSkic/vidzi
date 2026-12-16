@@ -9,6 +9,10 @@ pub struct VlcStatus {
     /// Playback position as a fraction of the file, 0.0–1.0. Missing → 0, as in C#.
     #[serde(default)]
     pub position: f64,
+    /// Length of the file in whole seconds; 0 when unknown (nothing playing, streams).
+    /// Not used by C# (it estimated the length); the engine prefers it since F2.1 (Q2).
+    #[serde(default)]
+    pub length: f64,
     /// VLC's "repeat one" toggle. Missing → false, as in C#.
     #[serde(default)]
     pub repeat: bool,
@@ -57,6 +61,9 @@ impl From<String> for PlaybackState {
             "playing" => Self::Playing,
             "paused" => Self::Paused,
             "stopped" => Self::Stopped,
+            // Since F2.1 (Q8) `Stopped` pauses counting, so an unknown state from a newer VLC
+            // (e.g. "opening", "buffering") stops counting until VLC reports `playing` again —
+            // a deliberate safe default; the warning below tells us when it happens.
             _ => {
                 log::warn!("Unknown VLC playback state \"{value}\", treated as stopped");
                 Self::Stopped
@@ -160,6 +167,7 @@ mod tests {
         assert_eq!(meta.filename, "0377. Witch Hat Atelier OP1.mkv");
         assert_eq!(meta.title.as_deref(), Some("Witch Hat Atelier OP1"));
         assert_eq!(status.current_plid, Some(4));
+        assert_eq!(status.length, 90.0);
     }
 
     #[test]
@@ -181,6 +189,7 @@ mod tests {
             panic!("expected Status");
         };
         assert_eq!(status.current_plid, Some(37));
+        assert_eq!(status.length, 254.0);
         let meta = status.information.unwrap().category.meta;
         assert_eq!(meta.filename, r"H:\");
         assert_eq!(meta.title.as_deref(), Some("Track 3"));
@@ -199,7 +208,8 @@ mod tests {
             panic!("expected Status");
         };
         assert_eq!(status.state, PlaybackState::Paused);
-        // `repeat` and `currentplid` missing → false / None
+        // `repeat`, `currentplid` and `length` missing → false / None / 0
+        assert_eq!(status.length, 0.0);
         assert_eq!(status.current_plid, None);
         assert!(!status.repeat);
         let meta = status.information.unwrap().category.meta;

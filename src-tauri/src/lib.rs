@@ -227,12 +227,18 @@ fn report_startup_failure(app: &App, error: &str) {
 
 /// File logging in `app_log_dir()`, plus the console in debug builds.
 fn log_plugin<R: Runtime>(level: LogLevel) -> TauriPlugin<R> {
+    let level = level.to_level_filter();
+    // The HTTP client logs every poll's connection at debug, drowning our own debug output.
+    // `min`: at most `warn` for it, but never more than the user's level (`off` stays off).
+    let http_level = level.min(log::LevelFilter::Warn);
     let mut builder = tauri_plugin_log::Builder::new()
         .clear_targets()
         .target(Target::new(TargetKind::LogDir {
             file_name: Some(LOG_FILE_NAME.to_string()),
         }))
-        .level(level.to_level_filter())
+        .level(level)
+        .level_for("reqwest", http_level)
+        .level_for("hyper_util", http_level)
         .max_file_size(LOG_MAX_FILE_SIZE)
         .rotation_strategy(RotationStrategy::KeepSome(LOG_FILES_KEPT))
         .timezone_strategy(TimezoneStrategy::UseLocal);
