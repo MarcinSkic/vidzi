@@ -818,6 +818,9 @@ B6 i pozostałe dziwactwa silnika (F2.1) przeanalizowane, każde poprawione albo
     linia na pasku postępu karty statusu w miejscu `percentageRequiredToScrobble` (np. 70%), żeby
     było widać, od kiedy scrobble się zapisze. Próg trzeba dać frontendowi — np. pole w `Status`
     albo osobna komenda z ustawieniami tylko do odczytu (Zod + Rust razem).
+- **Discord Rich Presence — „co oglądam” (po merge'u, „na kiedyś”).** Osobny plan:
+  [`Discord — plan.md`](<Discord — plan.md>) (2026-12-17). Zależy od folderu/`location` (punkt
+  wyżej): mapowanie folder → wpis AniList podany przez użytkownika, wysyłane tylko sprawdzone dane.
 - **mpv — wynik F2.5 (2026-12-16).** Analiza: [`mpv — analiza.md`](<mpv — analiza.md>).
   Decyzje użytkownika: **wspieramy mpv po merge'u** (JSON IPC przez named pipe, polling co 1 s,
   ten sam silnik z wejściem niezależnym od odtwarzacza); **transmisje na żywo** scrobblowane po
