@@ -1,6 +1,6 @@
 //! The live status shown in the UI (C#: `StatusService` + `Models/Api/Status`).
-//! Every change is sent to the frontend as the `status-changed` event; the tray tooltip and
-//! the window subscribe to it in F3.
+//! Every change is sent to the frontend as the `status-changed` event and shown in the tray
+//! tooltip.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -9,6 +9,7 @@ use tauri::{AppHandle, Emitter};
 
 use crate::db::scrobbles::ScrobbleModel;
 use crate::scrobbler::engine::StatusUpdate;
+use crate::tray;
 
 /// Name of the Tauri event carrying a [`Status`].
 pub const STATUS_CHANGED_EVENT: &str = "status-changed";
@@ -22,6 +23,8 @@ pub struct Status {
     pub scrobble_duration: Option<f64>,
     /// `None` also while the length of the current file is unknown (F2.1 Q9).
     pub total_duration: Option<f64>,
+    /// The current scrobble is already in the database (shown as a ✓ in the tray tooltip).
+    pub current_scrobble_saved: bool,
     /// Start-up problems the user should see: unknown keys in `settings.json`, the old C#
     /// version still running (D12). The scrobbler never changes these.
     pub warnings: Vec<String>,
@@ -35,6 +38,7 @@ impl Status {
             current_scrobble: None,
             scrobble_duration: None,
             total_duration: None,
+            current_scrobble_saved: false,
             warnings,
         }
     }
@@ -45,6 +49,7 @@ impl Status {
         self.current_scrobble = update.current_scrobble;
         self.scrobble_duration = Some(update.scrobble_duration);
         self.total_duration = update.total_duration;
+        self.current_scrobble_saved = update.current_scrobble_saved;
     }
 
     pub fn add_warning(&mut self, warning: String) {
@@ -74,8 +79,14 @@ impl StatusState {
         self.change(app, |status| status.add_warning(warning));
     }
 
-    /// Changes the status and emits the new value. The lock is released before emitting
-    /// (`snapshot` is a copy), so a slow listener never holds up the scrobbler.
+    /// A copy of the current status (`get_status`, the first tray tooltip).
+    pub fn snapshot(&self) -> Status {
+        self.lock().clone()
+    }
+
+    /// Changes the status, emits the new value and asks for a tray tooltip refresh. The lock
+    /// is released before both (`snapshot` is a copy), so a slow listener never holds up the
+    /// scrobbler, and the main thread can read the status for the tooltip.
     fn change(&self, app: &AppHandle, edit: impl FnOnce(&mut Status)) {
         let snapshot = {
             let mut status = self.lock();
@@ -85,6 +96,7 @@ impl StatusState {
         if let Err(error) = app.emit(STATUS_CHANGED_EVENT, &snapshot) {
             log::warn!("Cannot emit {STATUS_CHANGED_EVENT}: {error}");
         }
+        tray::refresh_tooltip(app);
     }
 
     /// A mutex is "poisoned" when a thread panicked while holding it. The status is plain
@@ -104,6 +116,7 @@ mod tests {
             current_scrobble: None,
             scrobble_duration: 12.0,
             total_duration: Some(90.0),
+            current_scrobble_saved: true,
         }
     }
 
@@ -123,6 +136,7 @@ mod tests {
         assert_eq!(status.message, "VLC is paused");
         assert_eq!(status.scrobble_duration, Some(12.0));
         assert_eq!(status.total_duration, Some(90.0));
+        assert!(status.current_scrobble_saved);
         assert_eq!(
             status.warnings,
             vec![
@@ -142,6 +156,7 @@ mod tests {
                 "currentScrobble": null,
                 "scrobbleDuration": null,
                 "totalDuration": null,
+                "currentScrobbleSaved": false,
                 "warnings": []
             })
         );

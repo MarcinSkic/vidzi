@@ -120,8 +120,9 @@ vlc-scrobbler/
 │   ├── types/                        ← schematy Zod kontraktu z Rustem (status, scrobble, filtry…)
 │   ├── services/tauri.ts             ← jedyne miejsce wołające invoke/listen; parsuje Zodem
 │   ├── stores/                       ← Pinia: status (zdarzenia), stats (dane + filtry)
+│   ├── composables/                  ← np. useLiveRefresh (odświeżanie na żywo)
 │   ├── components/ui/                ← shadcn-vue (generowane)
-│   └── pages/main/                   ← jedno okno parytetu: StatusCard, Filters, HistoryTable, FilesTable, TotalTime, CsvImport
+│   └── pages/main/                   ← jedno okno parytetu: MainPage, StatusCard, FiltersForm, DateField, TotalTime, DataTable + columns, SortableHeader, CsvImportButton
 ├── src-tauri/
 │   ├── Cargo.toml, tauri.conf.json, build.rs, capabilities/default.json, icons/
 │   └── src/
@@ -134,6 +135,7 @@ vlc-scrobbler/
 │       │   ├── mod.rs                ← otwarcie, REGEXP, migracje rusqlite_migration, ochrona przed bazą EF (D5/D6)
 │       │   ├── scrobbles.rs          ← insert/update/listy/agregaty
 │       │   ├── filters.rs            ← Filters → fragment WHERE + parametry
+│       │   ├── paging.rs             ← PageRequest / PageResult / Sort (stronicowanie w bazie, F3)
 │       │   └── csv_import.rs
 │       ├── vlc/
 │       │   ├── models.rs             ← VlcStatus (serde)
@@ -144,7 +146,7 @@ vlc-scrobbler/
 │       ├── old_version.rs            ← D12: wykrycie działającej wersji C# (tasklist)
 │       ├── status.rs                 ← StatusState (Arc<Mutex<Status>>) + emit "status-changed"
 │       ├── commands.rs               ← #[tauri::command] dla UI
-│       └── tray.rs                   ← ikona, tooltip, menu (Pokaż / Zakończ)
+│       └── tray.rs                   ← ikona, tooltip, menu (Show window / Quit)
 ├── VlcTracker.Service/               ← referencja C#, usuwana w F5
 └── .claude/
 ```
@@ -604,9 +606,13 @@ kod aplikacji niezmieniony (`git diff` poza `.claude/` pusty po usunięciu spike
 
 ### F3 — Okno i tray (parytet API)
 
+> **Zrobione 2026-12-17:** test ręczny na skonwertowanej kopii prawdziwej bazy (4354 scrobble)
+> zaliczony — tray, okno, liczby zgodne z `dump_stats`, sortowanie, stronicowanie, filtry, import
+> CSV, foldery, odświeżanie na żywo. Uwagi z testu → §5 „Dopracowanie UI”.
+
 **Cel:** wszystko, co dawało API HTTP, jest dostępne w aplikacji.
 
-1. `commands.rs` — `get_status`, `get_scrobbles(filters)`, `get_scrobbles_by_file(filters)`,
+1. `commands.rs` — `get_status`, `get_scrobbles(filters, page, sort)`, `get_scrobbles_by_file(filters, page, sort)` (stronicowane w bazie — pkt 8),
    `get_total_time(filters)`, `import_csv(path) -> usize`, `open_data_dir`, `open_log_dir`.
    Każda zwraca `Result<T, AppError>`; DB przez `spawn_blocking`. Uprawnienia w
    `capabilities/default.json` — tylko to, czego okno potrzebuje.
@@ -633,6 +639,58 @@ kod aplikacji niezmieniony (`git diff` poza `.claude/` pusty po usunięciu spike
 6. **Kontrakt `Status` (po F2/F2.1):** `totalDuration`, `scrobbleDuration` i `currentScrobble` mogą
    być `null` (`z.number().nullable()`), a `currentScrobble.videoDuration` też, dopóki długość nieznana;
    `warnings: string[]`. Komunikaty statusu to stałe angielskie teksty z `engine.rs`.
+   **Dodane w realizacji F3:** `currentScrobbleSaved: boolean` (czy bieżący scrobble jest już
+   zapisany — do ✓ w tooltipie i karcie statusu; `scrobbleDuration` modelu jest `null` aż do
+   pierwszego zapisu czasu).
+
+#### F3 — doprecyzowania przed realizacją (przegląd planu, decyzje użytkownika 2026-12-16)
+
+7. **Język: całość po angielsku** — UI, menu traya (dziś „Pokaż okno” / „Zakończ” → „Show
+   window” / „Quit”), tooltip, toasty. Komunikaty statusu z `engine.rs` już są po angielsku.
+8. **Historia i Pliki jako data table shadcn-vue** (wzorzec „Data Table” z dokumentacji
+   shadcn-vue, zbudowany na **`@tanstack/vue-table`** — sam komponent `Table` to tylko ostylowany
+   `<table>`) z sortowaniem po kolumnach i stronicowaniem.
+   **Stronicowanie i sortowanie po stronie bazy (decyzja użytkownika 2026-12-16)** — frontend nie
+   dostaje kilku tysięcy wierszy naraz:
+   - `get_scrobbles` i `get_scrobbles_by_file` przyjmują oprócz `filters` także `page`
+     (`pageIndex`, `pageSize`, domyślnie 100, z górnym limitem w Rust) i `sort` (kolumna +
+     kierunek) i zwracają `{ items, total }` (`total` = liczba wierszy po filtrach, do licznika
+     stron). To zmiana kształtu względem API C# — świadoma.
+   - Rust: `LIMIT ? OFFSET ?` + osobne `COUNT(*)` z tym samym `build_where`; kolumna sortowania jako
+     **enum** mapowany na stały fragment SQL (nigdy tekst z frontendu w SQL); domyślne sortowanie
+     jak dziś (Historia: `played_at DESC`, Pliki: `COUNT(*) DESC, file_name`), a przy równych
+     wartościach drugi klucz (`id` / `file_name`) — stabilna kolejność między stronami.
+   - TanStack w trybie `manualPagination` + `manualSorting`: zmiana strony / sortowania / filtrów
+     = nowe wywołanie komendy (zmiana filtrów wraca na pierwszą stronę).
+   - `get_total_time(filters)` bez zmian (jeden wiersz). `dump_stats` dalej używa pełnych list
+     (funkcje bez stronicowania zostają albo stronicowanie jest opcjonalne — implementer wybiera
+     prostsze).
+   - Testy Rust: stronicowanie (granice, ostatnia niepełna strona, `total`), każda kolumna
+     sortowania, stabilność kolejności.
+9. **Odświeżanie na żywo:** Rust emituje zdarzenie **`scrobbles-changed`** (bez danych) po
+   zapisie nowego scrobbla i po zapisie czasu oglądania (efekty `Insert` / `UpdateDuration`
+   w `scrobbler/service.rs`, po udanym zapisie do bazy) oraz po imporcie CSV. Frontend
+   (`stores/stats`) pobiera ponownie **bieżącą stronę** i czas łączny, **gdy okno jest widoczne**
+   (ukryte → jedno pobranie przy pokazaniu), z prostym ograniczeniem (najwyżej raz na kilka
+   sekund), bo `UpdateDuration` przychodzi co 20 s. Zdarzenie dopisane do kontraktu (Zod nie jest potrzebny — brak danych).
+10. **Daty w filtrach: kalendarz shadcn-vue** (Date Picker: `Popover` + `Calendar`, zależność
+    `@internationalized/date`). „Od” = początek wybranego dnia lokalnie, „do” = koniec dnia
+    lokalnie → UTC `toISOString()` (pkt 5).
+11. **Zależności (do nazwania w raporcie):** Rust — `tauri-plugin-dialog` (okno wyboru pliku CSV),
+    `tauri-plugin-opener` (otwieranie folderów danych/logów; alternatywnie własna komenda —
+    implementer wybiera prostsze i uzasadnia); npm — `@tauri-apps/plugin-dialog`,
+    `@tauri-apps/plugin-log` (D9), ewentualnie `@tauri-apps/plugin-opener`, `@tanstack/vue-table`,
+    `@internationalized/date`, `vue-sonner` (toasty shadcn-vue) oraz to, co dociąga `shadcn-vue add`
+    (`reka-ui`, `lucide-vue-next`…). Wtyczki JS przypięte do tej samej wersji minor co ich
+    odpowiedniki w Rust.
+12. **Uprawnienia** (`capabilities/default.json`): tylko potrzebne — `dialog:allow-open`,
+    `log:default`, ewentualnie `opener:allow-open-path` zawężone do katalogów aplikacji.
+13. **Tooltip bez nazwy na sztywno:** prefiks z `productName` (`app.package_info().name`), bo przed
+    F4 zmieniamy nazwę aplikacji.
+14. **Okno tworzone po bezpieczniku D7 — robimy** (nie „rozważyć”): `"create": false` w
+    `tauri.conf.json`, okno budowane w `init` po bezpieczniku i po stanie aplikacji.
+15. **Kolejność w `stores/status`:** najpierw `listen('status-changed')`, potem `get_status`, żeby
+    zmiana między wywołaniami nie przepadła.
 
 **Kryterium odbioru:** każdy wiersz P5–P10 z §0.1 sprawdzony ręcznie na kopii prawdziwej bazy;
 liczby zgodne z API działającej wersji C# — metoda z F1 pkt 10.
@@ -662,7 +720,11 @@ aplikacja startuje po zalogowaniu, ikona w trayu, scrobbluje do bazy z `settings
 
 ### F5 — Weryfikacja parytetu, sprzątanie, merge
 
-1. **Test równoległy (1–3 dni, użytkownik):** wersja C# zainstalowana i działająca na prawdziwej
+1. ~~**Test równoległy**~~ — **pominięty decyzją użytkownika (2026-12-16):** silnik sprawdzony
+   ręcznie w F2/F2.1, oryginał bazy na G: zostaje nietknięty jako kopia na powrót. Kolejność
+   potwierdzona: F3 → F4 → F5 (pełny plan), **potem wdrożenie mpv** (§5 „mpv — wynik F2.5”), po
+   którym użytkownik przenosi się z VLC na mpv. Pierwotny opis testu (dla porządku):
+   **Test równoległy (1–3 dni, użytkownik):** wersja C# zainstalowana i działająca na prawdziwej
    bazie; build release Tauri z własnymi katalogami (D7 — nie dzieli plików z C#) i własną,
    **pustą** bazą (bez `dbPath`). Porównanie: te same pliki, te same godziny
    (±2 s), `VideoDuration` równe, `ScrobbleDuration` różnice tylko tam, gdzie B2/B5 to tłumaczą.
@@ -734,6 +796,28 @@ B6 i pozostałe dziwactwa silnika (F2.1) przeanalizowane, każde poprawione albo
      leniwie tylko widoczne wiersze. Wynik analizy: rekomendacja + koszt (nowe zależności,
      wydajność przy długiej liście) do decyzji użytkownika. Dla streamów z YouTube yt-dlp podaje
      gotowy URL `thumbnail` (F2.5, §8 analizy).
+- **Dopracowanie UI — po merge'u.** Zbiorcza lista uwag użytkownika do okna (dopisywać tu
+  kolejne; poprawki błędów blokujących F3 robimy od razu, reszta czeka):
+  - **Dark mode** (2026-12-17): ciemny motyw okna — shadcn-vue ma gotowe zmienne CSS dla `.dark`;
+    do ustalenia przełącznik (systemowy motyw Windows przez `prefers-color-scheme` / Tauri `theme`
+    vs ręczny wybór zapamiętany w ustawieniach UI) i czy ikona traya też ma wariant ciemny.
+  - **Długie tytuły rozpychają tabelę** (2026-12-17, z testu ręcznego F3): przy długim tytule /
+    nazwie pliku tabela dostaje poziomy scroll. Tekst w kolumnie ma się przycinać (`truncate`
+    z `…`, stała/maksymalna szerokość kolumny, pełna nazwa w podpowiedzi `title` / tooltipie).
+  - **Filtry bez przycisku „Apply”** (2026-12-17, z testu ręcznego F3): filtry nakładają się same
+    po zmianie, z debounce (np. ~300–500 ms dla pola regex; data / checkbox od razu). Uwaga przy
+    wdrożeniu: niedokończony regex w trakcie pisania jest często niepoprawny — błąd pokazywać
+    inline przy polu (bez lawiny toastów), dane zostają z ostatniego poprawnego filtra (tak już
+    działa store po review F3).
+  - **Import CSV otwiera ostatnio użyty folder** (2026-12-17). **Sprawdzone w teście F3: samo
+    nie działa** — okno za każdym razem startuje w „Dokumentach” (pamięć ostatniego folderu przez
+    Windows nie zadziałała z `tauri-plugin-dialog`). Więc aplikacja pamięta sama: frontend
+    zapisuje folder ostatniego importu (preferencja UI — `localStorage` albo
+    `tauri-plugin-store`, por. D8) i przekazuje go jako `defaultPath` do `open()`.
+  - **Znacznik progu scrobbla na pasku postępu** (2026-12-17, z testu ręcznego F3): pionowa
+    linia na pasku postępu karty statusu w miejscu `percentageRequiredToScrobble` (np. 70%), żeby
+    było widać, od kiedy scrobble się zapisze. Próg trzeba dać frontendowi — np. pole w `Status`
+    albo osobna komenda z ustawieniami tylko do odczytu (Zod + Rust razem).
 - **mpv — wynik F2.5 (2026-12-16).** Analiza: [`mpv — analiza.md`](<mpv — analiza.md>).
   Decyzje użytkownika: **wspieramy mpv po merge'u** (JSON IPC przez named pipe, polling co 1 s,
   ten sam silnik z wejściem niezależnym od odtwarzacza); **transmisje na żywo** scrobblowane po

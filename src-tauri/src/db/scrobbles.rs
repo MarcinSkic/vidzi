@@ -1,10 +1,11 @@
 use chrono::{DateTime, Utc};
-use rusqlite::types::Type;
+use rusqlite::types::{Type, Value};
 use rusqlite::{Connection, Row, params, params_from_iter};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::filters::{Filters, build_where};
+use super::filters::{Filters, WhereClause, build_where};
+use super::paging::{PageRequest, PageResult, Sort, SortDirection};
 use crate::error::AppError;
 use crate::time::{format_utc, parse_utc};
 
@@ -128,16 +129,176 @@ pub fn update_scrobble_duration(conn: &Connection, id: &str, seconds: f64) -> Re
     Ok(())
 }
 
+/// Sortable columns of the history table. The serde names are the [`ScrobbleModel`] field
+/// names, so the UI can use the same id for the column and for sorting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HistoryColumn {
+    PlayedAt,
+    FileName,
+    Title,
+    VideoDuration,
+    ScrobbleDuration,
+}
+
+impl HistoryColumn {
+    /// The fixed SQL for each column — text from the UI never reaches SQL. Names compare
+    /// case-insensitively (`NOCASE` folds ASCII only), as a user expects in a table.
+    fn sql(self) -> &'static str {
+        match self {
+            HistoryColumn::PlayedAt => "played_at",
+            HistoryColumn::FileName => "file_name COLLATE NOCASE",
+            // A CSV import with a Title column stores "" for an empty cell; it sorts with NULL.
+            HistoryColumn::Title => "NULLIF(title, '') COLLATE NOCASE",
+            HistoryColumn::VideoDuration => "video_duration",
+            HistoryColumn::ScrobbleDuration => "scrobble_duration",
+        }
+    }
+}
+
+pub type HistorySort = Sort<HistoryColumn>;
+
+/// Newest first, as in C# `GetScrobbles`.
+pub const DEFAULT_HISTORY_SORT: HistorySort = Sort {
+    column: HistoryColumn::PlayedAt,
+    direction: SortDirection::Desc,
+};
+
+/// Sortable columns of the files table; serde names = the [`GroupedByFile`] field names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FilesColumn {
+    Count,
+    FileName,
+    Duration,
+    TotalScrobbleDuration,
+    RepeatCount,
+}
+
+impl FilesColumn {
+    /// The aliases given to the aggregates in [`GROUPED_SELECT`].
+    fn sql(self) -> &'static str {
+        match self {
+            FilesColumn::Count => "play_count",
+            FilesColumn::FileName => "file_name COLLATE NOCASE",
+            FilesColumn::Duration => "duration",
+            FilesColumn::TotalScrobbleDuration => "total_scrobble_duration",
+            FilesColumn::RepeatCount => "repeat_count",
+        }
+    }
+}
+
+pub type FilesSort = Sort<FilesColumn>;
+
+/// Most played first, as in C# `GetScrobblesByFilename`.
+pub const DEFAULT_FILES_SORT: FilesSort = Sort {
+    column: FilesColumn::Count,
+    direction: SortDirection::Desc,
+};
+
+/// Column list read by [`read_scrobble`].
+const SCROBBLE_SELECT: &str = "SELECT id, file_name, title, in_repeat, video_duration, scrobble_duration, played_at, created_at
+     FROM scrobbles";
+
+/// AVG skips NULLs, so `CASE … END` without ELSE leaves zero durations out of the average.
+/// The aliases are what [`FilesColumn::sql`] sorts by.
+const GROUPED_SELECT: &str = "SELECT file_name,
+            AVG(CASE WHEN video_duration <> 0 THEN video_duration END) AS duration,
+            TOTAL(COALESCE(scrobble_duration, video_duration, 0)) AS total_scrobble_duration,
+            SUM(CASE WHEN in_repeat THEN 1 ELSE 0 END) AS repeat_count,
+            COUNT(*) AS play_count
+     FROM scrobbles";
+
 /// All matching scrobbles, newest first (rows without a date last) — `GetScrobbles`.
 pub fn list(conn: &Connection, filters: &Filters) -> Result<Vec<ScrobbleModel>, AppError> {
+    select_scrobbles(conn, &build_where(filters)?, DEFAULT_HISTORY_SORT, None)
+}
+
+/// One page of [`list`] in the chosen order, plus the number of all matching scrobbles.
+pub fn list_page(
+    conn: &Connection,
+    filters: &Filters,
+    sort: HistorySort,
+    page: PageRequest,
+) -> Result<PageResult<ScrobbleModel>, AppError> {
     let clause = build_where(filters)?;
+    let total = count(conn, "SELECT COUNT(*) FROM scrobbles", &clause)?;
+    let items = select_scrobbles(conn, &clause, sort, Some(page))?;
+    Ok(PageResult { items, total })
+}
+
+/// Statistics per file, most played first — `GetScrobblesByFilename`.
+pub fn group_by_file(conn: &Connection, filters: &Filters) -> Result<Vec<GroupedByFile>, AppError> {
+    select_grouped(conn, &build_where(filters)?, DEFAULT_FILES_SORT, None)
+}
+
+/// One page of [`group_by_file`] in the chosen order, plus the number of all matching files.
+pub fn group_by_file_page(
+    conn: &Connection,
+    filters: &Filters,
+    sort: FilesSort,
+    page: PageRequest,
+) -> Result<PageResult<GroupedByFile>, AppError> {
+    let clause = build_where(filters)?;
+    // One group per distinct file name, so this is the number of rows `GROUP BY` gives.
+    let total = count(
+        conn,
+        "SELECT COUNT(DISTINCT file_name) FROM scrobbles",
+        &clause,
+    )?;
+    let items = select_grouped(conn, &clause, sort, Some(page))?;
+    Ok(PageResult { items, total })
+}
+
+fn count(conn: &Connection, select: &str, clause: &WhereClause) -> Result<i64, AppError> {
+    let sql = format!("{select}{}", clause.sql);
+    Ok(
+        conn.query_row(&sql, params_from_iter(clause.params.iter()), |row| {
+            row.get(0)
+        })?,
+    )
+}
+
+/// `ORDER BY` for a sort column and direction. Empty values (NULL) go last in both directions
+/// (SQLite puts them first for ASC), so an ascending sort does not open with imports.
+/// `tie_breaker` is unique per row, which keeps the order — and so the pages — stable when
+/// many rows share a value.
+fn order_by(column: &str, direction: SortDirection, tie_breaker: &str) -> String {
+    format!(
+        " ORDER BY {column} {} NULLS LAST, {tie_breaker}",
+        direction.sql()
+    )
+}
+
+/// `LIMIT ? OFFSET ?` for a page (nothing without one). The two values are appended to
+/// `params`: `?` are numbered by position, and these come after the `WHERE` ones.
+fn limit_sql(page: Option<PageRequest>, params: &mut Vec<Value>) -> &'static str {
+    match page {
+        Some(page) => {
+            let (limit, offset) = page.limit_offset();
+            params.push(Value::Integer(limit));
+            params.push(Value::Integer(offset));
+            " LIMIT ? OFFSET ?"
+        }
+        None => "",
+    }
+}
+
+fn select_scrobbles(
+    conn: &Connection,
+    clause: &WhereClause,
+    sort: HistorySort,
+    page: Option<PageRequest>,
+) -> Result<Vec<ScrobbleModel>, AppError> {
+    let mut params = clause.params.clone();
     let sql = format!(
-        "SELECT id, file_name, title, in_repeat, video_duration, scrobble_duration, played_at, created_at
-         FROM scrobbles{} ORDER BY played_at DESC",
-        clause.sql
+        "{SCROBBLE_SELECT}{}{}{}",
+        clause.sql,
+        order_by(sort.column.sql(), sort.direction, "id"),
+        limit_sql(page, &mut params)
     );
     let mut statement = conn.prepare(&sql)?;
-    let rows = statement.query_map(params_from_iter(clause.params.iter()), read_scrobble)?;
+    let rows = statement.query_map(params_from_iter(params.iter()), read_scrobble)?;
 
     let mut result = Vec::new();
     for row in rows {
@@ -146,24 +307,22 @@ pub fn list(conn: &Connection, filters: &Filters) -> Result<Vec<ScrobbleModel>, 
     Ok(result)
 }
 
-/// Statistics per file, most played first — `GetScrobblesByFilename`.
-pub fn group_by_file(conn: &Connection, filters: &Filters) -> Result<Vec<GroupedByFile>, AppError> {
-    let clause = build_where(filters)?;
-    // AVG skips NULLs, so `CASE … END` without ELSE leaves zero durations out of the average.
-    // `file_name` only breaks ties, which C# leaves in unspecified order.
+fn select_grouped(
+    conn: &Connection,
+    clause: &WhereClause,
+    sort: FilesSort,
+    page: Option<PageRequest>,
+) -> Result<Vec<GroupedByFile>, AppError> {
+    let mut params = clause.params.clone();
+    // `file_name` is unique per group, so it breaks ties (C# left them in unspecified order).
     let sql = format!(
-        "SELECT file_name,
-                AVG(CASE WHEN video_duration <> 0 THEN video_duration END),
-                TOTAL(COALESCE(scrobble_duration, video_duration, 0)),
-                SUM(CASE WHEN in_repeat THEN 1 ELSE 0 END),
-                COUNT(*)
-         FROM scrobbles{}
-         GROUP BY file_name
-         ORDER BY COUNT(*) DESC, file_name",
-        clause.sql
+        "{GROUPED_SELECT}{} GROUP BY file_name{}{}",
+        clause.sql,
+        order_by(sort.column.sql(), sort.direction, "file_name"),
+        limit_sql(page, &mut params)
     );
     let mut statement = conn.prepare(&sql)?;
-    let rows = statement.query_map(params_from_iter(clause.params.iter()), |row| {
+    let rows = statement.query_map(params_from_iter(params.iter()), |row| {
         Ok(GroupedByFile {
             file_name: row.get(0)?,
             duration: row.get(1)?,
@@ -502,5 +661,240 @@ mod tests {
                 "videoDuration"
             ]
         );
+    }
+
+    /// Ties in every sort column, NULLs, and file names differing only in case.
+    /// Files: `A.mkv` (1 play, 60 s, watched 80, no repeat), `a.mkv` (1, 90, 10, 1),
+    /// `b.mkv` (2, 90, 110, 1), `c.mkv` (2, 120, 120, 0), `d.mkv` (1, none, 5, 0).
+    fn paging_fixture() -> Connection {
+        let conn = open_in_memory();
+        #[rustfmt::skip]
+        // (id, file, title, in_repeat, video, watched, played_at)
+        let rows = [
+            ("1", "b.mkv", Some("Beta"), true, Some(90.0), Some(80.0), Some("2026-12-01T10:00:00Z")),
+            ("2", "A.mkv", Some("alpha"), false, Some(60.0), Some(80.0), Some("2026-12-01T10:00:00Z")),
+            ("3", "c.mkv", None, false, None, None, None),
+            ("4", "a.mkv", Some("Alpha"), true, Some(90.0), Some(10.0), Some("2026-12-02T08:00:00Z")),
+            ("5", "b.mkv", Some("beta"), false, None, Some(30.0), Some("2026-11-30T08:00:00Z")),
+            ("6", "c.mkv", Some("Gamma"), false, Some(120.0), None, None),
+            ("7", "d.mkv", Some("Delta"), false, None, Some(5.0), Some("2026-12-03T08:00:00Z")),
+        ];
+        for (id, file, title, in_repeat, video, watched, played_at) in rows {
+            let mut scrobble = Scrobble::new(
+                file.to_string(),
+                title.map(str::to_string),
+                in_repeat,
+                video,
+                played_at.map(at),
+            );
+            scrobble.id = id.to_string();
+            scrobble.scrobble_duration = watched;
+            insert(&conn, &scrobble).unwrap();
+        }
+        conn
+    }
+
+    fn page(page_index: u32, page_size: u32) -> PageRequest {
+        PageRequest {
+            page_index,
+            page_size,
+        }
+    }
+
+    /// Reads every page of `size` rows and returns them joined, checking `total` on the way.
+    fn all_pages<T>(
+        size: u32,
+        mut read: impl FnMut(PageRequest) -> PageResult<T>,
+        expected_total: usize,
+    ) -> Vec<T> {
+        let mut result = Vec::new();
+        for index in 0.. {
+            let page = read(page(index, size));
+            assert_eq!(page.total, expected_total as i64);
+            let last = page.items.len() < size as usize;
+            result.extend(page.items);
+            if last {
+                return result;
+            }
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn history_sorts_by_every_column_with_nulls_last_and_stable_ties() {
+        use HistoryColumn::*;
+        use SortDirection::*;
+        let conn = paging_fixture();
+        #[rustfmt::skip]
+        let cases = [
+            (PlayedAt, Asc, ["5", "1", "2", "4", "7", "3", "6"]),
+            (PlayedAt, Desc, ["7", "4", "1", "2", "5", "3", "6"]),
+            // "A.mkv" and "a.mkv" are equal for NOCASE, so the id decides
+            (FileName, Asc, ["2", "4", "1", "5", "3", "6", "7"]),
+            (FileName, Desc, ["7", "3", "6", "1", "5", "2", "4"]),
+            (Title, Asc, ["2", "4", "1", "5", "7", "6", "3"]),
+            (Title, Desc, ["6", "7", "1", "5", "2", "4", "3"]),
+            (VideoDuration, Asc, ["2", "1", "4", "6", "3", "5", "7"]),
+            (VideoDuration, Desc, ["6", "1", "4", "2", "3", "5", "7"]),
+            (ScrobbleDuration, Asc, ["7", "4", "5", "1", "2", "3", "6"]),
+            (ScrobbleDuration, Desc, ["1", "2", "5", "4", "7", "3", "6"]),
+        ];
+        for (column, direction, expected) in cases {
+            let sort = Sort { column, direction };
+            // Page sizes 2 and 3 end on a partial page, 7 on a full one followed by an empty one.
+            for size in [2, 3, 7, 100] {
+                let ids: Vec<String> = all_pages(
+                    size,
+                    |page| list_page(&conn, &Filters::default(), sort, page).unwrap(),
+                    7,
+                )
+                .into_iter()
+                .map(|row| row.id)
+                .collect();
+                assert_eq!(ids, expected, "{column:?} {direction:?}, page size {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn files_sort_by_every_column_with_nulls_last_and_stable_ties() {
+        use FilesColumn::*;
+        use SortDirection::*;
+        let conn = paging_fixture();
+        #[rustfmt::skip]
+        let cases = [
+            (Count, Asc, ["A.mkv", "a.mkv", "d.mkv", "b.mkv", "c.mkv"]),
+            (Count, Desc, ["b.mkv", "c.mkv", "A.mkv", "a.mkv", "d.mkv"]),
+            (FileName, Asc, ["A.mkv", "a.mkv", "b.mkv", "c.mkv", "d.mkv"]),
+            // equal for NOCASE: the binary file_name tie-breaker stays ascending
+            (FileName, Desc, ["d.mkv", "c.mkv", "b.mkv", "A.mkv", "a.mkv"]),
+            (Duration, Asc, ["A.mkv", "a.mkv", "b.mkv", "c.mkv", "d.mkv"]),
+            (Duration, Desc, ["c.mkv", "a.mkv", "b.mkv", "A.mkv", "d.mkv"]),
+            (TotalScrobbleDuration, Asc, ["d.mkv", "a.mkv", "A.mkv", "b.mkv", "c.mkv"]),
+            (TotalScrobbleDuration, Desc, ["c.mkv", "b.mkv", "A.mkv", "a.mkv", "d.mkv"]),
+            (RepeatCount, Asc, ["A.mkv", "c.mkv", "d.mkv", "a.mkv", "b.mkv"]),
+            (RepeatCount, Desc, ["a.mkv", "b.mkv", "A.mkv", "c.mkv", "d.mkv"]),
+        ];
+        for (column, direction, expected) in cases {
+            let sort = Sort { column, direction };
+            for size in [2, 3, 5, 100] {
+                let names: Vec<String> = all_pages(
+                    size,
+                    |page| group_by_file_page(&conn, &Filters::default(), sort, page).unwrap(),
+                    5,
+                )
+                .into_iter()
+                .map(|row| row.file_name)
+                .collect();
+                assert_eq!(
+                    names, expected,
+                    "{column:?} {direction:?}, page size {size}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_title_sorts_last_like_null() {
+        let conn = open_in_memory();
+        for (id, title) in [("1", Some("")), ("2", None), ("3", Some("b"))] {
+            let mut scrobble =
+                Scrobble::new("x.mkv".into(), title.map(str::to_string), false, None, None);
+            scrobble.id = id.to_string();
+            insert(&conn, &scrobble).unwrap();
+        }
+        let sort = Sort {
+            column: HistoryColumn::Title,
+            direction: SortDirection::Asc,
+        };
+        let ids: Vec<String> = list_page(&conn, &Filters::default(), sort, page(0, 10))
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(ids, ["3", "1", "2"]);
+    }
+
+    #[test]
+    fn default_sorts_match_the_unpaginated_lists() {
+        let conn = paging_fixture();
+        let filters = Filters::default();
+        let history = list_page(&conn, &filters, DEFAULT_HISTORY_SORT, page(0, 100)).unwrap();
+        assert_eq!(history.items, list(&conn, &filters).unwrap());
+        let files = group_by_file_page(&conn, &filters, DEFAULT_FILES_SORT, page(0, 100)).unwrap();
+        assert_eq!(files.items, group_by_file(&conn, &filters).unwrap());
+    }
+
+    #[test]
+    fn page_boundaries_and_total() {
+        let conn = paging_fixture();
+        let filters = Filters::default();
+        let ids = |index, size| -> (Vec<String>, i64) {
+            let result =
+                list_page(&conn, &filters, DEFAULT_HISTORY_SORT, page(index, size)).unwrap();
+            (
+                result.items.into_iter().map(|row| row.id).collect(),
+                result.total,
+            )
+        };
+        assert_eq!(ids(0, 3), (vec!["7".into(), "4".into(), "1".into()], 7));
+        assert_eq!(ids(1, 3), (vec!["2".into(), "5".into(), "3".into()], 7));
+        // last, partial page
+        assert_eq!(ids(2, 3), (vec!["6".into()], 7));
+        // past the end: no rows, but the total is still there for the page count
+        assert_eq!(ids(3, 3), (Vec::new(), 7));
+        // page size 0 is treated as 1
+        assert_eq!(ids(1, 0), (vec!["4".into()], 7));
+    }
+
+    #[test]
+    fn total_honours_the_filters() {
+        let conn = paging_fixture();
+        let filters = Filters {
+            file_name_regex: Some("^[ab]".to_string()),
+            exclude_imported: Some(true),
+            ..Filters::default()
+        };
+        // rows 1, 4, 5 (row 2 is "A.mkv": the regex is case-sensitive)
+        let history = list_page(&conn, &filters, DEFAULT_HISTORY_SORT, page(0, 2)).unwrap();
+        assert_eq!(history.total, 3);
+        assert_eq!(history.items.len(), 2);
+        let files = group_by_file_page(&conn, &filters, DEFAULT_FILES_SORT, page(0, 1)).unwrap();
+        assert_eq!(files.total, 2);
+        assert_eq!(files.items[0].file_name, "b.mkv");
+    }
+
+    #[test]
+    fn sort_deserializes_from_camel_case_and_rejects_unknown_columns() {
+        let sort: HistorySort =
+            serde_json::from_str(r#"{"column":"scrobbleDuration","direction":"asc"}"#).unwrap();
+        assert_eq!(sort.column, HistoryColumn::ScrobbleDuration);
+        assert_eq!(sort.direction, SortDirection::Asc);
+        let sort: FilesSort =
+            serde_json::from_str(r#"{"column":"totalScrobbleDuration","direction":"desc"}"#)
+                .unwrap();
+        assert_eq!(sort.column, FilesColumn::TotalScrobbleDuration);
+        // a column of the other table, or SQL, is not a column
+        assert!(
+            serde_json::from_str::<FilesSort>(r#"{"column":"playedAt","direction":"asc"}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<HistorySort>(
+                r#"{"column":"id; DROP TABLE scrobbles","direction":"asc"}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn page_result_json_shape() {
+        let json = serde_json::to_value(PageResult {
+            items: vec![1, 2],
+            total: 7,
+        })
+        .unwrap();
+        assert_eq!(json, serde_json::json!({ "items": [1, 2], "total": 7 }));
     }
 }

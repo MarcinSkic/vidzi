@@ -24,7 +24,11 @@ tauri-build = { version = "2", features = [] }
 # `@tauri-apps/cli` in package.json (also pinned to ~2.13) once the next minor is allowed there.
 tauri = { version = "~2.13", features = ["tray-icon"] }
 tauri-plugin-single-instance = "2"
-tauri-plugin-log = "2.10"
+# Plugins with a JS side are pinned to one minor (`~`) like `tauri`: the npm package
+# (`@tauri-apps/plugin-log` / `-dialog`, `~2.10.0` / `~2.9.0`) must stay on the same minor.
+tauri-plugin-log = "~2.10"
+# Native "open file" dialog for the CSV import (F3). Pulls in tauri-plugin-fs.
+tauri-plugin-dialog = "~2.9"
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

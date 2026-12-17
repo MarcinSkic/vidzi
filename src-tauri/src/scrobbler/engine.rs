@@ -60,6 +60,8 @@ pub struct StatusUpdate {
     pub scrobble_duration: f64,
     /// `None` while the length of the file is unknown (F2.1 Q9; C# showed 0).
     pub total_duration: Option<f64>,
+    /// The current scrobble has a row in the database (not in C#; the tray shows a ✓, F3).
+    pub current_scrobble_saved: bool,
 }
 
 /// Engine state — the private fields of the C# service, plus what the fixes need.
@@ -439,6 +441,7 @@ impl Engine {
             current_scrobble: self.current.clone().map(ScrobbleModel::from),
             scrobble_duration: self.current_duration,
             total_duration: self.total_duration(),
+            current_scrobble_saved: self.saved,
         }));
     }
 }
@@ -631,6 +634,7 @@ mod tests {
         // 64 s file: 45/64 is the first count above 70 %.
         let first = run.play(FILE, 64.0, 0, 44);
         assert!(inserts(&first).is_empty());
+        assert!(!last_status(&first).current_scrobble_saved);
         let open = &first[0];
         assert!(
             matches!(open, Effect::Status(s) if s.message == "New Scrobble: opened VLC"),
@@ -650,6 +654,7 @@ mod tests {
 
         let rest = run.play(FILE, 64.0, 46, 63);
         assert!(inserts(&rest).is_empty());
+        assert!(last_status(&rest).current_scrobble_saved);
         assert!(updates(&rest).is_empty(), "no checkpoint within 20 s");
 
         let changed = run.tick(poll("next.mkv", None, 0.0, PlaybackState::Playing));
@@ -660,6 +665,7 @@ mod tests {
         let current = status.current_scrobble.unwrap();
         assert_eq!(current.file_name, "next.mkv");
         assert_ne!(current.id, scrobble.id);
+        assert!(!status.current_scrobble_saved);
         // F2.1 Q9: the length VLC reports is known from the first answer
         assert_eq!(current.video_duration, Some(64));
         assert_eq!(status.total_duration, Some(64.0));

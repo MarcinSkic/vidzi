@@ -1,17 +1,20 @@
-//! SQLite access (D5/D6): opening, the REGEXP function and schema migrations.
+//! SQLite access (D5/D6): opening, the REGEXP function, schema migrations, and running work on
+//! the app's shared connection.
 //! Schema changes = a new `M::up` appended to [`MIGRATIONS`]; existing entries are never edited.
 
 pub mod csv_import;
 pub mod filters;
+pub mod paging;
 pub mod scrobbles;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use regex::Regex;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OpenFlags};
 use rusqlite_migration::{M, Migrations};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::error::AppError;
 use crate::settings::Settings;
@@ -41,6 +44,38 @@ const MIGRATION_STEPS: &[M] = &[
 ];
 
 pub const MIGRATIONS: Migrations = Migrations::from_slice(MIGRATION_STEPS);
+
+/// Name of the Tauri event sent (without data) after scrobbles were written: a new scrobble,
+/// a new watched time, a CSV import. The window then reloads what it shows (F3 point 9).
+pub const SCROBBLES_CHANGED_EVENT: &str = "scrobbles-changed";
+
+/// Runs database work on a blocking thread with the app's connection (managed as
+/// `Mutex<Connection>` in `lib.rs`): rusqlite is synchronous and would otherwise stall the
+/// async runtime. `Send + 'static` on `work`: the closure moves to another thread, so it must
+/// own its data (no borrows from the caller). `&mut Connection` because a transaction
+/// (CSV import) needs it; plain queries take it as `&Connection` just as well.
+pub async fn with_db<T, F>(app: &AppHandle, work: F) -> Result<T, AppError>
+where
+    F: FnOnce(&mut Connection) -> Result<T, AppError> + Send + 'static,
+    T: Send + 'static,
+{
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Mutex<Connection>>();
+        // Poisoned = an earlier database call panicked; the connection itself is still usable.
+        let mut conn = state.lock().unwrap_or_else(PoisonError::into_inner);
+        work(&mut conn)
+    })
+    .await?
+}
+
+/// Sends [`SCROBBLES_CHANGED_EVENT`]. Failing to send only means the window shows older data
+/// until its next reload, so it is logged, not returned.
+pub fn notify_scrobbles_changed(app: &AppHandle) {
+    if let Err(error) = app.emit(SCROBBLES_CHANGED_EVENT, ()) {
+        log::warn!("Cannot emit {SCROBBLES_CHANGED_EVENT}: {error}");
+    }
+}
 
 /// Where the database lives: `dbPath` from the settings, otherwise the default file
 /// (`app_local_data_dir()\tracker.db`, see `AppDirs::default_db_file`).

@@ -28,9 +28,10 @@ ordering. Never format by hand, and never file a review finding the linter would
 | `src/types/` | **Zod schemas of the Rust contract** — status, scrobble, grouped-by-file, total time, filters |
 | `src/services/tauri.ts` | **the only module calling `invoke` / `listen`** from `@tauri-apps/api` |
 | `src/stores/` | Pinia stores — `status` (event-driven), `stats` (filters + data) |
-| `src/lib/` | pure utilities reused across the app — `cn()`, time formatting |
+| `src/lib/` | pure utilities reused across the app — `cn()`, time formatting, filter → UTC, TanStack sorting → `sort` |
+| `src/composables/` | reactive logic reused by stores/components — `useLiveRefresh` (refetch on `scrobbles-changed` while visible) |
 | `src/components/ui/` | shadcn-vue primitives — **generated** |
-| `src/pages/main/` | the main window: StatusCard, Filters, HistoryTable, FilesTable, TotalTime, CsvImport |
+| `src/pages/main/` | the main window: `MainPage`, `StatusCard`, `FiltersForm` + `DateField`, `TotalTime`, `CsvImportButton`, generic `DataTable` + `SortableHeader`, `columns.ts` (History / Files column definitions) |
 
 There is one window, so there are no feature slices yet. When a second window or a stats area
 appears, give it its own folder under `src/pages/`; code used by several pages is promoted to
@@ -87,6 +88,9 @@ appears, give it its own folder under `src/pages/`; code used by several pages i
   not hand-written; they follow shadcn's conventions, not this file's.
 - Built on `reka-ui`, styled with Tailwind + `class-variance-authority`; `cn()` from `src/lib/`
   merges classes.
+- After `shadcn-vue add`, replace `lucide-vue-next` imports in the generated files with `@lucide/vue`:
+  the CLI (style `default`) still generates the deprecated package while installing `@lucide/vue`.
+  `pnpm lint:fix` also formats `src/components/ui/` — that is expected, not a hand modification.
 - Use an existing primitive before hand-rolling one.
 
 ### ScrollArea

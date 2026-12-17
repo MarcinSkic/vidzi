@@ -6,13 +6,12 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use chrono::Utc;
-use rusqlite::Connection;
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 use tokio::sync::oneshot;
 use tokio::time::{Instant, MissedTickBehavior};
 
 use super::engine::{Effect, Engine, EngineSettings};
-use crate::db;
+use crate::db::{self, with_db};
 use crate::error::AppError;
 use crate::settings::Settings;
 use crate::status::StatusState;
@@ -136,7 +135,10 @@ async fn execute(app: &AppHandle, status: &StatusState, effects: Vec<Effect>) {
                 let file_name = scrobble.file_name.clone();
                 let result = with_db(app, move |conn| db::scrobbles::insert(conn, &scrobble)).await;
                 match result {
-                    Ok(()) => log::info!("Scrobbled: {file_name}"),
+                    Ok(()) => {
+                        log::info!("Scrobbled: {file_name}");
+                        db::notify_scrobbles_changed(app);
+                    }
                     Err(error) => log::error!("Cannot save scrobble of {file_name}: {error}"),
                 }
             }
@@ -146,8 +148,9 @@ async fn execute(app: &AppHandle, status: &StatusState, effects: Vec<Effect>) {
                     db::scrobbles::update_scrobble_duration(conn, &id, seconds)
                 })
                 .await;
-                if let Err(error) = result {
-                    log::error!("Cannot save watched time: {error}");
+                match result {
+                    Ok(()) => db::notify_scrobbles_changed(app),
+                    Err(error) => log::error!("Cannot save watched time: {error}"),
                 }
             }
             Effect::Status(update) => {
@@ -156,21 +159,4 @@ async fn execute(app: &AppHandle, status: &StatusState, effects: Vec<Effect>) {
             }
         }
     }
-}
-
-/// Runs database work on a blocking thread: rusqlite is synchronous and would otherwise stall
-/// the async runtime. `Send + 'static` on `work`: the closure moves to another thread, so it
-/// must own its data (no borrows from here).
-async fn with_db<F>(app: &AppHandle, work: F) -> Result<(), AppError>
-where
-    F: FnOnce(&Connection) -> Result<(), AppError> + Send + 'static,
-{
-    let app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<Mutex<Connection>>();
-        // Poisoned = an earlier database call panicked; the connection itself is still usable.
-        let conn = state.lock().unwrap_or_else(PoisonError::into_inner);
-        work(&conn)
-    })
-    .await?
 }

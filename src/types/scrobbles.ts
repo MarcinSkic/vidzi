@@ -1,0 +1,57 @@
+import { z } from 'zod'
+
+// Durations are not range-checked: the database has no CHECK on them and history converted
+// from the C# version is copied as-is, so one odd legacy value must not fail a whole page.
+// `formatDuration` shows negatives as 0.
+
+/** Whole seconds (`i64` in Rust, truncated from the stored value). */
+const secondsSchema = z.number().int()
+
+/** Seconds as `f64` in Rust — sums and averages, not necessarily whole. */
+const fractionalSecondsSchema = z.number()
+
+/** UTC time as Rust writes it: `2026-12-01T12:15:01.192Z`. */
+const utcDateTimeSchema = z.iso.datetime()
+
+export const scrobbleModelSchema = z.object({
+  // Shape only (`z.guid()`), not the RFC version/variant bits: converted ids are EF's GUIDs.
+  id: z.guid(),
+  fileName: z.string(),
+  title: z.string().nullable(),
+  inRepeat: z.boolean(),
+  videoDuration: secondsSchema.nullable(),
+  scrobbleDuration: secondsSchema.nullable(),
+  playedAt: utcDateTimeSchema.nullable(),
+  createdAt: utcDateTimeSchema,
+})
+export type ScrobbleModel = z.infer<typeof scrobbleModelSchema>
+
+export const groupedByFileSchema = z.object({
+  fileName: z.string(),
+  /** Average length of the file, ignoring unknown lengths. */
+  duration: fractionalSecondsSchema.nullable(),
+  totalScrobbleDuration: fractionalSecondsSchema,
+  repeatCount: z.number().int().nonnegative(),
+  count: z.number().int().nonnegative(),
+})
+export type GroupedByFile = z.infer<typeof groupedByFileSchema>
+
+export const totalTimeSchema = z.object({
+  totalVideoDuration: fractionalSecondsSchema,
+  totalScrobbleDuration: fractionalSecondsSchema,
+})
+export type TotalTime = z.infer<typeof totalTimeSchema>
+
+/** One page of a list plus the number of rows matching the filters (for the page count). */
+function pageResultSchema<T extends z.ZodType>(itemSchema: T) {
+  return z.object({
+    items: z.array(itemSchema),
+    total: z.number().int().nonnegative(),
+  })
+}
+
+export const scrobblesPageSchema = pageResultSchema(scrobbleModelSchema)
+export type ScrobblesPage = z.infer<typeof scrobblesPageSchema>
+
+export const filesPageSchema = pageResultSchema(groupedByFileSchema)
+export type FilesPage = z.infer<typeof filesPageSchema>

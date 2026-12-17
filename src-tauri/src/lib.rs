@@ -1,3 +1,4 @@
+mod commands;
 pub mod db;
 pub mod error;
 mod old_version;
@@ -14,7 +15,9 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use tauri::plugin::TauriPlugin;
-use tauri::{App, AppHandle, ExitRequestApi, Manager, RunEvent, Runtime, WindowEvent};
+use tauri::{
+    App, AppHandle, ExitRequestApi, Manager, RunEvent, Runtime, WebviewWindowBuilder, WindowEvent,
+};
 use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
 
 use crate::paths::AppDirs;
@@ -22,7 +25,8 @@ use crate::scrobbler::service::ScrobblerHandle;
 use crate::settings::{LogLevel, Settings};
 use crate::status::StatusState;
 
-/// Label of the only window, as declared in `tauri.conf.json` (`app.windows[0].label`).
+/// Label of the only window, as declared in `tauri.conf.json` (`app.windows`). The window has
+/// `"create": false` there: `init` builds it last, after the D7 safety net and the app state.
 const MAIN_WINDOW_LABEL: &str = "main";
 
 /// Log files: `app_log_dir()\vlc-tracker.log`, rotated at ~1 MB, 5 old files kept (D9).
@@ -43,6 +47,18 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }))
+        // The native file picker for the CSV import; the window calls it through the JS API.
+        .plugin(tauri_plugin_dialog::init())
+        // What the window may `invoke` (see `commands.rs`).
+        .invoke_handler(tauri::generate_handler![
+            commands::get_status,
+            commands::get_scrobbles,
+            commands::get_scrobbles_by_file,
+            commands::get_total_time,
+            commands::import_csv,
+            commands::open_data_dir,
+            commands::open_log_dir,
+        ])
         // `setup` runs once, after the plugins above, when the event loop starts.
         // Tauri turns an `Err` returned from here into a panic, so instead we report the
         // error and ask the app to exit with code 1.
@@ -118,9 +134,11 @@ fn on_exit_requested(app: &AppHandle, code: Option<i32>, api: &ExitRequestApi) {
     });
 }
 
-/// Start-up work, in order: dev check → directories → settings → logging → database → tray →
-/// status → scrobbler. Settings come before logging because they decide the log level.
-/// The scrobbler starts last: a failure before it leaves no poller running.
+/// Start-up work, in order: dev check → directories → settings → logging → database →
+/// status → tray → scrobbler → window. Settings come before logging because they decide the
+/// log level. A failure before the scrobbler leaves no poller running. The window comes last:
+/// nothing (not even WebView2's cache) is created before the dev check, and every command the
+/// page can call finds its state already managed.
 fn init(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     // Before anything touches the disk: a debug build with the release identifier would
     // otherwise create and use the release directories.
@@ -159,16 +177,31 @@ fn init(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     // through `State<…>`. `Mutex` because commands may run on several threads at once.
     app.manage(Mutex::new(conn));
 
-    tray::create(app)?;
-
     let status = StatusState::new(loaded.warnings.clone());
     app.manage(status.clone());
+    // The product name (not hard-coded): "VLC Tracker (dev)" in dev, and the name may change.
+    let tooltip = tray::tooltip_text(&app.package_info().name, &status.snapshot());
+    tray::create(app, &tooltip)?;
     let scrobbler = scrobbler::service::start(app.handle(), &loaded.settings, status.clone())?;
     app.manage(scrobbler);
     app.manage(loaded);
 
     check_old_version(app.handle(), status);
     remove_stale_startup_errors(&dirs.logs, &std::env::temp_dir());
+    create_main_window(app)?;
+    Ok(())
+}
+
+/// Builds the (hidden) main window from its entry in `tauri.conf.json`.
+fn create_main_window(app: &App) -> Result<(), Box<dyn std::error::Error>> {
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == MAIN_WINDOW_LABEL)
+        .ok_or("missing the main window in tauri.conf.json (app.windows)")?;
+    WebviewWindowBuilder::from_config(app.handle(), config)?.build()?;
     Ok(())
 }
 
@@ -205,7 +238,7 @@ fn remove_stale_startup_errors(logs_dir: &Path, temp_dir: &Path) {
 /// Makes a start-up failure visible: log file (if the logger is up), stderr (dev only — a
 /// release build has no console) and `startup-error.txt`, which works even before logging:
 /// in the log directory once it is known, otherwise in the temp directory.
-/// A native error dialog comes with `tauri-plugin-dialog` in F3.
+/// No native error dialog yet (`tauri-plugin-dialog` is there since F3, not used here).
 fn report_startup_failure(app: &App, error: &str) {
     log::error!("Startup failed: {error}");
     eprintln!("VLC Tracker: startup failed: {error}");
@@ -249,6 +282,8 @@ fn log_plugin<R: Runtime>(level: LogLevel) -> TauriPlugin<R> {
 }
 
 /// Shows, restores and focuses the main window (tray menu, second launch).
+/// The window is built at the end of `init`; a second launch during start-up (before that) is
+/// silently ignored — a tiny window of time, and the user can simply try again.
 pub(crate) fn show_main_window(app: &AppHandle) {
     let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
         return;

@@ -1,4 +1,11 @@
 {
+  // Not used by the build (`files` is empty); the shadcn-vue CLI reads the `@/` alias from here.
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["./src/*"]
+    }
+  },
   "references": [
     {
       "path": "./tsconfig.node.json"
