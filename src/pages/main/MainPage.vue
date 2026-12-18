@@ -55,7 +55,7 @@ function onFilesSorting(next: SortingState): void {
   <main class="mx-auto flex max-w-6xl flex-col gap-4 p-4">
     <header class="flex flex-wrap items-center justify-between gap-2">
       <h1 class="text-xl font-semibold">
-        VLC Tracker
+        Vidzi
       </h1>
       <div class="flex flex-wrap gap-2">
         <CsvImportButton />

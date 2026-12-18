@@ -1,5 +1,5 @@
 //! Where the app keeps its files (D7): the standard Tauri directories of the app's
-//! identifier. `pnpm tauri:dev` uses the identifier `me.skic.vlctracker.dev`, so development
+//! identifier. `pnpm tauri:dev` uses the identifier `me.skic.vidzi.dev`, so development
 //! gets its own directories and never sees the release data.
 
 use std::path::{Path, PathBuf};
@@ -10,10 +10,12 @@ use crate::error::AppError;
 
 pub const SETTINGS_FILE_NAME: &str = "settings.json";
 pub const DEFAULT_DB_FILE_NAME: &str = "tracker.db";
+/// What the app itself remembers between runs (see `autostart.rs`).
+pub const STATE_FILE_NAME: &str = "state.json";
 /// Written when the app fails to start, so a release build (no console) leaves a trace.
 pub const STARTUP_ERROR_FILE_NAME: &str = "startup-error.txt";
 /// Name used in the system temp directory, where other apps' files live too.
-const STARTUP_ERROR_TEMP_FILE_NAME: &str = "vlc-tracker-startup-error.txt";
+const STARTUP_ERROR_TEMP_FILE_NAME: &str = "vidzi-startup-error.txt";
 
 /// Identifier suffix of the dev config (`src-tauri/tauri.dev.conf.json`).
 const DEV_IDENTIFIER_SUFFIX: &str = ".dev";
@@ -23,7 +25,7 @@ const DEV_IDENTIFIER_SUFFIX: &str = ".dev";
 pub struct AppDirs {
     /// `%APPDATA%\<identifier>\` — settings.
     pub config: PathBuf,
-    /// `%LOCALAPPDATA%\<identifier>\` — the default database.
+    /// `%LOCALAPPDATA%\<identifier>\` — the default database and `state.json`.
     pub data: PathBuf,
     /// `%LOCALAPPDATA%\<identifier>\logs\` — log files and `startup-error.txt`.
     pub logs: PathBuf,
@@ -54,6 +56,10 @@ impl AppDirs {
     pub fn default_db_file(&self) -> PathBuf {
         self.data.join(DEFAULT_DB_FILE_NAME)
     }
+
+    pub fn state_file(&self) -> PathBuf {
+        self.data.join(STATE_FILE_NAME)
+    }
 }
 
 /// D7 safety net: a debug build must run with the dev identifier, otherwise it would use the
@@ -83,9 +89,9 @@ mod tests {
 
     fn dirs() -> AppDirs {
         AppDirs {
-            config: PathBuf::from(r"C:\Roaming\me.skic.vlctracker.dev"),
-            data: PathBuf::from(r"C:\Local\me.skic.vlctracker.dev"),
-            logs: PathBuf::from(r"C:\Local\me.skic.vlctracker.dev\logs"),
+            config: PathBuf::from(r"C:\Roaming\me.skic.vidzi.dev"),
+            data: PathBuf::from(r"C:\Local\me.skic.vidzi.dev"),
+            logs: PathBuf::from(r"C:\Local\me.skic.vidzi.dev\logs"),
         }
     }
 
@@ -93,28 +99,32 @@ mod tests {
     fn files_are_built_from_the_directories() {
         assert_eq!(
             dirs().settings_file(),
-            PathBuf::from(r"C:\Roaming\me.skic.vlctracker.dev\settings.json")
+            PathBuf::from(r"C:\Roaming\me.skic.vidzi.dev\settings.json")
         );
         assert_eq!(
             dirs().default_db_file(),
-            PathBuf::from(r"C:\Local\me.skic.vlctracker.dev\tracker.db")
+            PathBuf::from(r"C:\Local\me.skic.vidzi.dev\tracker.db")
+        );
+        assert_eq!(
+            dirs().state_file(),
+            PathBuf::from(r"C:\Local\me.skic.vidzi.dev\state.json")
         );
     }
 
     #[test]
     fn debug_build_needs_the_dev_identifier() {
-        assert!(check_dev_identifier("me.skic.vlctracker.dev", true).is_ok());
+        assert!(check_dev_identifier("me.skic.vidzi.dev", true).is_ok());
         assert!(matches!(
-            check_dev_identifier("me.skic.vlctracker", true),
+            check_dev_identifier("me.skic.vidzi", true),
             Err(AppError::DevConfigMissing(_))
         ));
         // ".dev" must be the suffix, not just somewhere in the name
-        assert!(check_dev_identifier("me.skic.dev.vlctracker", true).is_err());
+        assert!(check_dev_identifier("me.skic.dev.vidzi", true).is_err());
     }
 
     #[test]
     fn release_build_accepts_any_identifier() {
-        assert!(check_dev_identifier("me.skic.vlctracker", false).is_ok());
+        assert!(check_dev_identifier("me.skic.vidzi", false).is_ok());
     }
 
     #[test]
@@ -122,11 +132,11 @@ mod tests {
         let temp = Path::new(r"C:\Temp");
         assert_eq!(
             startup_error_file(Some(&dirs().logs), temp),
-            PathBuf::from(r"C:\Local\me.skic.vlctracker.dev\logs\startup-error.txt")
+            PathBuf::from(r"C:\Local\me.skic.vidzi.dev\logs\startup-error.txt")
         );
         assert_eq!(
             startup_error_file(None, temp),
-            PathBuf::from(r"C:\Temp\vlc-tracker-startup-error.txt")
+            PathBuf::from(r"C:\Temp\vidzi-startup-error.txt")
         );
     }
 }

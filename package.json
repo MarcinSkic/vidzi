@@ -1,5 +1,5 @@
 {
-  "name": "vlc-tracker",
+  "name": "vidzi",
   "type": "module",
   "private": true,
   "packageManager": "pnpm@11.9.0",

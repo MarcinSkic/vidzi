@@ -11,10 +11,10 @@ use std::process::ExitCode;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::Serialize;
-use vlc_tracker_lib::db;
-use vlc_tracker_lib::db::filters::Filters;
-use vlc_tracker_lib::db::scrobbles::{GroupedByFile, TotalTime, group_by_file, total_time};
-use vlc_tracker_lib::time::local_to_utc;
+use vidzi_lib::db;
+use vidzi_lib::db::filters::Filters;
+use vidzi_lib::db::scrobbles::{GroupedByFile, TotalTime, group_by_file, total_time};
+use vidzi_lib::time::local_to_utc;
 
 const USAGE: &str = "usage: dump_stats <db-path> [--regex R] [--from YYYY-MM-DDTHH:MM:SS] \
                      [--to YYYY-MM-DDTHH:MM:SS] [--exclude-imported]";

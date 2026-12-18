@@ -88,7 +88,7 @@ Szczegóły mechanizmów: [`.claude/docs/architectural_patterns.md`](../docs/arc
 | D4 | **Kontrakt Rust ↔ Vue: komendy Tauri (`invoke`) + zdarzenia (`emit`)**. Typy po stronie TS to **schematy Zod** walidujące odpowiedź `invoke` (zasada harmonify: dane z granicy runtime są parsowane, nie castowane). Serde z `#[serde(rename_all = "camelCase")]`. Generatory typów (tauri-specta) — **nie**, na razie. | Zero magii dla nowicjusza; jedno źródło walidacji. Do rozważenia ponownie, gdy liczba komend urośnie. |
 | D5 | **SQLite przez `rusqlite`** (feature `bundled`, `functions`) — synchroniczne, jedno `Connection` w `Mutex`, wołane z `tauri::async_runtime::spawn_blocking` tam, gdzie potrzeba. Migracje na `PRAGMA user_version` przez crate `rusqlite_migration` (od F1.5, decyzja użytkownika 2026-12-15; para wersji `rusqlite` ↔ `rusqlite_migration` podbijana razem). **Nie** `sqlx` (makra wymagające bazy przy kompilacji, async — za dużo naraz). REGEXP rejestrowany jako funkcja SQL z crate'a `regex`. **Uwaga:** składnia `regex` nie ma lookaround ani backreference (.NET ma) — wzorzec filtra działający w C# może tu zwrócić błąd; to nie bug, komunikat błędu ma to mówić. | Najprostszy model mentalny; przy tej skali (tysiące wierszy) wydajność bez znaczenia. |
 | D6 | **Zmienione 2026-12-15 (decyzja użytkownika).** ~~Ta sama baza i ten sam schemat co EF~~ → **nowy, idiomatyczny schemat + jednorazowa konwersja.** Tabela `scrobbles` w `snake_case`, `id` = UUID (zostaje, decyzja użytkownika; tekst małymi literami — domyślny format crate'a `uuid`), czasy jako **tekst UTC RFC 3339 ze stałą precyzją milisekund** (`2026-12-01T12:15:01.192Z` — sortowalny tekstowo, czytelny w przeglądarce bazy), migracje przez `PRAGMA user_version`. Aplikacja **nie zna EF**: bazę EF (lub schemat z pierwszej wersji F1) wykrywa i odmawia z komunikatem „uruchom konwerter”. Historia przenoszona osobnym programem `src-tauri/examples/convert_ef_db.rs` (F1.5), który **nigdy nie modyfikuje źródła** i pisze do nowego pliku. Rollback do C# = powrót do nietkniętego pliku EF (tracimy scrobble dopisane po przejściu). | Jedyna produkcyjna baza należy do autora — kompatybilność z EF kosztowała więcej (format dat EF, przejmowanie bazy) niż dawała. |
-| D7 | **Zmienione 2026-12-15 (decyzja użytkownika). Katalogi Tauri:** ustawienia w `app_config_dir()` (`%APPDATA%\<identifier>\`), baza domyślnie w `app_local_data_dir()` (`%LOCALAPPDATA%\<identifier>\`), logi w `app_log_dir()` (`%LOCALAPPDATA%\<identifier>\logs\`); `dbPath` w ustawieniach dalej może wskazać inną bazę. **Izolacja dev przez identyfikator:** `pnpm tauri:dev` używa `me.skic.vlctracker.dev` (F0), więc dostaje własne katalogi. Bezpiecznik: build debug z identyfikatorem bez `.dev` (np. gołe `cargo run`) kończy się od razu z komunikatem „użyj `pnpm tauri:dev`”. Wersja Tauri nie dzieli żadnych plików z wersją C# (`%LOCALAPPDATA%\VlcTracker\`). ~~`VlcTracker-dev`, `VLC_TRACKER_DATA_DIR`~~ — usunięte w F1.6. | Standard Tauri zamiast własnej logiki ścieżek; development nie może dotknąć prawdziwej historii. |
+| D7 | **Zmienione 2026-12-15 (decyzja użytkownika). Katalogi Tauri:** ustawienia w `app_config_dir()` (`%APPDATA%\<identifier>\`), baza domyślnie w `app_local_data_dir()` (`%LOCALAPPDATA%\<identifier>\`), logi w `app_log_dir()` (`%LOCALAPPDATA%\<identifier>\logs\`); `dbPath` w ustawieniach dalej może wskazać inną bazę. **Izolacja dev przez identyfikator:** `pnpm tauri:dev` używa `me.skic.vidzi.dev` (do F4: `me.skic.vlctracker.dev`), więc dostaje własne katalogi. Bezpiecznik: build debug z identyfikatorem bez `.dev` (np. gołe `cargo run`) kończy się od razu z komunikatem „użyj `pnpm tauri:dev`”. Wersja Tauri nie dzieli żadnych plików z wersją C# (`%LOCALAPPDATA%\VlcTracker\`). ~~`VlcTracker-dev`, `VLC_TRACKER_DATA_DIR`~~ — usunięte w F1.6. | Standard Tauri zamiast własnej logiki ścieżek; development nie może dotknąć prawdziwej historii. |
 | D8 | **Zmienione 2026-12-15 (decyzja użytkownika). Ustawienia jako własna typowana struktura serde** (nie `tauri-plugin-store`: ustawienia czyta Rust, struktura daje typy, domyślne i walidację w jednym miejscu, a przyszła edycja z UI idzie przez komendę `save_settings`, nie przez bezpośredni zapis pliku z JS; store zostaje kandydatem na preferencje należące do UI, np. zapamiętane filtry). Plik `settings.json` (camelCase) w `app_config_dir()`. Klucze: `dbPath` (opcjonalny), `percentageRequiredToScrobble` (0.7), `vlcPassword`, `saveDate` (true), `vlcPort` (**liczba**, 9080), `logLevel` (**nazwy z Rusta:** `off`, `error`, `warn`, `info`, `debug`, `trace`; domyślnie `warn`). Bez `serverPort` i bez zachowywania nieznanych kluczy — nieznany klucz = ostrzeżenie w logu. Brak pliku → zapis domyślnych. **Błędny JSON / typ / nieznana wartość enuma / wartość spoza zakresu → odmowa startu** z komunikatem (plik i powód) w `startup-error.txt` i w logu; plik zostaje nietknięty (decyzja użytkownika 2026-12-15 po review F1.6 — wcześniej „domyślne + ostrzeżenie”, co przy złym pliku po cichu przełączało `dbPath` na pustą bazę domyślną). Nieznany klucz → tylko ostrzeżenie (log, od F2/F3 także status). Odczyt raz przy starcie. Zgodności z plikiem C# nie ma — wartości przepisywane ręcznie przy wydaniu (F5). | Ustawienia należą do backendu; prostszy kod bez dziedzictwa .NET. |
 | D9 | **Logi: `tauri-plugin-log`** — plik w `app_log_dir()` (cel `LogDir`), rotacja wg rozmiaru, konsola stdout w dev; `startup-error.txt` też w `app_log_dir()` (awaryjnie w katalogu tymczasowym). Od F3 logi frontendu przez `@tauri-apps/plugin-log` do tego samego pliku. `tracing` — nie (więcej pojęć bez potrzeby). | Dziś logi z zainstalowanej wersji nigdzie nie trafiają. |
 | D10 | **Wersja: `src-tauri/Cargo.toml` jest źródłem prawdy** (`tauri.conf.json` bez pola `version` → Tauri bierze ją z Cargo). `package.json` ma `"private": true` bez znaczącej wersji. Pierwsza wersja Tauri: **decyzja przy wydaniu** (propozycja `v1.0.0` jako granica przepisania). | Jedno miejsce, jak dziś `.csproj`. |
@@ -699,6 +699,11 @@ liczby zgodne z API działającej wersji C# — metoda z F1 pkt 10.
 
 ### F4 — Autostart i instalator
 
+> **Zrobione 2026-12-18.** Test ręczny instalatora zaliczony (instalacja, scrobble, odinstalowanie
+> z danymi). **Niesprawdzone:** start po wylogowaniu i zalogowaniu — wpis `Run` powstał poprawnie;
+> sprawdzić po docelowej instalacji w F5. Świadomie zostawione: ręczna aktualizacja z „Uninstall
+> before installing” gubi autostart (obejście w `build.md`, docelowo updater — §5).
+
 **Cel:** instalowalna wersja release zastępująca wersję Inno.
 
 0. **Najpierw zmiana nazwy i identyfikatora** — patrz §5 „Zmiana nazwy i identyfikatora”
@@ -773,7 +778,7 @@ B6 i pozostałe dziwactwa silnika (F2.1) przeanalizowane, każde poprawione albo
   `F:\repos\vlc-scrobbler` na razie bez zmian. Zmienić `tauri.conf.json`,
   `tauri.dev.conf.json` (`.dev`), `Cargo.toml` (nazwa pakietu → exe), teksty w trayu, CLAUDE.md
   i plan. **Musi być przed pierwszym wydaniem:** identyfikator wyznacza katalogi danych (D7) —
-  zmiana po wydaniu przenosi ustawienia i bazę domyślną. Do tego czasu zostaje `me.skic.vlctracker`.
+  zmiana po wydaniu przenosi ustawienia i bazę domyślną. Zrobione w F4.
 - **Folder pliku w scrobblach — po merge'u.** Życzenie użytkownika 2026-12-15: oprócz nazwy pliku
   przechowywać też jego **folder**. Kolejność (decyzja użytkownika):
   1. **Edycja scrobbli w UI** (nowa funkcja po merge'u) — najpierw, bo użytkownik musi ręcznie
@@ -820,6 +825,23 @@ B6 i pozostałe dziwactwa silnika (F2.1) przeanalizowane, każde poprawione albo
     linia na pasku postępu karty statusu w miejscu `percentageRequiredToScrobble` (np. 70%), żeby
     było widać, od kiedy scrobble się zapisze. Próg trzeba dać frontendowi — np. pole w `Status`
     albo osobna komenda z ustawieniami tylko do odczytu (Zod + Rust razem).
+  - **Zaokrąglanie liczb w postępie** (2026-12-18, z testu ręcznego F4): komunikat „Scrobble
+    progress” pokazuje próg jako `/62.9999999999` (błąd zmiennoprzecinkowy z `0.7 × długość`).
+    Tekst powstaje w jednym miejscu, `engine.rs` (`format!("Scrobble progress: {}s/{}s", …)`),
+    i trafia do karty statusu i tooltipa traya. Formatować obie liczby do pełnych sekund
+    (`72s/63s`); zmienia się tylko tekst, próg w silniku zostaje dokładny.
+- **Automatyczne aktualizacje — po merge'u** (życzenie użytkownika 2026-12-18). Oficjalny
+  `tauri-plugin-updater`, nowe wersje z GitHub Releases (`MarcinSkic/vidzi`, repo publiczne).
+  - Do zrobienia: para kluczy podpisu aktualizacji (darmowa, wymagana przez plugin; to nie jest
+    certyfikat Windows) — klucz prywatny poza repo i z kopią zapasową, bo bez niego zainstalowane
+    wersje nie przyjmą aktualizacji; `bundle.createUpdaterArtifacts`; plik `latest.json`
+    i podpis jako artefakty wydania → skill `github-release` i `build.md`.
+  - Do decyzji: kiedy sprawdzać (start / co jakiś czas / ręcznie z traya) i czy pytać przed
+    instalacją. Przed restartem bieżący scrobble musi zostać zapisany (flush jak w B2a).
+  - Przy okazji powinno zniknąć gubienie autostartu przy aktualizacji (F4: zwykły instalator
+    najpierw odinstalowuje starą wersję i kasuje wpis `Run`, a `state.json` zostaje) — updater ma
+    uruchamiać instalator z `/UPDATE`; **sprawdzić przy wdrożeniu**.
+  - Pierwszą wersję z updaterem trzeba zainstalować ręcznie.
 - **Discord Rich Presence — „co oglądam” (po merge'u, „na kiedyś”).** Osobny plan:
   [`Discord — plan.md`](<Discord — plan.md>) (2026-12-17). Zależy od folderu/`location` (punkt
   wyżej): mapowanie folder → wpis AniList podany przez użytkownika, wysyłane tylko sprawdzone dane.

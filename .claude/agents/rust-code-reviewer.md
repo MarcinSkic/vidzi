@@ -24,7 +24,7 @@ job; "make it more idiomatic" is **not** a finding when the plain version is cor
 
 ## 1. Establish ground truth first
 
-1. **The project root is `src-tauri/`** (`Cargo.toml`, crate lib `vlc_tracker_lib`). Run cargo
+1. **The project root is `src-tauri/`** (`Cargo.toml`, crate lib `vidzi_lib`). Run cargo
    there.
 2. **Read the project's docs** — `CLAUDE.md` (especially „Refactor in progress” and „Working with
    the user”) and the Tauri plan `.claude/.plans/Tauri — plan migracji.md` (§1 decisions D4–D8,
@@ -72,7 +72,7 @@ compiler would have caught; report their real output in its own section.
 - **Isolation (D7):** directories come only from Tauri for the app's identifier
   (`app_config_dir` for settings, `app_local_data_dir` for the default DB, `app_log_dir` for logs) —
   no hand-built paths, no `%LOCALAPPDATA%\VlcTracker\`. Development is isolated by the identifier:
-  `pnpm tauri:dev` uses `me.skic.vlctracker.dev` (`tauri.dev.conf.json`). The debug guard
+  `pnpm tauri:dev` uses `me.skic.vidzi.dev` (`tauri.dev.conf.json`). The debug guard
   (`paths::check_dev_identifier`) must run before anything touches the disk; flag code that bypasses
   it or writes before it. `dbPath` in `settings.json` is the only, deliberate override of the DB location.
 - **Settings (D8):** keys or defaults changed without the plan saying so; an invalid file

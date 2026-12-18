@@ -1,3 +1,4 @@
+mod autostart;
 mod commands;
 pub mod db;
 pub mod error;
@@ -29,8 +30,8 @@ use crate::status::StatusState;
 /// `"create": false` there: `init` builds it last, after the D7 safety net and the app state.
 const MAIN_WINDOW_LABEL: &str = "main";
 
-/// Log files: `app_log_dir()\vlc-tracker.log`, rotated at ~1 MB, 5 old files kept (D9).
-const LOG_FILE_NAME: &str = "vlc-tracker";
+/// Log files: `app_log_dir()\vidzi.log`, rotated at ~1 MB, 5 old files kept (D9).
+const LOG_FILE_NAME: &str = "vidzi";
 const LOG_MAX_FILE_SIZE: u128 = 1_000_000;
 const LOG_FILES_KEPT: usize = 5;
 
@@ -179,13 +180,17 @@ fn init(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
 
     let status = StatusState::new(loaded.warnings.clone());
     app.manage(status.clone());
-    // The product name (not hard-coded): "VLC Tracker (dev)" in dev, and the name may change.
+    // The product name (not hard-coded): "Vidzi (dev)" in dev, and the name may change.
     let tooltip = tray::tooltip_text(&app.package_info().name, &status.snapshot());
     tray::create(app, &tooltip)?;
     let scrobbler = scrobbler::service::start(app.handle(), &loaded.settings, status.clone())?;
     app.manage(scrobbler);
     app.manage(loaded);
 
+    // Never in debug: the `Run` entry would start the build from `target\debug` at every logon.
+    if !cfg!(debug_assertions) {
+        autostart::init(app.handle(), &dirs.state_file());
+    }
     check_old_version(app.handle(), status);
     remove_stale_startup_errors(&dirs.logs, &std::env::temp_dir());
     create_main_window(app)?;
@@ -241,20 +246,17 @@ fn remove_stale_startup_errors(logs_dir: &Path, temp_dir: &Path) {
 /// No native error dialog yet (`tauri-plugin-dialog` is there since F3, not used here).
 fn report_startup_failure(app: &App, error: &str) {
     log::error!("Startup failed: {error}");
-    eprintln!("VLC Tracker: startup failed: {error}");
+    eprintln!("Vidzi: startup failed: {error}");
 
     // `try_state` is `None` when `init` failed before `AppDirs` was managed.
     let logs_dir = app.try_state::<AppDirs>().map(|dirs| dirs.logs.clone());
     let path = paths::startup_error_file(logs_dir.as_deref(), &std::env::temp_dir());
     let text = format!(
-        "{} VLC Tracker failed to start: {error}\n",
+        "{} Vidzi failed to start: {error}\n",
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
     );
     if let Err(write_error) = std::fs::write(&path, text) {
-        eprintln!(
-            "VLC Tracker: cannot write {}: {write_error}",
-            path.display()
-        );
+        eprintln!("Vidzi: cannot write {}: {write_error}", path.display());
     }
 }
 

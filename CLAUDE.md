@@ -1,10 +1,10 @@
-# CLAUDE.md — vlc-scrobbler
+# CLAUDE.md — Vidzi
 
 ## Project Overview
 
-VLC Tracker is a personal, Last.fm-style "scrobbler" for VLC on Windows. It polls VLC's built-in HTTP interface once a second, decides when a file has been watched/listened to long enough to count, and stores each such play ("scrobble") in a local SQLite database.
+Vidzi (until F4: VLC Tracker) is a personal, Last.fm-style "scrobbler" for VLC on Windows. The GitHub repo is `MarcinSkic/vidzi`; the local folder is still `vlc-scrobbler`. The name "VLC Tracker" / `VlcTracker` now means only the old C# version. It polls VLC's built-in HTTP interface once a second, decides when a file has been watched/listened to long enough to count, and stores each such play ("scrobble") in a local SQLite database.
 
-The released version (C#/.NET) exposes statistics through a small localhost HTTP API (Scalar UI at `/api`). That API exists only because it was the quickest way to expose data — it is **not** a product requirement. The app is being rewritten as a native desktop app (Rust + Tauri 2 + Vue): tray icon with a tooltip showing the current scrobble, plus a statistics window. New features (full tray menu, Last.fm-like stats UI) come only after the rewrite reaches parity.
+The released version (VLC Tracker, C#/.NET) exposes statistics through a small localhost HTTP API (Scalar UI at `/api`). That API exists only because it was the quickest way to expose data — it is **not** a product requirement. The app is being rewritten as a native desktop app (Rust + Tauri 2 + Vue): tray icon with a tooltip showing the current scrobble, plus a statistics window. New features (full tray menu, Last.fm-like stats UI) come only after the rewrite reaches parity.
 
 ## Refactor in progress
 
@@ -20,7 +20,7 @@ Two stacks live side by side until F5:
 Hard rules from the plan that apply to every phase:
 
 - **Own schema, converted history** (D6): the Tauri app uses its own `scrobbles` table (snake_case, `id` = lowercase UUID v4, times as UTC RFC 3339 text with milliseconds and `Z`, e.g. `2026-12-01T12:15:01.192Z`, formatted only by `time::format_utc`). It refuses a C#/EF database; history is moved once with `convert_ef_db`, which never modifies its source. Schema changes = append a new `M::up` to `MIGRATIONS` in `src-tauri/src/db/mod.rs` — never edit an existing one.
-- **Never write to the real database in development** (D7). The Tauri app uses the standard Tauri directories of its identifier; `pnpm tauri:dev` runs with `me.skic.vlctracker.dev`, so development has its own directories. A debug build with the release identifier (plain `cargo run` / `target\debug\vlc-tracker.exe`) refuses to start. The Tauri app shares no files with the C# version.
+- **Never write to the real database in development** (D7). The Tauri app uses the standard Tauri directories of its identifier; `pnpm tauri:dev` runs with `me.skic.vidzi.dev`, so development has its own directories. A debug build with the release identifier (plain `cargo run` / `target\debug\vidzi.exe`) refuses to start. The Tauri app shares no files with the C# version.
 - **Own `settings.json`** (D8): a typed serde struct (not `tauri-plugin-store`), camelCase keys, no compatibility with the C# file. An invalid file (syntax, type, unknown value, out of range) makes the app refuse to start, with the file and reason in `startup-error.txt` and the log; the file is never rewritten. Unknown keys are only warnings.
 - Rust ↔ Vue contract: Tauri commands (`invoke`) and events (`emit`/`listen`); serde with `rename_all = "camelCase"`; the frontend parses every response with a Zod schema (D4).
 
@@ -48,7 +48,7 @@ vlc-scrobbler/
 │   ├── stores/                      ← Pinia (planned, F3)
 │   ├── components/ui/               ← shadcn-vue (generated, as components are added)
 │   └── pages/main/                  ← the main window (planned, F3)
-├── src-tauri/                       ← Rust crate (lib `vlc_tracker_lib`), run cargo from here
+├── src-tauri/                       ← Rust crate (lib `vidzi_lib`), run cargo from here
 │   ├── Cargo.toml, tauri.conf.json, capabilities/, icons/
 │   └── src/                         ← main.rs → lib.rs; db/, vlc/, scrobbler/, tray.rs, …
 ├── VlcTracker.Service/              ← C# REFERENCE (read-only, removed in F5)
@@ -69,11 +69,11 @@ vlc-scrobbler/
 
 **Tauri app (being built):**
 
-- Rust (stable, `x86_64-pc-windows-msvc`), Tauri 2, `serde`, `rusqlite` (SQLite) + `rusqlite_migration` (a version pair — bump together), `thiserror`; tray, single-instance, log, autostart plugins as the phases add them
+- Rust (stable, `x86_64-pc-windows-msvc`), Tauri 2, `serde`, `rusqlite` (SQLite) + `rusqlite_migration` (a version pair — bump together), `thiserror`; tray, single-instance, log, dialog and autostart plugins
 - Vue 3 + TypeScript + Vite, Tailwind + shadcn-vue, Pinia, Zod, ESLint `@antfu/eslint-config`, Vitest; package manager **pnpm**
 - Tauri versions are pinned to one minor on both sides — `tauri = "~2.x"` in `Cargo.toml`, `@tauri-apps/api` / `@tauri-apps/cli` `~2.x.0` in `package.json` — and always bumped together (the Tauri CLI refuses a major.minor mismatch)
-- Version source of truth: `src-tauri/Cargo.toml` (D10); identifier `me.skic.vlctracker` (D11)
-- Distribution (F4): NSIS installer from `pnpm tauri build`
+- Version source of truth: `src-tauri/Cargo.toml` (D10); identifier `me.skic.vidzi`, `productName` `Vidzi`, exe `vidzi.exe` (D11)
+- Distribution: NSIS installer (per user, no administrator rights) from `pnpm tauri build` — [.claude/docs/build.md](.claude/docs/build.md)
 
 **C# reference:** .NET 9 (`Microsoft.NET.Sdk.Web`, Kestrel + minimal APIs), EF Core 9 + SQLite, CsvHelper, OpenAPI + Scalar, CSharpier; self-contained single-file exe in an Inno Setup installer. No tests.
 
@@ -83,7 +83,7 @@ vlc-scrobbler/
 # Tauri app — from the repo root
 pnpm install
 pnpm tauri:dev                      # run the app (Vite + Rust debug build, dev identifier)
-pnpm tauri build                    # release build + installer
+pnpm tauri build                    # release build + NSIS installer (takes minutes)
 pnpm lint                           # eslint;  pnpm lint:fix to fix
 pnpm type-check                     # vue-tsc
 pnpm test:unit                      # Vitest, single run; pnpm vitest run <path> to scope it
@@ -103,11 +103,12 @@ dotnet build
 dotnet run                          # needs VLC with the web interface on (see Runtime below)
 ```
 
-The first Rust build takes minutes; later builds are incremental. Publish and installer build of the C# version: see [.claude/docs/build.md](.claude/docs/build.md).
+The first Rust build takes minutes; later builds are incremental. Installer details, autostart, uninstall and the C# build: see [.claude/docs/build.md](.claude/docs/build.md).
 
 ## Runtime
 
-- **Tauri app** (`<id>` = `me.skic.vlctracker`, dev `me.skic.vlctracker.dev`): settings `%APPDATA%\<id>\settings.json`, database `%LOCALAPPDATA%\<id>\tracker.db` (unless `dbPath` points elsewhere), logs `%LOCALAPPDATA%\<id>\logs\vlc-tracker.log`. A failed start also writes `startup-error.txt` to the logs directory (or `%TEMP%\vlc-tracker-startup-error.txt` before the directories are known).
+- **Tauri app** (`<id>` = `me.skic.vidzi`, dev `me.skic.vidzi.dev`): settings `%APPDATA%\<id>\settings.json`, database `%LOCALAPPDATA%\<id>\tracker.db` (unless `dbPath` points elsewhere), logs `%LOCALAPPDATA%\<id>\logs\vidzi.log`. A failed start also writes `startup-error.txt` to the logs directory (or `%TEMP%\vidzi-startup-error.txt` before the directories are known).
+- **Autostart:** the first run of a *release* build adds `Vidzi` to `HKCU\…\CurrentVersion\Run`, once; a debug build never does. `%LOCALAPPDATA%\<id>\state.json` (`autostartInitialized`, written by the app, not a settings file) remembers it, so a later choice of the user is never overwritten. A failure or an invalid `state.json` is only a warning in the log.
 - Tauri `settings.json` is created with defaults on first run (only when missing) and **read once at startup** — changes need a restart; an invalid file stops the start-up (see `startup-error.txt`). Keys (camelCase): `dbPath` (optional, null), `percentageRequiredToScrobble` (0.7, range (0, 1]), `vlcPassword` ("password"), `saveDate` (true), `vlcPort` (number, 9080), `logLevel` (`off`/`error`/`warn`/`info`/`debug`/`trace`, default `warn`).
 - **C# reference:** data in `%LOCALAPPDATA%\VlcTracker\` (`tracker.db` unless its `dbPath` overrides it, `settings.json` with its own keys incl. `serverPort`).
 - VLC must run with its HTTP interface enabled (Preferences → All → Interface → Main interfaces → Web, with a Lua HTTP password) on `vlcPort`. `VlcTracker.Service/example.http` is a ready request against VLC's `status.json`.
@@ -132,7 +133,7 @@ These describe the reference implementation — what to port, not how to write R
 | [.claude/.plans/Tauri — plan migracji.md](<.claude/.plans/Tauri — plan migracji.md>) | Any work on `refactor/tauri` |
 | [.claude/docs/architectural_patterns.md](.claude/docs/architectural_patterns.md) | Porting or touching the scrobbling logic, persistence, statistics (describes the C# reference until F5) |
 | [.claude/docs/frontend_conventions.md](.claude/docs/frontend_conventions.md) | Writing or reviewing Vue/TypeScript in `src/` |
-| [.claude/docs/build.md](.claude/docs/build.md) | Publishing, building the installer, versioning, releasing (C# until F4) |
+| [.claude/docs/build.md](.claude/docs/build.md) | Building the installer, versioning, autostart and uninstall behaviour, releasing |
 
 ## Agents
 

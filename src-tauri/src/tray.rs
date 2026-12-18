@@ -89,7 +89,7 @@ pub fn refresh_tooltip(app: &AppHandle) {
 /// The tooltip for a status (F3 point 2):
 ///
 /// ```text
-/// VLC Tracker — Scrobble progress: 72s/63s
+/// Vidzi — Scrobble progress: 72s/63s
 /// 1:12 / 1:30 ✓
 /// Witch Hat Atelier
 /// ```
@@ -189,8 +189,8 @@ mod tests {
     fn without_a_scrobble_only_the_message() {
         let status = Status::initial(vec!["a warning".into()]);
         assert_eq!(
-            tooltip_text("VLC Tracker", &status),
-            "VLC Tracker — Scrobbler is initializing"
+            tooltip_text("Vidzi", &status),
+            "Vidzi — Scrobbler is initializing"
         );
     }
 
@@ -198,8 +198,8 @@ mod tests {
     fn saved_scrobble_has_progress_and_a_check_mark() {
         let status = playing(Some("Witch Hat Atelier"), Some(90.5), true);
         assert_eq!(
-            tooltip_text("VLC Tracker", &status),
-            "VLC Tracker — Scrobble progress: 72s/63s\n1:12 / 1:30 ✓\nWitch Hat Atelier"
+            tooltip_text("Vidzi", &status),
+            "Vidzi — Scrobble progress: 72s/63s\n1:12 / 1:30 ✓\nWitch Hat Atelier"
         );
     }
 
@@ -207,13 +207,13 @@ mod tests {
     fn unsaved_scrobble_without_length_and_title() {
         let status = playing(None, None, false);
         assert_eq!(
-            tooltip_text("VLC Tracker (dev)", &status),
-            "VLC Tracker (dev) — Scrobble progress: 72s/63s\n1:12\n0377. Witch Hat Atelier OP1.mkv"
+            tooltip_text("Vidzi (dev)", &status),
+            "Vidzi (dev) — Scrobble progress: 72s/63s\n1:12\n0377. Witch Hat Atelier OP1.mkv"
         );
         // a blank title counts as none
         let status = playing(Some("  "), Some(90.0), false);
         assert!(
-            tooltip_text("VLC Tracker", &status)
+            tooltip_text("Vidzi", &status)
                 .ends_with("1:12 / 1:30\n0377. Witch Hat Atelier OP1.mkv")
         );
     }
@@ -221,12 +221,10 @@ mod tests {
     #[test]
     fn long_title_is_cut_to_127_utf16_units() {
         let status = playing(Some(&"Very long title ".repeat(20)), Some(90.0), true);
-        let text = tooltip_text("VLC Tracker", &status);
+        let text = tooltip_text("Vidzi", &status);
         assert_eq!(text.encode_utf16().count(), 127);
-        assert!(
-            text.starts_with("VLC Tracker — Scrobble progress: 72s/63s\n1:12 / 1:30 ✓\nVery long")
-        );
-        assert!(text.ends_with("Very lo…"), "{text}");
+        assert!(text.starts_with("Vidzi — Scrobble progress: 72s/63s\n1:12 / 1:30 ✓\nVery long"));
+        assert!(text.ends_with("Very long tit…"), "{text}");
     }
 
     #[test]

@@ -26,7 +26,7 @@ Short description of the change. Notable points:
 
 Description of another change.
 
-**Full Changelog**: https://github.com/MarcinSkic/vlc-scrobbler/compare/v3.1.0...v3.2.0
+**Full Changelog**: https://github.com/MarcinSkic/vidzi/compare/v3.1.0...v3.2.0
 ```
 
 ---

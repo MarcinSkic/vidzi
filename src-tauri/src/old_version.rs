@@ -11,7 +11,7 @@ const OLD_PROCESS_NAME: &str = "VlcTracker.exe";
 /// Defined here rather than pulling in the `windows-sys` crate for one number.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-pub const WARNING: &str = "The old version of VLC Tracker (VlcTracker.exe) is running: two \
+pub const WARNING: &str = "VLC Tracker (VlcTracker.exe), the old version of Vidzi, is running: two \
     scrobblers poll VLC at the same time and every play is counted twice. Close it and \
     uninstall it (Windows Settings → Apps → VlcTracker).";
 
@@ -68,7 +68,7 @@ mod tests {
     fn other_processes_do_not_match() {
         let output = "\"vlc.exe\",\"4242\",\"Console\",\"1\",\"120 000 K\"\r\n\
                       \"VlcTracker.Service.exe\",\"77\",\"Console\",\"1\",\"60 000 K\"\r\n\
-                      \"vlc-tracker.exe\",\"88\",\"Console\",\"1\",\"30 000 K\"\r\n";
+                      \"vidzi.exe\",\"88\",\"Console\",\"1\",\"30 000 K\"\r\n";
         assert!(!lists_process(output, OLD_PROCESS_NAME));
     }
 }

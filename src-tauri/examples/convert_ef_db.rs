@@ -16,9 +16,9 @@ use std::process::ExitCode;
 
 use chrono::{NaiveDateTime, TimeDelta, TimeZone, Utc};
 use rusqlite::{Connection, OpenFlags};
-use vlc_tracker_lib::db;
-use vlc_tracker_lib::db::scrobbles::{Scrobble, insert};
-use vlc_tracker_lib::time::{LocalTimeKind, local_to_utc_in};
+use vidzi_lib::db;
+use vidzi_lib::db::scrobbles::{Scrobble, insert};
+use vidzi_lib::time::{LocalTimeKind, local_to_utc_in};
 
 const USAGE: &str = "usage: convert_ef_db <EF database> <new database file>";
 
@@ -327,8 +327,8 @@ fn remove_target(target: &Path) {
 mod tests {
     use super::*;
     use chrono_tz::Europe::Warsaw;
-    use vlc_tracker_lib::db::filters::Filters;
-    use vlc_tracker_lib::db::scrobbles::list;
+    use vidzi_lib::db::filters::Filters;
+    use vidzi_lib::db::scrobbles::list;
 
     /// The C# database after its 7 EF migrations, with rows covering the conversion cases.
     /// Times in `Date` are Warsaw local time; `CreatedAt` is UTC.
