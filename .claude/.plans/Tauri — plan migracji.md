@@ -92,7 +92,7 @@ Szczegóły mechanizmów: [`.claude/docs/architectural_patterns.md`](../docs/arc
 | D8 | **Zmienione 2026-12-15 (decyzja użytkownika). Ustawienia jako własna typowana struktura serde** (nie `tauri-plugin-store`: ustawienia czyta Rust, struktura daje typy, domyślne i walidację w jednym miejscu, a przyszła edycja z UI idzie przez komendę `save_settings`, nie przez bezpośredni zapis pliku z JS; store zostaje kandydatem na preferencje należące do UI, np. zapamiętane filtry). Plik `settings.json` (camelCase) w `app_config_dir()`. Klucze: `dbPath` (opcjonalny), `percentageRequiredToScrobble` (0.7), `vlcPassword`, `saveDate` (true), `vlcPort` (**liczba**, 9080), `logLevel` (**nazwy z Rusta:** `off`, `error`, `warn`, `info`, `debug`, `trace`; domyślnie `warn`). Bez `serverPort` i bez zachowywania nieznanych kluczy — nieznany klucz = ostrzeżenie w logu. Brak pliku → zapis domyślnych. **Błędny JSON / typ / nieznana wartość enuma / wartość spoza zakresu → odmowa startu** z komunikatem (plik i powód) w `startup-error.txt` i w logu; plik zostaje nietknięty (decyzja użytkownika 2026-12-15 po review F1.6 — wcześniej „domyślne + ostrzeżenie”, co przy złym pliku po cichu przełączało `dbPath` na pustą bazę domyślną). Nieznany klucz → tylko ostrzeżenie (log, od F2/F3 także status). Odczyt raz przy starcie. Zgodności z plikiem C# nie ma — wartości przepisywane ręcznie przy wydaniu (F5). | Ustawienia należą do backendu; prostszy kod bez dziedzictwa .NET. |
 | D9 | **Logi: `tauri-plugin-log`** — plik w `app_log_dir()` (cel `LogDir`), rotacja wg rozmiaru, konsola stdout w dev; `startup-error.txt` też w `app_log_dir()` (awaryjnie w katalogu tymczasowym). Od F3 logi frontendu przez `@tauri-apps/plugin-log` do tego samego pliku. `tracing` — nie (więcej pojęć bez potrzeby). | Dziś logi z zainstalowanej wersji nigdzie nie trafiają. |
 | D10 | **Wersja: `src-tauri/Cargo.toml` jest źródłem prawdy** (`tauri.conf.json` bez pola `version` → Tauri bierze ją z Cargo). `package.json` ma `"private": true` bez znaczącej wersji. Pierwsza wersja Tauri: **decyzja przy wydaniu** (propozycja `v1.0.0` jako granica przepisania). | Jedno miejsce, jak dziś `.csproj`. |
-| D11 | **Identyfikator aplikacji `me.skic.vlctracker`**, `productName` `VLC Tracker`, nazwa exe `vlc-tracker`. Ikona z `VlcTracker.Service/Assets/logo.ico` przez `pnpm tauri icon`. | `skic.me` jest już w `.iss` jako URL wydawcy. |
+| D11 | **Od F4: identyfikator `me.skic.vidzi`** (dev `me.skic.vidzi.dev`), `productName` `Vidzi`, nazwa exe `vidzi` (decyzja użytkownika 2026-12-18, §5). Do F4: `me.skic.vlctracker`, `VLC Tracker`, `vlc-tracker`. Ikona z `VlcTracker.Service/Assets/logo.ico` przez `pnpm tauri icon`. | `skic.me` jest już w `.iss` jako URL wydawcy. |
 | D12 | **Przejście z wersji Inno → NSIS: ręczne** — przed instalacją nowej wersji odinstalować starą (jej deinstalator usuwa wpis `VlcTracker` z `HKCU\…\Run`). Punkt na checkliście wydania + instrukcja w CHANGELOG. Nowa wersja na starcie **wykrywa** działającą starą (proces `VlcTracker.exe`) i pokazuje ostrzeżenie w statusie. | Jedyny użytkownik to autor; automatyczna deinstalacja przez hooki NSIS to sporo kruchej pracy dla jednorazowego zdarzenia. |
 
 ### 1.1 Poprawki znanych błędów włączone do parytetu
@@ -702,7 +702,7 @@ liczby zgodne z API działającej wersji C# — metoda z F1 pkt 10.
 **Cel:** instalowalna wersja release zastępująca wersję Inno.
 
 0. **Najpierw zmiana nazwy i identyfikatora** — patrz §5 „Zmiana nazwy i identyfikatora”
-   (decyzja użytkownika 2026-12-15: wsparcie dla więcej niż VLC).
+   (decyzja użytkownika 2026-12-15: wsparcie dla więcej niż VLC; nazwa **Vidzi** — 2026-12-18).
 
 1. `tauri-plugin-autostart` (Windows: wpis w `HKCU\…\Run`); w parytecie autostart **włączany przy
    pierwszym uruchomieniu** release (jak dziś robi instalator), bez przełącznika w UI (przełącznik
@@ -710,7 +710,7 @@ liczby zgodne z API działającej wersji C# — metoda z F1 pkt 10.
    późniejszego wyboru użytkownika.
 2. Bundle: tylko NSIS (`"targets": ["nsis"]`), `installMode: "currentUser"`, skrót w menu Start,
    ikona z D11. Sprawdzić rozmiar instalatora i zapisać w `build.md`.
-3. Release: `pnpm tauri build` → `src-tauri/target/release/bundle/nsis/VLC Tracker_{VERSION}_x64-setup.exe`
+3. Release: `pnpm tauri build` → `src-tauri/target/release/bundle/nsis/Vidzi_{VERSION}_x64-setup.exe`
    (dokładną nazwę potwierdzić po pierwszym buildzie).
 4. `.claude/docs/build.md` przepisany pod Tauri; skill `github-release` — wersja z `Cargo.toml`,
    artefakt NSIS, krok checklisty D12 („odinstaluj wersję Inno”) w notatkach pierwszego wydania.
@@ -738,7 +738,7 @@ aplikacja startuje po zalogowaniu, ikona w trayu, scrobbluje do bazy z `settings
    `plan-execution` z zakresami Rust / Vue.
 4. Wydanie (`github-release`) → odinstalowanie wersji C# → **konwersja prawdziwej bazy**
    (`convert_ef_db G:\MyStuff\VlcTracker\tracker.db <nowy plik>`; oryginał zostaje nietknięty jako
-   kopia na rollback) → w `settings.json` Tauri (`%APPDATA%\me.skic.vlctracker\`) ręcznie:
+   kopia na rollback) → w `settings.json` Tauri (`%APPDATA%\me.skic.vidzi\`) ręcznie:
    `dbPath` na nowy plik, `vlcPassword` i ewentualnie próg z pliku C# → instalacja Tauri. Po
    potwierdzeniu, że działa: usunięcie `examples/convert_ef_db.rs` (zostaje w historii git).
 5. Merge `refactor/tauri` → `main` (merge commit, bez squasha — historia faz zostaje), usunięcie
@@ -767,8 +767,10 @@ B6 i pozostałe dziwactwa silnika (F2.1) przeanalizowane, każde poprawione albo
 - **Wersja pierwszego wydania Tauri** — `v1.0.0`? — przy F5.
 - **Zmiana nazwy i identyfikatora — przed F4 (pierwszym wydaniem Tauri).** Decyzja użytkownika
   2026-12-15: nazwa ma się zmienić, bo aplikacja ma wspierać nie tylko VLC (mpv — F2.5 i plan po
-  merge'u). Do ustalenia: nowa nazwa produktu (`productName`), identyfikator (`me.skic.<nazwa>`,
-  bez myślników — D11), nazwa exe, ewentualnie nazwa repo. Zmienić `tauri.conf.json`,
+  merge'u). **Ustalone 2026-12-18: Vidzi** (*vidi* + „widzi” + *video*; bez VLC i bez „scrobble”
+  w nazwie): `productName` `Vidzi`, identyfikator `me.skic.vidzi` (dev `me.skic.vidzi.dev`), exe
+  `vidzi.exe`, repo na GitHubie `vidzi` (zmiana w F4, potem `git remote set-url`), folder lokalny
+  `F:\repos\vlc-scrobbler` na razie bez zmian. Zmienić `tauri.conf.json`,
   `tauri.dev.conf.json` (`.dev`), `Cargo.toml` (nazwa pakietu → exe), teksty w trayu, CLAUDE.md
   i plan. **Musi być przed pierwszym wydaniem:** identyfikator wyznacza katalogi danych (D7) —
   zmiana po wydaniu przenosi ustawienia i bazę domyślną. Do tego czasu zostaje `me.skic.vlctracker`.
