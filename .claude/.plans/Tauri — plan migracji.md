@@ -741,13 +741,14 @@ aplikacja startuje po zalogowaniu, ikona w trayu, scrobbluje do bazy z `settings
    (maszyna stanów, efekty, kontrakt komend/zdarzeń, katalogi danych, schemat i zasada migracji
    „tylko dopisujemy `M::up`”), agent `csharp-code-reviewer` usunięty,
    `plan-execution` z zakresami Rust / Vue.
-4. Wydanie (`github-release`) → odinstalowanie wersji C# → **konwersja prawdziwej bazy**
+4. **Przejście na prawdziwą historię** (instalator zbudowany z gałęzi): odinstalowanie wersji C# → **konwersja prawdziwej bazy**
    (`convert_ef_db G:\MyStuff\VlcTracker\tracker.db <nowy plik>`; oryginał zostaje nietknięty jako
    kopia na rollback) → w `settings.json` Tauri (`%APPDATA%\me.skic.vidzi\`) ręcznie:
    `dbPath` na nowy plik, `vlcPassword` i ewentualnie próg z pliku C# → instalacja Tauri. Po
    potwierdzeniu, że działa: usunięcie `examples/convert_ef_db.rs` (zostaje w historii git).
 5. Merge `refactor/tauri` → `main` (merge commit, bez squasha — historia faz zostaje), usunięcie
    gałęzi po potwierdzeniu użytkownika.
+6. **Wydanie z `main`** (`github-release`) — po merge'u (decyzja użytkownika 2026-12-18).
 
 **Kryterium odbioru planu:** wszystkie wiersze §0.1 zrealizowane, B1–B4 naprawione, B5 przeanalizowane i naprawione wg analizy,
 B6 i pozostałe dziwactwa silnika (F2.1) przeanalizowane, każde poprawione albo opisane jako świadoma decyzja; `main` zawiera wyłącznie wersję Tauri.

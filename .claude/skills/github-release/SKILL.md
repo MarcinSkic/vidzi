@@ -16,8 +16,8 @@ Read `.claude/skills/github-release/changelog-example.md` for the CHANGELOG form
 
 All commands run from the repo root (`REPO_ROOT=$(git rev-parse --show-toplevel)`) unless noted.
 Make sure you are on `main` with a clean working tree (apart from what this release changes); if
-not, stop and ask. The first Tauri release may come before the merge of `refactor/tauri` (plan,
-F5) — then ask the user which branch to release from and use it instead of `main` in step 7.
+not, stop and ask. The first Tauri release also comes from `main`, after `refactor/tauri` is
+merged (plan, F5).
 
 ## 1. Determine the previous version
 
