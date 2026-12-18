@@ -1,14 +1,22 @@
-Zrealizuj plan, faza **F4 (zmiana nazwy, autostart i instalator)** z `.claude/.plans/Tauri — plan migracji.md`.
+Zrealizuj plan, faza **F5 (sprzątanie, wydanie, przejście na Vidzi, merge)** z `.claude/.plans/Tauri — plan migracji.md`.
 
-**Stan:** gałąź `refactor/tauri`, zrobione, zacommitowane i wypchnięte F0–F3 (F3 = `3c26a16`, test ręczny zaliczony 2026-12-17). F2.5 (analiza mpv) zrobiona — wdrożenie mpv dopiero po merge'u. Kolejność ustalona z użytkownikiem: F4 → F5 (bez testu równoległego, decyzja 2026-12-16) → merge na `main` → mpv.
+**Stan:** gałąź `refactor/tauri`, zrobione, zacommitowane i wypchnięte F0–F4 (F4 = `a16e9f4`, test instalatora zaliczony 2026-12-18 i posprzątany). Aplikacja nazywa się **Vidzi**, repo to `MarcinSkic/vidzi`, folder lokalny dalej `F:\repos\vlc-scrobbler`. Test równoległy pominięty (decyzja 2026-12-16). Po F5: merge na `main`, potem mpv.
 
-**Zanim zaczniesz, przeczytaj w planie:** §0.3 (praca z nowicjuszem w Rust), D7, D10, D11, D12, całe F4 i F5 oraz w §5 punkt „Zmiana nazwy i identyfikatora — przed F4”.
+**Zanim zaczniesz, przeczytaj w planie:** §0.3, D1, D6, D7, D8, D10, D12, całe F5, w §5 „Wersja pierwszego wydania Tauri”, a także `.claude/docs/build.md` i skill `github-release`.
 
-**Do F4:**
-1. **Pkt 0 — zmiana nazwy i identyfikatora najpierw.** Nazwa ustalona 2026-12-18: **Vidzi** — `productName` `Vidzi`, identyfikator `me.skic.vidzi` (dev `me.skic.vidzi.dev`), exe `vidzi.exe`, repo na GitHubie `vidzi` (zmiana nazwy zatwierdzona, potem `git remote set-url`; w opisie repo słowa „scrobbler” i „VLC”, żeby dało się je znaleźć). Folder lokalny `F:\repos\vlc-scrobbler` zostaje bez zmian. Zakres zmian wg §5 (`tauri.conf.json`, `tauri.dev.conf.json` z `.dev`, `Cargo.toml` → exe, teksty w UI/trayu — tooltip już bierze nazwę z `productName`, CLAUDE.md, plan, skill `github-release`, `build.md`). Uwzględnij też nazwę procesu w wykrywaniu starej wersji (D12 — tam jest nazwa exe wersji C#, ona się nie zmienia) i bezpiecznik D7 (porównuje identyfikator z `.dev`).
-2. **Katalog dev się przeniesie** (nowy identyfikator `….dev` = nowe katalogi `%APPDATA%` / `%LOCALAPPDATA%`). Baza dev jest **na stałe kopią prawdziwej historii** (`%LOCALAPPDATA%\me.skic.vlctracker.dev\tracker.db`, obok `tracker-f2-test.db`) — po zmianie przenieś `settings.json` dev (ma hasło VLC — nie wypisuj go) i obie bazy do nowych katalogów, logi mogą zostać. Stare katalogi usuń dopiero po moim potwierdzeniu.
-3. Potem pkt 1–4 F4: autostart (`tauri-plugin-autostart`, włączany przy pierwszym starcie release, flaga w pliku stanu), bundle tylko NSIS `currentUser`, nazwa artefaktu potwierdzona po pierwszym buildzie, rozmiar instalatora zapisany w `build.md`, `build.md` i skill `github-release` pod Tauri (krok checklisty D12 „odinstaluj wersję Inno”).
-4. Zasady stałe: **prawdziwej bazy na `G:\MyStuff\VlcTracker\tracker.db` nie ruszamy** (wersja C# dalej na niej działa aż do F5); każda nowa zależność nazwana i uzasadniona; nie commituj bez pytania; raport kończy „Nowe w Rust”.
-5. **Test ręczny na końcu:** zbudowany instalator NSIS — opisz mi krok po kroku, co zrobić. Instalacja release **nie może** podpiąć się pod prawdziwą bazę przed F5 — release bez `dbPath` dostanie pustą bazę domyślną w swoim katalogu; sprawdź i powiedz, jak po teście posprzątać (odinstalowanie, katalogi danych, wpis autostartu w `HKCU\…\Run`), żeby F5 zaczynało od czystego stanu. Wersja C# zostaje zainstalowana do F5.
+**Do ustalenia ze mną na początku:**
+1. **Kolejność wydania i merge'u.** Plan ma wydanie (pkt 4) przed merge'em (pkt 5), a skill `github-release` domyślnie wydaje z `main`. Propozycja: sprzątanie (pkt 2–3) → instalator z gałęzi i przejście na prawdziwą historię → merge → wydanie z `main`.
+2. **Numer wersji** — propozycja `v1.0.0` (D10).
 
-Uwagi do UI zbieram w §5 „Dopracowanie UI — po merge'u” — nie realizujemy ich w F4.
+**Do F5:**
+1. Pkt 2–3: usunięcie `VlcTracker.Service/`, `.config/dotnet-tools.json` i agenta `csharp-code-reviewer`, usunięcie odsyłaczy do C# z kodu, dokumentacja docelowa (`CLAUDE.md`, `architectural_patterns.md`, `build.md`, `plan-execution`). Wykrywanie starej wersji (`old_version.rs`, D12) zostaje.
+2. **Przejście na prawdziwą historię** — każdy krok dopiero po mojej zgodzie, instrukcja krok po kroku:
+   - zamknąć i odinstalować wersję C# **przed** konwersją, żeby po niej nic nie dopisała;
+   - `convert_ef_db` z `G:\MyStuff\VlcTracker\tracker.db` do **nowego** pliku (ścieżkę ustal ze mną); oryginał zostaje nietknięty jako kopia na powrót; porównać liczbę wierszy i sumy;
+   - zainstalować Vidzi **bez uruchamiania**, utworzyć `%APPDATA%\me.skic.vidzi\settings.json` z `dbPath` na nowy plik i `vlcPassword` (hasło można wziąć z ustawień dev — nie wypisuj go), dopiero potem pierwszy start;
+   - sprawdzić historię w oknie, nowy scrobble i **start po wylogowaniu i zalogowaniu** (niesprawdzone w F4).
+3. Po potwierdzeniu, że działa: usunięcie `examples/convert_ef_db.rs` i wzmianek o nim.
+4. Merge `refactor/tauri` → `main` (merge commit, bez squasha); gałąź usuwana dopiero po moim potwierdzeniu.
+5. Zasady stałe: nie commituj, nie merguj i nie wydawaj bez pytania; pliku na `G:` nigdy nie modyfikuj ani nie usuwaj; raport, który dotyka Rusta, kończy „Nowe w Rust”.
+
+Uwagi do UI i updater czekają w §5 — nie realizujemy ich w F5.

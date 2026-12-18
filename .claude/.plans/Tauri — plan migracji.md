@@ -830,6 +830,10 @@ B6 i pozostałe dziwactwa silnika (F2.1) przeanalizowane, każde poprawione albo
     Tekst powstaje w jednym miejscu, `engine.rs` (`format!("Scrobble progress: {}s/{}s", …)`),
     i trafia do karty statusu i tooltipa traya. Formatować obie liczby do pełnych sekund
     (`72s/63s`); zmienia się tylko tekst, próg w silniku zostaje dokładny.
+  - **Za małe okno domyślne** (2026-12-18): „Show window” otwiera okno 800×600
+    (`app.windows` w `tauri.conf.json`), za małe na tabelę. Ustalić większy rozmiar domyślny
+    i minimalny; do rozważenia zapamiętywanie rozmiaru i położenia (oficjalny
+    `tauri-plugin-window-state`).
 - **Automatyczne aktualizacje — po merge'u** (życzenie użytkownika 2026-12-18). Oficjalny
   `tauri-plugin-updater`, nowe wersje z GitHub Releases (`MarcinSkic/vidzi`, repo publiczne).
   - Do zrobienia: para kluczy podpisu aktualizacji (darmowa, wymagana przez plugin; to nie jest
