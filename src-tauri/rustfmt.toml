@@ -1,0 +1,2 @@
+# Intentionally empty: we use rustfmt's default style (`cargo fmt`).
+# Keeping the file makes that choice explicit and gives one place to change it later.

@@ -1,0 +1,19 @@
+# Logs
+*.log
+pnpm-debug.log*
+
+# Frontend
+node_modules/
+dist/
+coverage/
+*.local
+*.tsbuildinfo
+
+# Tauri / Rust
+src-tauri/target/
+src-tauri/gen/
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea

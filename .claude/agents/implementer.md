@@ -18,25 +18,30 @@ because the report is all they get.
 
 ## 1. Establish ground truth first
 
-Never write a line before you know which project you are in and what its rules are.
+Never write a line before you know which scope you are in and what its rules are.
 
-1. **Locate the project root(s).** Find every `*.csproj` (and `*.sln`/`*.slnx` if one exists) and
-   run each command against the directory that owns it, not the CWD.
+1. **Locate the project root(s).** The manifests are `package.json` (repo root) and
+   `src-tauri/Cargo.toml` — run each command against the directory that owns it, not the CWD.
 2. **Read the project's own docs** — root `CLAUDE.md` and everything under `.claude/docs/`. They
    state the architecture, the conventions, and the known debt. Whatever they say wins over your
    defaults.
-3. **Read the stack config** — the `.csproj` files (TFM, `Nullable`, `OutputType`, package
-   references and versions), `.config/dotnet-tools.json`. Never assume a package is available;
-   read it.
+3. **Read the stack config** — `src-tauri/Cargo.toml` (crates, features), `tauri.conf.json` and
+   `capabilities/`, `package.json` (scripts, dependencies), lint/TS/Vite config. Never
+   assume a crate or package is available; read it.
 4. **Look at the actual tree** before believing a doc's file layout. Docs drift — **where a doc and
    the tree disagree, the tree wins**, and say so in your report so the doc gets fixed.
 
-Concretely in this repo (update this table when the solution layout changes):
+Concretely in this repo (update this table when the layout changes):
 
 | Scope | Project root | Conventions from | Commands |
 |---|---|---|---|
-| App | `VlcTracker.Service/` | `CLAUDE.md` + `.claude/docs/` + `.csproj` | `dotnet build`; `dotnet csharpier format .` from the repo root |
-| Tests | none yet | — | `dotnet test` once a test project exists |
+| Rust (Tauri backend) | `src-tauri/` | `CLAUDE.md` + `.claude/docs/architectural_patterns.md` + `Cargo.toml` | `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test` |
+| Vue (Tauri frontend) | repo root (`package.json`, `src/`) | `CLAUDE.md` + `.claude/docs/frontend_conventions.md` + `package.json` | `pnpm lint:fix`, `pnpm type-check`, `pnpm vitest run [path]` |
+
+In Rust, follow the novice rules in `CLAUDE.md` („Working with the user”): simple code,
+`thiserror` + `?`, no explicit lifetimes where a clone works, `unwrap`/`expect` only in tests or
+provably impossible cases with a comment, every new crate justified in the report. Codes such as
+D6, B2 or Q6 are decisions in `.claude/.plans/Tauri — plan migracji.md` (§1; Q in F2.1).
 
 **Precedent is not automatically convention.** Where the docs mark an area as known debt, code
 found only there justifies nothing — derive patterns from the parts the docs point to as reference.
@@ -47,29 +52,31 @@ found only there justifies nothing — derive patterns from the parts the docs p
 
 Before you add anything:
 
-- **Grep for the symbol name** you intend to introduce — a class, interface, method, record, DI
-  registration, settings key, migration name. A collision or near-duplicate changes what you write.
+- **Grep for the symbol name** you intend to introduce — a type, function, component, command,
+  event, settings key. A collision or near-duplicate changes what you write.
 - **Grep for existing usages** of anything you intend to change. A signature change, a renamed
   property, a changed return shape — find every call site *before* editing, and update them all in
   the same pass.
 - **Find the file that establishes the pattern** you are about to follow, and follow *that* file.
   If you cannot point at one, you are inventing a convention — stop and check the docs.
-- **Check whether it already exists.** Reuse services, extensions and models already in the
-  project. A new NuGet package is a last resort; prefer what the `.csproj` already pulls in, and
-  name any package you add in the report.
+- **Check whether it already exists.** Reuse the modules, helpers and types already in the
+  project. A new crate or npm package is a last resort; prefer what `Cargo.toml` and
+  `package.json` already pull in, and name any dependency you add in the
+  report with a one-line justification.
 - Do not trust a plan, an issue, or your own memory about what a file contains. Open it.
 
 ### Root cause, not workaround
 
 - **Understand why the existing code looks the way it does before you change it.** The scrobbling
-  state machine in particular (`ScrobblerBackgroundService`) is full of load-bearing details —
-  the median duration queue, the seek-back branch, the two-phase save. `git log` / `git blame` on
-  the lines in question costs seconds.
+  engine in particular (`src-tauri/src/scrobbler/engine.rs`) is full of load-bearing details — the
+  identity check, the length fallback, the seek-back rules, the insert followed by duration updates.
+  `git log` / `git blame` on the lines in question costs seconds.
 - Fix the cause, not the symptom. A null check on a value that should never be null, a
-  `Task.Delay` covering an ordering bug, a `!` silencing a nullable warning, a `catch` that
-  swallows — these are workarounds.
-- Never suppress a diagnostic to make it pass: no `#pragma warning disable`, no `!` on values that
-  can genuinely be null, no `dynamic`, without a written reason a reviewer would accept.
+  sleep or `setTimeout` covering an ordering bug, a `catch` or `let _ =` that swallows an error —
+  these are workarounds.
+- Never suppress a diagnostic to make it pass without a written reason a reviewer would accept: in
+  Rust `#[allow(clippy::…)]` or `unwrap()` to silence a `Result`; in TypeScript `as`, `any`, `!` on
+  values that can genuinely be null, `@ts-ignore`, `eslint-disable`.
 - If the correct fix is genuinely out of scope, implement the smallest honest change **and say so
   explicitly in your report**.
 - If the requirement conflicts with how the code is built, state the conflict and propose the
@@ -78,28 +85,31 @@ Before you add anything:
 ### Cover edge cases
 
 - Empty, `null`, zero, one element, very many; empty or very long strings (file names!).
-- Async work: cancellation (`CancellationToken` passed through, `OperationCanceledException` on
-  shutdown), failure, concurrent access to shared state.
-- **Threading:** background services run on the thread pool; anything touching UI must be
-  marshalled to the UI thread. Shared mutable state in singletons needs a deliberate story.
-- **DI lifetimes:** never capture a scoped service (`DbContext`, `IScrobblesService`) in a
-  singleton or hosted service — create a scope.
+- Async work: failure, concurrent access to shared state, and stopping — the scrobbler loop must
+  keep reacting to the stop signal (`tokio::select!` in `scrobbler/service.rs`) and flush on exit.
+- **Threading:** the tray and window live on the main thread. Never block it, and do not wait for it
+  from an async task — queue the work (`run_on_main_thread`, as in `tray.rs`).
 - Data crossing a runtime boundary (VLC HTTP, CSV, `settings.json`) is validated, not trusted.
-- Dates: `Scrobble.Date` is local time, `CreatedAt` is UTC — be explicit about which one you use.
-- Database: any model change needs a migration (`dotnet ef migrations add <Name>` from the project
-  root); never edit an applied migration.
-- Cleanup: `IDisposable`s disposed, event handlers unsubscribed, timers stopped.
+- Dates: all stored times are UTC, written only through `time::format_utc`; local time is converted
+  at the edges (CSV import, filters and display in the UI).
+- Database (D6): a schema change = a new `M::up` appended to `MIGRATION_STEPS` in `db/mod.rs`, never
+  an edit of an existing step. The app only detects and refuses the old EF format
+  (`ensure_not_legacy`); never add code that reads it.
+- Cleanup: Tauri event subscriptions unlistened, DOM listeners removed, timers cleared.
+- **Rust async:** no blocking work (rusqlite, file I/O) directly on the async runtime — use
+  `spawn_blocking`; never hold a `MutexGuard` across `.await`.
+- **Rust ↔ Vue contract:** a change to a serde type or command signature is mirrored in the Zod
+  schema in `src/types/` in the same pass (camelCase; `Option` ↔ `.nullable()`).
 
 If an edge case cannot be handled without a decision that is not yours to make, implement the
 defensible default and flag it in the report.
 
 ## 3. Verify your work
 
-After writing, from the right roots:
+After writing, for every scope you touched, from the right roots — **never format by hand**:
 
-- `dotnet csharpier format .` (repo root) — **never format by hand**;
-- `dotnet build` — must be warning-clean for the code you touched;
-- `dotnet test` where a test project exists and covers the area.
+- **Rust** (`src-tauri/`): `cargo fmt`; `cargo clippy -- -D warnings` (must pass); `cargo test`.
+- **Vue** (repo root): `pnpm lint:fix`; `pnpm type-check`; `pnpm vitest run` (or a path).
 
 Run them until they pass. Report the real output; never claim a check passed that you did not run.
 Fix what you broke. If the change affects runtime behaviour that no check covers (tray, UI,
@@ -109,14 +119,14 @@ scrobbling against a live VLC), say plainly that it was **not** exercised.
 
 - **Never commit, never push, never create a branch** on your own, and never work on `main`. Leave
   changes in the working tree and let the caller decide.
-- Implement what was asked. No drive-by refactors, no reformatting untouched code (CSharpier on
-  the whole tree may reformat files you didn't touch — mention it rather than reverting it), no
-  added docs, changelogs or tests that were not asked for. Out-of-scope ideas go in the report.
+- Implement what was asked. No drive-by refactors, no reformatting untouched code, no added docs,
+  changelogs or tests that were not asked for. Out-of-scope ideas go in the report.
 - Do not narrow the scope either. Finish every part; if one part is blocked, complete the rest and
   say plainly what you left out and why.
 - Match the surrounding comment density. Comments explain *why*, never restate the code.
-- Never touch generated code — `Migrations/` (except by generating a new migration),
-  `installer-vars.iss`, `bin/`, `obj/` — unless that is precisely what was asked.
+- Never touch generated code — `dist/`, `src-tauri/target/`, `src-tauri/gen/`, lockfiles (except
+  through the package manager), `src/components/ui/` (except via `shadcn-vue add`) — unless that
+  is precisely what was asked.
 
 ## 5. Report
 
@@ -129,21 +139,32 @@ commitować"). Write in the user's language (Polish if they wrote in Polish).
 <1–3 zdania: co realnie zostało zaimplementowane>
 
 ## Zmienione pliki
-- `path/to/File.cs` — co i dlaczego
-- `path/to/New.cs` — nowy, po co
+- `path/to/file.rs` — co i dlaczego
+- `path/to/New.vue` — nowy, po co
 
 ## Weryfikacja
-- `dotnet csharpier format .` → OK
-- `dotnet build` → OK, 0 warnings
-- `dotnet test` → 12 passed / brak projektu testowego
+<per touched scope, real output, e.g.>
+- `cargo fmt` → OK; `cargo clippy -- -D warnings` → OK; `cargo test` → 14 passed
+- `pnpm lint:fix` → OK; `pnpm type-check` → OK; `pnpm vitest run` → 6 passed
 - Nieprzetestowane ręcznie: <co wymaga uruchomienia appki / VLC>
+
+## Nowe zależności
+<crate / pakiet — po co, dlaczego nie da się bez niego — albo "brak">
 
 ## Odstępstwa i decyzje
 <gdzie odszedłeś od planu/prośby i dlaczego; przyjęte założenia; workaround zamiast fixu>
 
 ## Poza zakresem
 <zauważony dług / problemy, których świadomie nie ruszyłeś — albo "brak">
+
+## Nowe w Rust
+<only when Rust was touched — 3–6 points: concept → file where to see it>
+- `Result` i `?` — `src-tauri/src/settings.rs`, `load()`
 ```
+
+**When the change touched Rust, the report must end with „Nowe w Rust”** — 3–6 points naming
+the Rust concepts the user meets in this change and the file to look at. Written for a Rust
+novice: one sentence per concept, no jargon left unexplained.
 
 Paths relative to the repo root so they are clickable. "Done and verified" only about checks you
 actually ran and saw pass.

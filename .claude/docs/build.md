@@ -1,55 +1,86 @@
-# Build Documentation — vlc-scrobbler
+# Build Documentation — Vidzi
+
+How to build and release the app. Decision codes (D10, …) refer to [the migration plan](<../.plans/Tauri — plan migracji.md>).
 
 ## Prerequisites
 
-- .NET 9 SDK (10.0 SDK is also installed on the dev machine)
-- Inno Setup 6 (`ISCC.exe`, under `C:\Program Files (x86)\Inno Setup 6\` or `%LOCALAPPDATA%\Programs\Inno Setup 6\`)
-- `dotnet tool restore` for CSharpier; `dotnet-ef` global tool for migrations
+- Rust stable, target `x86_64-pc-windows-msvc` (needs the Visual Studio C++ build tools)
+- Node and pnpm (version in `packageManager` of `package.json`); `pnpm install`
+- NSIS does **not** have to be installed: the Tauri CLI downloads it on the first bundle into `%LOCALAPPDATA%\tauri\` (a build cache, safe to delete)
 
 ## Version Marker
 
-**The `<Version>` element in `VlcTracker.Service/VlcTracker.Service.csproj` is the single source of truth** (alongside `<ProductName>`). The `GenerateInstallerVars` MSBuild target rewrites `installer-vars.iss` (`AppName`, `AppVersion`) after **every** build, so:
+**`version` in `src-tauri/Cargo.toml` is the single source of truth** (D10). `tauri.conf.json` has no `version` on purpose, so Tauri takes it from Cargo; `package.json` has none.
 
-- bump the version in the `.csproj` only, then build once so `installer-vars.iss` follows — both files go into the release commit (convention: `build: release vX.Y.Z`, see commit `e712294`);
-- never edit `installer-vars.iss` by hand.
+`src-tauri/Cargo.lock` repeats the version of the app's own package. After a bump run `cargo check` in `src-tauri/` so it follows; both files go into the release commit (`build: release vX.Y.Z`).
 
-There are **no git tags and no GitHub releases yet** — history marks releases only through `build: release` commits. Tags `vX.Y.Z` start with the first release made by the `github-release` skill.
+## Build
 
-## Publish
-
-From `VlcTracker.Service/`:
+From the repo root:
 
 ```bash
-dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true
+pnpm tauri build
 ```
 
-> This command is **reconstructed**, not recorded: the `.csproj` has no publish properties and there is no publish profile in the repo. It matches the existing output (a single ~105 MB `VlcTracker.Service.exe` in `bin/Release/net9.0/win-x64/publish/`, i.e. self-contained single-file). Confirm with the user before relying on it in a release, and consider moving these flags into the `.csproj`.
+It runs `pnpm build` (type-check + Vite), compiles Rust in release mode and packs the installer. The first run takes minutes. It only builds; nothing is installed or launched.
 
-**Artifact:** `VlcTracker.Service/bin/Release/net9.0/win-x64/publish/VlcTracker.Service.exe`
+| Output | Path |
+|---|---|
+| Installer | `src-tauri/target/release/bundle/nsis/Vidzi_{VERSION}_x64-setup.exe` |
+| Bare exe | `src-tauri/target/release/vidzi.exe` |
+| Generated NSIS script (for inspection) | `src-tauri/target/release/nsis/x64/installer.nsi` |
+
+Size at version 0.1.0 (F4): installer 3.0 MB (3 040 181 bytes), `vidzi.exe` 8.8 MB (8 818 176 bytes).
+
+The bare release exe uses the **release** data directories — do not run it during development.
 
 ## Installer
 
-From `VlcTracker.Service/`, after publishing:
+Configured in `bundle` of `src-tauri/tauri.conf.json`: NSIS only, `installMode: "currentUser"` (no administrator rights), publisher set explicitly (the default would be `skic`, from the identifier). The installer is not signed, so SmartScreen may warn.
 
-```bash
-"C:/Program Files (x86)/Inno Setup 6/ISCC.exe" vlc-tracker.iss
-```
+- Installs `vidzi.exe` to `%LOCALAPPDATA%\Vidzi\` — not the same directory as the data below.
+- Creates the Start menu shortcut `Vidzi` (Tauri's default); the desktop one is a checkbox on the last page.
 
-`vlc-tracker.iss`:
+### Data directories
 
-- picks up the published exe from the path above (hardcoded — a TFM change, project rename or multi-file publish requires editing `[Files]`) and installs it as `{app}\VlcTracker.exe`;
-- creates Start Menu (default) and desktop (optional) shortcuts;
-- registers autostart: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value **`VlcTracker`** (removed on uninstall);
-- offers to launch the app after install.
+| What | Where |
+|---|---|
+| `settings.json` | `%APPDATA%\me.skic.vidzi\` |
+| `tracker.db` (unless `dbPath` points elsewhere), WebView2 cache | `%LOCALAPPDATA%\me.skic.vidzi\` |
+| Logs, `startup-error.txt` | `%LOCALAPPDATA%\me.skic.vidzi\logs\` |
 
-**Artifact:** `VlcTracker.Service/bin/Installer/VlcTrackerInstaller-{VERSION}.exe` (version without the `v`).
+### Autostart
+
+Chosen in the installer, not in the app: the checkbox "Start Vidzi with Windows" on the last page, ticked by default (`src-tauri/windows/installer-hooks.nsh`, a hook of Tauri's NSIS script).
+
+- Ticked: writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value **`Vidzi`** (= `productName`), data = the exe path in quotes, and clears an earlier "Disabled" from Task Manager. Unticked: deletes the value.
+- Every manual installation asks again, whatever the previous state was.
+- Passive and silent installs (`/P`, `/S`) have no last page and leave autostart as it is, so a first installation done that way has none.
+- Between installations it is changed in Windows Settings → Apps → Startup or in Task Manager.
+- The hook relies on Tauri's macro `NSIS_HOOK_PREFINISHPAGE` and on the position of the two checkboxes above; look at the last page after bumping Tauri.
+
+### Uninstall
+
+- Always removes the program, the shortcuts and the `Vidzi` value from the `HKCU` `Run` key.
+- The "Delete the application data" checkbox also deletes **both** `%APPDATA%\me.skic.vidzi\` and `%LOCALAPPDATA%\me.skic.vidzi\`, including the default `tracker.db`. A database elsewhere (`dbPath`) is not touched.
+
+### Upgrading over an older version
+
+The installer offers "Uninstall before installing" (preselected) or "Do not uninstall". Both keep the settings and the database, unless "Delete the application data" is ticked in the uninstaller. Either way the last page asks about autostart again.
+
+## Moving from VLC Tracker
+
+Vidzi and its C# predecessor share no files: each has its own settings and its own database, so they may run side by side, each recording plays in its own. The old one can be uninstalled whenever the user likes (Windows Settings → Apps → VlcTracker).
+
+Vidzi does not read the old database and refuses to start if `dbPath` points at one. The author's history was already converted once; the converter (`src-tauri/examples/convert_ef_db.rs`) exists only in git history, last in commit `5aa6781`.
 
 ## Project Info
 
 | Key | Value |
 |---|---|
-| GitHub repo | `MarcinSkic/vlc-scrobbler` |
+| GitHub repo | `MarcinSkic/vidzi` (local folder `vidzi`) |
 | CHANGELOG | `CHANGELOG.md` in repo root — **does not exist yet**, the first release creates it |
+| Tags | `vX.Y.Z`, created by the `github-release` skill; **none yet** — versions of the C# predecessor are marked only by `build: release` commits |
 | Sub-repos | none |
 
 ## Release Artifacts
@@ -58,4 +89,4 @@ Attach to every GitHub release:
 
 | File | Platform |
 |---|---|
-| `VlcTracker.Service/bin/Installer/VlcTrackerInstaller-{VERSION}.exe` | Windows x64 |
+| `src-tauri/target/release/bundle/nsis/Vidzi_{VERSION}_x64-setup.exe` (version without the `v`) | Windows x64 |

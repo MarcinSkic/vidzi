@@ -1,0 +1,105 @@
+// The only module talking to Rust: commands (`invoke`), events (`listen`), the window and the
+// JS sides of the dialog / log plugins. Every value from Rust is parsed with its Zod schema here;
+// command errors (a rejected promise with the `AppError` message) propagate to the caller.
+
+import type { UnlistenFn } from '@tauri-apps/api/event'
+import type { FilesSort, Filters, HistorySort, PageRequest } from '@/types/query'
+import type { FilesPage, ScrobblesPage, TotalTime } from '@/types/scrobbles'
+import type { Status } from '@/types/status'
+import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import { open } from '@tauri-apps/plugin-dialog'
+import { error as logErrorToFile } from '@tauri-apps/plugin-log'
+import { z } from 'zod'
+import { filesPageSchema, scrobblesPageSchema, totalTimeSchema } from '@/types/scrobbles'
+import { statusSchema } from '@/types/status'
+
+const STATUS_CHANGED_EVENT = 'status-changed'
+const SCROBBLES_CHANGED_EVENT = 'scrobbles-changed'
+
+export async function getStatus(): Promise<Status> {
+  return statusSchema.parse(await invoke<unknown>('get_status'))
+}
+
+export async function getScrobbles(filters: Filters, page: PageRequest, sort: HistorySort | null): Promise<ScrobblesPage> {
+  return scrobblesPageSchema.parse(await invoke<unknown>('get_scrobbles', { filters, page, sort }))
+}
+
+export async function getScrobblesByFile(filters: Filters, page: PageRequest, sort: FilesSort | null): Promise<FilesPage> {
+  return filesPageSchema.parse(await invoke<unknown>('get_scrobbles_by_file', { filters, page, sort }))
+}
+
+export async function getTotalTime(filters: Filters): Promise<TotalTime> {
+  return totalTimeSchema.parse(await invoke<unknown>('get_total_time', { filters }))
+}
+
+/** Imports a CSV file; resolves with the number of scrobbles added (all or nothing). */
+export async function importCsv(path: string): Promise<number> {
+  return z.number().int().nonnegative().parse(await invoke<unknown>('import_csv', { path }))
+}
+
+export async function openDataDir(): Promise<void> {
+  await invoke('open_data_dir')
+}
+
+export async function openLogDir(): Promise<void> {
+  await invoke('open_log_dir')
+}
+
+/** The native "open file" dialog for a CSV file; `null` when the user cancels. */
+export async function pickCsvFile(): Promise<string | null> {
+  return open({
+    title: 'Import scrobbles from CSV',
+    multiple: false,
+    directory: false,
+    filters: [
+      {
+        name: 'CSV',
+        extensions: ['csv'],
+      },
+    ],
+  })
+}
+
+/** Payloads that fail to parse are logged and dropped — the next status comes within a second. */
+export function onStatusChanged(handler: (status: Status) => void): Promise<UnlistenFn> {
+  return listen<unknown>(STATUS_CHANGED_EVENT, (event) => {
+    const parsed = statusSchema.safeParse(event.payload)
+    if (parsed.success)
+      handler(parsed.data)
+    else
+      logError(`Invalid ${STATUS_CHANGED_EVENT} payload: ${parsed.error.message}`)
+  })
+}
+
+/** Fired after scrobbles were added or their watched time updated; carries no data. */
+export function onScrobblesChanged(handler: () => void): Promise<UnlistenFn> {
+  return listen(SCROBBLES_CHANGED_EVENT, () => handler())
+}
+
+/**
+ * Whether the user can see the window. The tray hides it with Rust's `window.hide()`, which
+ * WebView2 does not necessarily report through `document.visibilityState`, so ask the window too.
+ */
+export async function isWindowVisible(): Promise<boolean> {
+  if (document.visibilityState !== 'visible')
+    return false
+  const window = getCurrentWindow()
+  return await window.isVisible() && !(await window.isMinimized())
+}
+
+/** The window got focus — `show_main_window` in Rust always focuses it after showing. */
+export function onWindowFocused(handler: () => void): Promise<UnlistenFn> {
+  return getCurrentWindow().onFocusChanged(({ payload: isFocused }) => {
+    if (isFocused)
+      handler()
+  })
+}
+
+/** Writes to the app's log file (and the dev console). Never throws. */
+export function logError(message: string): void {
+  console.error(message)
+  // A failed log write has nowhere else to be reported; the console line above remains.
+  logErrorToFile(message).catch(() => {})
+}

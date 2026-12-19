@@ -1,0 +1,74 @@
+use serde::{Serialize, Serializer};
+
+/// The one error type of the app. Each `#[from]` generates an `impl From<…> for AppError`,
+/// which is what lets `?` convert e.g. a `rusqlite::Error` into `AppError::Db` automatically.
+#[derive(Debug, thiserror::Error)]
+pub enum AppError {
+    #[error("database error: {0}")]
+    Db(#[from] rusqlite::Error),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// An I/O error on a known file or directory — the message names it.
+    #[error("cannot access {}: {source}", path.display())]
+    File {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
+
+    /// `settings.json` exists but is not valid (D8): the app refuses to start rather than
+    /// silently running with defaults (which could e.g. switch `dbPath` to an empty database).
+    #[error("invalid settings file {}: {reason}", path.display())]
+    InvalidSettings {
+        path: std::path::PathBuf,
+        reason: String,
+    },
+
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("CSV error: {0}")]
+    Csv(#[from] csv::Error),
+
+    /// Patterns use the Rust `regex` syntax, which — unlike many regex engines — has no
+    /// lookaround and no backreferences, so a pattern that works elsewhere can be rejected here.
+    #[error("invalid file name regex (lookaround and backreferences are not supported): {0}")]
+    Regex(#[from] regex::Error),
+
+    /// A CSV row that parsed but holds a value we cannot use (bad date, negative count…).
+    #[error("CSV import, row {row}: {message}")]
+    CsvValue { row: u64, message: String },
+
+    #[error("schema migration failed: {0}")]
+    Migration(#[from] rusqlite_migration::Error),
+
+    /// The database of VLC Tracker (the old version, EF Core) or a dev database from F1. The app
+    /// does not read those (D6).
+    #[error(
+        "the database is in the old VLC Tracker format, which Vidzi does not read; point `dbPath` in settings.json at another file"
+    )]
+    LegacySchema,
+
+    /// Building the HTTP client for VLC failed.
+    #[error("HTTP client error: {0}")]
+    Http(#[from] reqwest::Error),
+
+    /// Resolving the app's directories (`app.path()`) failed.
+    #[error("Tauri error: {0}")]
+    Tauri(#[from] tauri::Error),
+
+    /// A debug build started with the release identifier (D7 safety net).
+    #[error(
+        "debug build without the dev config (identifier \"{0}\") — run it with `pnpm tauri:dev`, which uses its own data directories"
+    )]
+    DevConfigMissing(String),
+}
+
+/// Tauri commands (F3) return `Result<T, AppError>`; Tauri needs the error to be `Serialize`
+/// to send it to the frontend. We send just the message text.
+impl Serialize for AppError {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}

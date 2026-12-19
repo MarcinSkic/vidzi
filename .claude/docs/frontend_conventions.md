@@ -1,0 +1,140 @@
+# Frontend Conventions — Vue / TypeScript (`src/`)
+
+Conventions for Vidzi's frontend, and the calibration `vue-code-reviewer` judges changes
+by. Adapted from the `harmonify-frontend` conventions the user already works with (D3 in
+[the migration plan](<../.plans/Tauri — plan migracji.md>)).
+
+Where this file and the tree disagree, the tree wins — fix this file.
+
+## Automated checks — run them, do not eyeball them
+
+From the repo root:
+
+```bash
+pnpm lint          # eslint . — pnpm lint:fix to apply fixes
+pnpm type-check    # vue-tsc
+pnpm vitest run    # unit tests, single run (= pnpm test:unit); add a path to scope it
+```
+
+Scope the linter to a subtree with `pnpm exec eslint src/pages/main`. The config is
+`@antfu/eslint-config` (TypeScript + Vue): it already enforces formatting, quote style and import
+ordering. Never format by hand, and never file a review finding the linter would have caught.
+
+## Layout
+
+| Location | Holds |
+|---|---|
+| `src/types/` | **Zod schemas of the Rust contract** — status, scrobble, grouped-by-file, total time, filters |
+| `src/services/tauri.ts` | **the only module calling `invoke` / `listen`** from `@tauri-apps/api` |
+| `src/stores/` | Pinia stores — `status` (event-driven), `stats` (filters + data) |
+| `src/lib/` | pure utilities reused across the app — `cn()`, time formatting, filter → UTC, TanStack sorting → `sort` |
+| `src/composables/` | reactive logic reused by stores/components — `useLiveRefresh` (refetch on `scrobbles-changed` while visible) |
+| `src/components/ui/` | shadcn-vue primitives — **generated** |
+| `src/pages/main/` | the main window: `MainPage`, `StatusCard`, `FiltersForm` + `DateField`, `TotalTime`, `CsvImportButton`, generic `DataTable` + `SortableHeader`, `columns.ts` (History / Files column definitions) |
+
+There is one window, so there are no feature slices yet. When a second window or a stats area
+appears, give it its own folder under `src/pages/`; code used by several pages is promoted to
+`src/components/`, `src/composables/` or `src/lib/` — not imported across page folders.
+
+## The Rust contract — Tauri commands and events (D4)
+
+- Components and stores never import from `@tauri-apps/api` directly. They call functions in
+  `src/services/tauri.ts`, which wrap `invoke` (commands) and `listen` (events).
+- Every value coming back from Rust is **parsed with its Zod schema** in the service before it
+  reaches a store or a component — never cast with `as`. A Tauri command returns `unknown` as far
+  as the frontend is concerned.
+- Rust serializes with `#[serde(rename_all = "camelCase")]`, so schema field names are camelCase.
+  A Rust `Option<T>` serializes as `null` → `.nullable()`; a field skipped with
+  `skip_serializing_if` is absent → `.optional()`. Rust dates arrive as strings — parse them
+  explicitly, do not assume a `Date`.
+- A change to a Rust command or serde type and the matching schema in `src/types/` happen in the
+  same change.
+- `listen` returns an unlisten function; the store or component that subscribes calls it on
+  dispose (`onScopeDispose` / `onUnmounted`).
+- Command errors arrive as a rejected promise carrying `AppError`'s message string; the service
+  lets them propagate, and the caller surfaces them (see *Error handling*).
+
+## Types — schema first
+
+- Pattern: `export const fooSchema = z.object({...})` then
+  `export type Foo = z.infer<typeof fooSchema>`. Never write a TS type that parallels a schema.
+- Schemas compose with `.extend()`, `.pick()`, `.extract()` rather than being copied.
+- A plain `interface` is fine for an internal shape that never crosses a runtime boundary (props,
+  local view state). Anything that comes from Rust, a file, or storage has a schema.
+- `any`, unchecked non-null `!` on values that can genuinely be null, `@ts-ignore` without a reason
+  — not allowed.
+
+## Vue
+
+- `<script setup lang="ts">` throughout; type-only macros: `defineProps<{...}>()`,
+  `defineEmits<{...}>()`, `defineModel<T>()`. Two-way binding uses `defineModel`.
+- `computed` instead of a `ref` kept in sync by hand; template logic that needs a comment belongs
+  in a computed.
+- No destructuring of reactive state, no mutated props, `key` on every `v-for`.
+- Listeners, intervals, observers and Tauri event subscriptions are cleaned up.
+
+## Pinia
+
+- **Setup style** (`defineStore('name', () => {...})`) for every store.
+- Stores hold app state and call services; components read stores and do not call services that
+  touch Rust themselves, except for one-off user actions that the store does not model.
+- A store that loads data exposes `isLoading` / `loadError` and the view renders loading, error
+  and empty states from them.
+
+## UI — shadcn-vue
+
+- Primitives in `src/components/ui/` are added with `pnpm dlx shadcn-vue@latest add <component>`,
+  not hand-written; they follow shadcn's conventions, not this file's.
+- Built on `reka-ui`, styled with Tailwind + `class-variance-authority`; `cn()` from `src/lib/`
+  merges classes.
+- After `shadcn-vue add`, replace `lucide-vue-next` imports in the generated files with `@lucide/vue`:
+  the CLI (style `default`) still generates the deprecated package while installing `@lucide/vue`.
+  `pnpm lint:fix` also formats `src/components/ui/` — that is expected, not a hand modification.
+- Use an existing primitive before hand-rolling one.
+
+### ScrollArea
+
+`ScrollArea` scrolls only when its root has a bounded height:
+
+- parent with a `max-height` (e.g. a dialog): `class="flex max-h-full flex-col justify-start"`;
+- parent sized by a flex chain (full-window layout): `class="min-h-0 flex-1"` — and every flex
+  ancestor without an explicit height needs `min-h-0` too (default `min-height: auto` stops the
+  item from shrinking);
+- grid parent: use `minmax(0,1fr)` instead of `1fr` for the track **and** `min-h-0` on the grid
+  item;
+- padding goes on an element inside the slot — the root has `overflow-hidden` and clips it.
+
+## Error handling and feedback
+
+- A **user-initiated** action that can fail (CSV import, refreshing stats with a bad regex filter)
+  surfaces the failure with `toast.error(...)` (`vue-sonner` via shadcn-vue's Sonner). A silent `catch`, or one that only
+  logs, is not acceptable for user-initiated work.
+- Background failures (an event payload failing to parse) may only log — a toast every second
+  would be noise.
+
+## Where extracted code goes
+
+| Extract to | When |
+|---|---|
+| a co-located `*.ts` next to the component | pure helpers for that one component |
+| `src/lib/` | pure utilities reused across components (formatting, `cn`) |
+| `src/composables/` | reactive logic reused across components |
+| `src/services/tauri.ts` | anything talking to Rust |
+| a subcomponent | a self-contained template chunk with its own state |
+
+Size: measure the `<script setup>` block, not the file. Past ~100 lines of script, look for an
+extraction — a trigger to investigate, not a rule. A long template of straight-line markup is fine.
+
+## Naming, magic values, comments
+
+- Names say *what*, not *how*. Avoid `data`, `handle`, `tmp`, `doStuff`; booleans are
+  `is*` / `has*` / `should*`.
+- Repeated literals go into a named constant; a one-off value with a comment explaining it is fine.
+- Comments explain *why*. No comments restating the code, no commented-out code, no docblocks on
+  self-evident functions.
+
+## Review exclusions
+
+- `src/components/ui/` (generated) — flag only if hand-modified in the diff under review.
+- `dist/`, `node_modules/`, `pnpm-lock.yaml`, `.claude/`.
+- `src-tauri/` — `rust-code-reviewer`'s scope.

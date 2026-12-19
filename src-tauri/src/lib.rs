@@ -1,0 +1,276 @@
+mod commands;
+pub mod db;
+pub mod error;
+pub mod paths;
+pub mod scrobbler;
+pub mod settings;
+pub mod status;
+pub mod time;
+mod tray;
+pub mod vlc;
+
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use tauri::plugin::TauriPlugin;
+use tauri::{
+    App, AppHandle, ExitRequestApi, Manager, RunEvent, Runtime, WebviewWindowBuilder, WindowEvent,
+};
+use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
+
+use crate::paths::AppDirs;
+use crate::scrobbler::service::ScrobblerHandle;
+use crate::settings::{LogLevel, Settings};
+use crate::status::StatusState;
+
+/// Label of the only window, as declared in `tauri.conf.json` (`app.windows`). The window has
+/// `"create": false` there: `init` builds it last, after the D7 safety net and the app state.
+const MAIN_WINDOW_LABEL: &str = "main";
+
+/// Log files: `app_log_dir()\vidzi.log`, rotated at ~1 MB, 5 old files kept (D9).
+const LOG_FILE_NAME: &str = "vidzi";
+const LOG_MAX_FILE_SIZE: u128 = 1_000_000;
+const LOG_FILES_KEPT: usize = 5;
+
+/// How long closing the app waits for the scrobbler's final flush (B2a).
+const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        // Must be registered first: a second launch has to hand over to the running
+        // instance and exit before any other plugin starts work (e.g. a second VLC poller).
+        // The closure gets the handle of the *first* instance; args and cwd of the second
+        // one are not needed yet, hence `_`.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }))
+        // The native file picker for the CSV import; the window calls it through the JS API.
+        .plugin(tauri_plugin_dialog::init())
+        // What the window may `invoke` (see `commands.rs`).
+        .invoke_handler(tauri::generate_handler![
+            commands::get_status,
+            commands::get_scrobbles,
+            commands::get_scrobbles_by_file,
+            commands::get_total_time,
+            commands::import_csv,
+            commands::open_data_dir,
+            commands::open_log_dir,
+        ])
+        // `setup` runs once, after the plugins above, when the event loop starts.
+        // Tauri turns an `Err` returned from here into a panic, so instead we report the
+        // error and ask the app to exit with code 1.
+        .setup(|app| {
+            if let Err(error) = init(app) {
+                report_startup_failure(app, &error.to_string());
+                app.handle().exit(1);
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // X hides the window to the tray instead of closing it; the app keeps running.
+            // `app.exit(0)` from the tray menu does not go through `CloseRequested`,
+            // so this does not block quitting; it goes through `on_exit_requested` below.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .build(tauri::generate_context!())
+        // The only place we let the app panic: if the Tauri runtime itself cannot
+        // start, there is nothing to fall back to.
+        .expect("error while building tauri application")
+        // Called on the main thread for app-level events; nothing here may block it.
+        .run(|app, event| match event {
+            RunEvent::ExitRequested { code, api, .. } => on_exit_requested(app, code, &api),
+            RunEvent::Exit => {
+                // At a Windows logoff/shutdown this comes without `ExitRequested` before it,
+                // and the process ends right after, so the line is flushed by hand. Source:
+                // tao 0.38 `platform_impl/windows/event_loop.rs` — `WM_QUERYENDSESSION` is not
+                // handled, `WM_ENDSESSION` calls `loop_destroyed()` (→ `RunEvent::Exit`) and
+                // then `std::process::exit(0)`. To be confirmed by the manual logoff test.
+                log::info!("Exit");
+                log::logger().flush();
+            }
+            _ => {}
+        });
+}
+
+/// B2(a): before the app exits, let the scrobbler store the watched time of the current
+/// scrobble. The exit is put on hold, the task is told to stop, and once it reports back (or
+/// after `EXIT_FLUSH_TIMEOUT`) we exit again with the original code. That second
+/// `ExitRequested` passes straight through, because `stop()` hands out the receiver only once.
+/// Not reached at a Windows logoff according to the tao 0.38 sources (see the `RunEvent::Exit`
+/// arm; to be confirmed by the manual logoff test) — B2(b) covers that case.
+fn on_exit_requested(app: &AppHandle, code: Option<i32>, api: &ExitRequestApi) {
+    // `None` when `init` failed before the scrobbler started: nothing to flush.
+    let Some(scrobbler) = app.try_state::<ScrobblerHandle>() else {
+        return;
+    };
+    let Some(done) = scrobbler.stop() else {
+        return;
+    };
+    // `code` is `None` when the last window closed by itself; ours only hides, but if it
+    // happens it is a normal exit.
+    let code = code.unwrap_or(0);
+    log::info!("Exit requested (code {code}), flushing current scrobble");
+    api.prevent_exit();
+
+    // Waiting here would block the main thread, which the flush needs (status events), so
+    // the wait runs as a task. `move` gives the task its own `AppHandle` clone and `done`.
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        match tokio::time::timeout(EXIT_FLUSH_TIMEOUT, done).await {
+            // `Err` inside `Ok` = the task ended without reporting (it panicked) — also done.
+            Ok(_) => log::info!("Current scrobble flushed, exiting"),
+            Err(_) => log::warn!(
+                "Scrobbler did not stop within {} s, exiting anyway",
+                EXIT_FLUSH_TIMEOUT.as_secs()
+            ),
+        }
+        app.exit(code);
+    });
+}
+
+/// Start-up work, in order: dev check → directories → settings → logging → database →
+/// status → tray → scrobbler → window. Settings come before logging because they decide the
+/// log level. A failure before the scrobbler leaves no poller running. The window comes last:
+/// nothing (not even WebView2's cache) is created before the dev check, and every command the
+/// page can call finds its state already managed.
+fn init(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
+    // Before anything touches the disk: a debug build with the release identifier would
+    // otherwise create and use the release directories.
+    paths::check_dev_identifier(&app.config().identifier, cfg!(debug_assertions))?;
+
+    let dirs = AppDirs::resolve(app.handle())?;
+    // Managed right away so `report_startup_failure` can find the log directory.
+    app.manage(dirs.clone());
+    let loaded = match settings::load(&dirs.settings_file()) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            // The log level comes from the settings we could not read, so start logging at
+            // the default level: the refusal then reaches the log file as well.
+            app.handle()
+                .plugin(log_plugin(Settings::default().log_level))?;
+            return Err(error.into());
+        }
+    };
+
+    app.handle().plugin(log_plugin(loaded.settings.log_level))?;
+    log::info!(
+        "Settings: {}; logs: {}",
+        dirs.settings_file().display(),
+        dirs.logs.display()
+    );
+    for warning in &loaded.warnings {
+        log::warn!("{warning}");
+    }
+
+    let db_path = db::db_path(&loaded.settings, &dirs.default_db_file());
+    let conn = db::open(&db_path)
+        .map_err(|error| format!("cannot open database {}: {error}", db_path.display()))?;
+    log::info!("Database: {}", db_path.display());
+
+    // `manage` hands the value over to Tauri (it moves in); commands get it back later
+    // through `State<…>`. `Mutex` because commands may run on several threads at once.
+    app.manage(Mutex::new(conn));
+
+    let status = StatusState::new(loaded.warnings.clone());
+    app.manage(status.clone());
+    // The product name (not hard-coded): "Vidzi (dev)" in dev, and the name may change.
+    let tooltip = tray::tooltip_text(&app.package_info().name, &status.snapshot());
+    tray::create(app, &tooltip)?;
+    let scrobbler = scrobbler::service::start(app.handle(), &loaded.settings, status)?;
+    app.manage(scrobbler);
+    app.manage(loaded);
+
+    remove_stale_startup_errors(&dirs.logs, &std::env::temp_dir());
+    create_main_window(app)?;
+    Ok(())
+}
+
+/// Builds the (hidden) main window from its entry in `tauri.conf.json`.
+fn create_main_window(app: &App) -> Result<(), Box<dyn std::error::Error>> {
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == MAIN_WINDOW_LABEL)
+        .ok_or("missing the main window in tauri.conf.json (app.windows)")?;
+    WebviewWindowBuilder::from_config(app.handle(), config)?.build()?;
+    Ok(())
+}
+
+/// A successful start makes an earlier `startup-error.txt` misleading, so it goes — both the
+/// one in the log directory and the temp-directory fallback.
+fn remove_stale_startup_errors(logs_dir: &Path, temp_dir: &Path) {
+    for path in [
+        paths::startup_error_file(Some(logs_dir), temp_dir),
+        paths::startup_error_file(None, temp_dir),
+    ] {
+        match std::fs::remove_file(&path) {
+            Ok(()) => log::info!("Removed stale {}", path.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => log::warn!("Cannot remove {}: {error}", path.display()),
+        }
+    }
+}
+
+/// Makes a start-up failure visible: log file (if the logger is up), stderr (dev only — a
+/// release build has no console) and `startup-error.txt`, which works even before logging:
+/// in the log directory once it is known, otherwise in the temp directory.
+/// No native error dialog yet (`tauri-plugin-dialog` is there since F3, not used here).
+fn report_startup_failure(app: &App, error: &str) {
+    log::error!("Startup failed: {error}");
+    eprintln!("Vidzi: startup failed: {error}");
+
+    // `try_state` is `None` when `init` failed before `AppDirs` was managed.
+    let logs_dir = app.try_state::<AppDirs>().map(|dirs| dirs.logs.clone());
+    let path = paths::startup_error_file(logs_dir.as_deref(), &std::env::temp_dir());
+    let text = format!(
+        "{} Vidzi failed to start: {error}\n",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+    );
+    if let Err(write_error) = std::fs::write(&path, text) {
+        eprintln!("Vidzi: cannot write {}: {write_error}", path.display());
+    }
+}
+
+/// File logging in `app_log_dir()`, plus the console in debug builds.
+fn log_plugin<R: Runtime>(level: LogLevel) -> TauriPlugin<R> {
+    let level = level.to_level_filter();
+    // The HTTP client logs every poll's connection at debug, drowning our own debug output.
+    // `min`: at most `warn` for it, but never more than the user's level (`off` stays off).
+    let http_level = level.min(log::LevelFilter::Warn);
+    let mut builder = tauri_plugin_log::Builder::new()
+        .clear_targets()
+        .target(Target::new(TargetKind::LogDir {
+            file_name: Some(LOG_FILE_NAME.to_string()),
+        }))
+        .level(level)
+        .level_for("reqwest", http_level)
+        .level_for("hyper_util", http_level)
+        .max_file_size(LOG_MAX_FILE_SIZE)
+        .rotation_strategy(RotationStrategy::KeepSome(LOG_FILES_KEPT))
+        .timezone_strategy(TimezoneStrategy::UseLocal);
+    if cfg!(debug_assertions) {
+        builder = builder.target(Target::new(TargetKind::Stdout));
+    }
+    builder.build()
+}
+
+/// Shows, restores and focuses the main window (tray menu, second launch).
+/// The window is built at the end of `init`; a second launch during start-up (before that) is
+/// silently ignored — a tiny window of time, and the user can simply try again.
+pub(crate) fn show_main_window(app: &AppHandle) {
+    let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+        return;
+    };
+    // Each call can fail only if the window is being destroyed (app shutting down);
+    // there is nothing useful to do then.
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+}

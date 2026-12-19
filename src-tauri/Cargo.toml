@@ -1,0 +1,63 @@
+[package]
+name = "vidzi"
+version = "0.1.0"
+description = "Vidzi — scrobbler for VLC"
+authors = ["Marcin Skic"]
+edition = "2024"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+# The `_lib` suffix may seem redundant but it is necessary
+# to make the lib name unique and wouldn't conflict with the bin name.
+# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
+name = "vidzi_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# `~2.13` (not `2`): the Tauri CLI refuses to run when the `tauri` crate and the
+# `@tauri-apps/api` npm package differ in major.minor. pnpm only accepts releases older
+# than 7 days (pnpm-workspace.yaml), so bump this together with `@tauri-apps/api` and
+# `@tauri-apps/cli` in package.json (also pinned to ~2.13) once the next minor is allowed there.
+tauri = { version = "~2.13", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2"
+# Plugins with a JS side are pinned to one minor (`~`) like `tauri`: the npm package
+# (`@tauri-apps/plugin-log` / `-dialog`, `~2.10.0` / `~2.9.0`) must stay on the same minor.
+tauri-plugin-log = "~2.10"
+# Native "open file" dialog for the CSV import (F3). Pulls in tauri-plugin-fs.
+tauri-plugin-dialog = "~2.9"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+# bundled: compiles SQLite in, no system library needed; functions: lets us register REGEXP.
+# Bump together with rusqlite_migration, which requires a specific rusqlite minor (2.9 → ^0.43).
+rusqlite = { version = "0.43", features = ["bundled", "functions"] }
+# Schema migrations on PRAGMA user_version, each step in a transaction (D5).
+rusqlite_migration = "2.9"
+regex = "1"
+chrono = { version = "0.4", features = ["serde"] }
+csv = "1"
+uuid = { version = "1", features = ["v4"] }
+# HTTP client for VLC's status.json. Plain HTTP to localhost only, so no TLS, no HTTP/2 and
+# no system proxy (default features would compile in rustls with a C crypto library).
+reqwest = { version = "0.13", default-features = false }
+# Already pulled in by Tauri (its async runtime); listed directly for the features Tauri does
+# not enable: `time` (interval, timeout), `macros` (`tokio::select!`). `sync` = oneshot channels.
+tokio = { version = "1", features = ["time", "macros", "sync"] }
+
+[dev-dependencies]
+tempfile = "3"
+# Real time-zone rules (Europe/Warsaw) so DST tests do not depend on the machine's zone.
+chrono-tz = "0.10"
+
+# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true

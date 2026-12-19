@@ -1,0 +1,308 @@
+//! SQLite access (D5/D6): opening, the REGEXP function, schema migrations, and running work on
+//! the app's shared connection.
+//! Schema changes = a new `M::up` appended to `MIGRATION_STEPS`; existing entries are never edited.
+
+pub mod csv_import;
+pub mod filters;
+pub mod paging;
+pub mod scrobbles;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use regex::Regex;
+use rusqlite::functions::FunctionFlags;
+use rusqlite::{Connection, OpenFlags};
+use rusqlite_migration::{M, Migrations};
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::error::AppError;
+use crate::settings::Settings;
+
+/// Any error, as SQLite user functions report them.
+type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
+
+/// Every schema version, oldest first. `rusqlite_migration` stores how many have run in
+/// `PRAGMA user_version` and runs the missing ones, each in its own transaction.
+const MIGRATION_STEPS: &[M] = &[
+    // v1 — times are UTC RFC 3339 text with milliseconds and `Z` (see `crate::time`);
+    // `played_at` is NULL for imports and when `saveDate` is off.
+    M::up(
+        "CREATE TABLE scrobbles (
+            id                TEXT PRIMARY KEY NOT NULL,
+            file_name         TEXT NOT NULL,
+            title             TEXT,
+            played_at         TEXT,
+            created_at        TEXT NOT NULL,
+            video_duration    REAL,
+            scrobble_duration REAL,
+            in_repeat         INTEGER NOT NULL DEFAULT 0 CHECK (in_repeat IN (0, 1))
+        );
+        CREATE INDEX ix_scrobbles_file_name ON scrobbles (file_name);
+        CREATE INDEX ix_scrobbles_played_at ON scrobbles (played_at);",
+    ),
+];
+
+pub const MIGRATIONS: Migrations = Migrations::from_slice(MIGRATION_STEPS);
+
+/// Name of the Tauri event sent (without data) after scrobbles were written: a new scrobble,
+/// a new watched time, a CSV import. The window then reloads what it shows (F3 point 9).
+pub const SCROBBLES_CHANGED_EVENT: &str = "scrobbles-changed";
+
+/// Runs database work on a blocking thread with the app's connection (managed as
+/// `Mutex<Connection>` in `lib.rs`): rusqlite is synchronous and would otherwise stall the
+/// async runtime. `Send + 'static` on `work`: the closure moves to another thread, so it must
+/// own its data (no borrows from the caller). `&mut Connection` because a transaction
+/// (CSV import) needs it; plain queries take it as `&Connection` just as well.
+pub async fn with_db<T, F>(app: &AppHandle, work: F) -> Result<T, AppError>
+where
+    F: FnOnce(&mut Connection) -> Result<T, AppError> + Send + 'static,
+    T: Send + 'static,
+{
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Mutex<Connection>>();
+        // Poisoned = an earlier database call panicked; the connection itself is still usable.
+        let mut conn = state.lock().unwrap_or_else(PoisonError::into_inner);
+        work(&mut conn)
+    })
+    .await?
+}
+
+/// Sends [`SCROBBLES_CHANGED_EVENT`]. Failing to send only means the window shows older data
+/// until its next reload, so it is logged, not returned.
+pub fn notify_scrobbles_changed(app: &AppHandle) {
+    if let Err(error) = app.emit(SCROBBLES_CHANGED_EVENT, ()) {
+        log::warn!("Cannot emit {SCROBBLES_CHANGED_EVENT}: {error}");
+    }
+}
+
+/// Where the database lives: `dbPath` from the settings, otherwise the default file
+/// (`app_local_data_dir()\tracker.db`, see `AppDirs::default_db_file`).
+pub fn db_path(settings: &Settings, default_file: &Path) -> PathBuf {
+    match settings.db_path() {
+        Some(path) => path.to_path_buf(),
+        None => default_file.to_path_buf(),
+    }
+}
+
+/// Opens (or creates) the app database: registers `REGEXP`, refuses an old-format database
+/// and brings the schema up to date.
+pub fn open(path: &Path) -> Result<Connection, AppError> {
+    let mut conn = Connection::open(path)?;
+    register_functions(&conn)?;
+    migrate(&mut conn)?;
+    Ok(conn)
+}
+
+/// Opens an existing database without any chance of writing to it (no migration either).
+/// Used by the `dump_stats` example; an old-format file gets the same clear error as in the app.
+pub fn open_read_only(path: &Path) -> Result<Connection, AppError> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    ensure_not_legacy(&conn)?;
+    register_functions(&conn)?;
+    Ok(conn)
+}
+
+/// Refuses an old-format database, then runs the pending migrations.
+pub fn migrate(conn: &mut Connection) -> Result<(), AppError> {
+    // Must run first: the F1 schema also set `user_version = 1`, which the migrations
+    // would take for "already at v1".
+    ensure_not_legacy(conn)?;
+    MIGRATIONS.to_latest(conn)?;
+    Ok(())
+}
+
+/// The schema of VLC Tracker (the old version, EF Core) and the F1 schema both have a
+/// `Scrobbles` table with a `FileName` column; EF also leaves `__EFMigrationsHistory`. Table
+/// names in SQLite are case-insensitive, so `pragma_table_info('scrobbles')` finds `Scrobbles` too.
+fn ensure_not_legacy(conn: &Connection) -> Result<(), AppError> {
+    let legacy: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '__EFMigrationsHistory')
+             OR EXISTS (SELECT 1 FROM pragma_table_info('scrobbles') WHERE name = 'FileName')",
+        [],
+        |row| row.get(0),
+    )?;
+    if legacy {
+        Err(AppError::LegacySchema)
+    } else {
+        Ok(())
+    }
+}
+
+/// Registers the SQL function behind `file_name REGEXP ?` (SQLite has the operator, but no
+/// implementation). SQLite turns `X REGEXP Y` into `regexp(Y, X)`: pattern first, text second.
+///
+/// The compiled `Regex` is cached by SQLite itself as "auxiliary data" of the pattern argument
+/// (`get_or_create_aux`): within one statement the pattern is compiled once, not once per row.
+pub fn register_functions(conn: &Connection) -> Result<(), AppError> {
+    conn.create_scalar_function(
+        "regexp",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let regex: Arc<Regex> = ctx
+                .get_or_create_aux(0, |pattern| -> Result<Regex, BoxError> {
+                    Ok(Regex::new(pattern.as_str()?)?)
+                })?;
+            // `get` turns the second argument into a Rust value; NULL text → NULL result.
+            let text: Option<String> = ctx.get(1)?;
+            Ok(text.map(|text| regex.is_match(&text)))
+        },
+    )?;
+    Ok(())
+}
+
+/// In-memory database with the full schema, for tests of this module and its children.
+#[cfg(test)]
+pub(crate) fn open_in_memory() -> Connection {
+    let mut conn = Connection::open_in_memory().expect("in-memory database");
+    register_functions(&conn).expect("register functions");
+    migrate(&mut conn).expect("migrate");
+    conn
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrations_are_valid() {
+        MIGRATIONS.validate().unwrap();
+    }
+
+    #[test]
+    fn fresh_database_gets_schema_v1() {
+        let conn = open_in_memory();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+
+        let columns: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_info('scrobbles') ORDER BY cid")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            columns,
+            [
+                "id",
+                "file_name",
+                "title",
+                "played_at",
+                "created_at",
+                "video_duration",
+                "scrobble_duration",
+                "in_repeat"
+            ]
+        );
+
+        let indexes: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            indexes,
+            ["ix_scrobbles_file_name", "ix_scrobbles_played_at"]
+        );
+    }
+
+    #[test]
+    fn migrating_twice_is_a_no_op() {
+        let mut conn = open_in_memory();
+        migrate(&mut conn).unwrap();
+    }
+
+    #[test]
+    fn in_repeat_accepts_only_zero_or_one() {
+        let conn = open_in_memory();
+        let result = conn.execute(
+            "INSERT INTO scrobbles (id, file_name, created_at, in_repeat) VALUES ('x', 'a', 'now', 2)",
+            [],
+        );
+        assert!(result.is_err());
+    }
+
+    /// Minimal shape of a VLC Tracker (the old version) database: the EF history table is enough
+    /// to recognise it.
+    #[test]
+    fn refuses_an_ef_database() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"CREATE TABLE "__EFMigrationsHistory" ("MigrationId" TEXT NOT NULL PRIMARY KEY, "ProductVersion" TEXT NOT NULL);
+               CREATE TABLE "Scrobbles" ("Id" TEXT NOT NULL PRIMARY KEY, "FileName" TEXT NOT NULL);"#,
+        )
+        .unwrap();
+        assert!(matches!(migrate(&mut conn), Err(AppError::LegacySchema)));
+    }
+
+    /// A dev database created by F1: EF-style table, no EF history, `user_version = 1`.
+    #[test]
+    fn refuses_the_f1_schema_and_leaves_it_alone() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"CREATE TABLE "Scrobbles" (
+                   "Id" TEXT NOT NULL CONSTRAINT "PK_Scrobbles" PRIMARY KEY, "CreatedAt" TEXT NOT NULL,
+                   "Date" TEXT NULL, "FileName" TEXT NOT NULL, "InRepeat" INTEGER NOT NULL,
+                   "ScrobbleDuration" REAL NULL, "Title" TEXT NULL, "VideoDuration" REAL NULL);
+               PRAGMA user_version = 1;"#,
+        )
+        .unwrap();
+        assert!(matches!(migrate(&mut conn), Err(AppError::LegacySchema)));
+        let tables: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 1);
+    }
+
+    #[test]
+    fn regexp_is_unanchored_and_case_sensitive() {
+        let conn = open_in_memory();
+        let matches = |pattern: &str, text: &str| -> bool {
+            conn.query_row("SELECT ?2 REGEXP ?1", (pattern, text), |row| row.get(0))
+                .unwrap()
+        };
+        assert!(matches("OP\\d", "0377. Witch Hat Atelier OP1.mkv"));
+        assert!(!matches("op\\d", "0377. Witch Hat Atelier OP1.mkv"));
+        assert!(matches("^0377", "0377. Witch Hat Atelier OP1.mkv"));
+    }
+
+    #[test]
+    fn regexp_with_invalid_pattern_is_an_error() {
+        let conn = open_in_memory();
+        let result: Result<bool, _> = conn.query_row("SELECT 'a' REGEXP '('", [], |row| row.get(0));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn db_path_prefers_settings() {
+        let default_file = Path::new(r"C:\data\tracker.db");
+        let mut settings = Settings::default();
+        assert_eq!(db_path(&settings, default_file), default_file);
+        settings.db_path = Some(PathBuf::from(r"D:\other.db"));
+        assert_eq!(db_path(&settings, default_file), Path::new(r"D:\other.db"));
+        settings.db_path = Some(PathBuf::new());
+        assert_eq!(db_path(&settings, default_file), default_file);
+    }
+
+    #[test]
+    fn read_only_connection_cannot_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        drop(open(&path).unwrap());
+
+        let conn = open_read_only(&path).unwrap();
+        let result = conn.execute("DELETE FROM scrobbles", []);
+        assert!(result.is_err());
+    }
+}

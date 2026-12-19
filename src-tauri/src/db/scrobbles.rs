@@ -1,0 +1,901 @@
+use chrono::{DateTime, Utc};
+use rusqlite::types::{Type, Value};
+use rusqlite::{Connection, Row, params, params_from_iter};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::filters::{Filters, WhereClause, build_where};
+use super::paging::{PageRequest, PageResult, Sort, SortDirection};
+use crate::error::AppError;
+use crate::time::{format_utc, parse_utc};
+
+/// One row of the `scrobbles` table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Scrobble {
+    /// UUID v4, lowercase.
+    pub id: String,
+    pub file_name: String,
+    pub title: Option<String>,
+    pub in_repeat: bool,
+    /// Length of the file in seconds.
+    pub video_duration: Option<f64>,
+    /// How long it was actually watched, in seconds.
+    pub scrobble_duration: Option<f64>,
+    /// When it was played; `None` for imports and when `saveDate` is off.
+    pub played_at: Option<DateTime<Utc>>,
+    /// When this record was created: the start of playback for a play (the row itself is written
+    /// later, once the threshold is passed), the time of the import for a CSV row.
+    pub created_at: DateTime<Utc>,
+}
+
+impl Scrobble {
+    /// A new row with a fresh id and `created_at` = now.
+    pub fn new(
+        file_name: String,
+        title: Option<String>,
+        in_repeat: bool,
+        video_duration: Option<f64>,
+        played_at: Option<DateTime<Utc>>,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            file_name,
+            title,
+            in_repeat,
+            video_duration,
+            scrobble_duration: None,
+            played_at,
+            created_at: Utc::now(),
+        }
+    }
+}
+
+/// What the UI gets for a single scrobble.
+/// Times are already formatted (RFC 3339 UTC, milliseconds, `Z`) so the JSON always has the
+/// same shape — chrono's own serde output drops the fraction when it is zero.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScrobbleModel {
+    pub id: String,
+    pub file_name: String,
+    pub title: Option<String>,
+    pub in_repeat: bool,
+    pub video_duration: Option<i64>,
+    pub scrobble_duration: Option<i64>,
+    pub played_at: Option<String>,
+    pub created_at: String,
+}
+
+/// Database row → what the UI gets. Implementing `From` gives us `ScrobbleModel::from(row)` and
+/// `row.into()` for free.
+impl From<Scrobble> for ScrobbleModel {
+    fn from(scrobble: Scrobble) -> Self {
+        Self {
+            id: scrobble.id,
+            file_name: scrobble.file_name,
+            title: scrobble.title,
+            in_repeat: scrobble.in_repeat,
+            // `as i64` truncates toward zero: the UI shows whole seconds.
+            video_duration: scrobble.video_duration.map(|seconds| seconds as i64),
+            scrobble_duration: scrobble.scrobble_duration.map(|seconds| seconds as i64),
+            played_at: scrobble.played_at.map(format_utc),
+            created_at: format_utc(scrobble.created_at),
+        }
+    }
+}
+
+/// Statistics of one file.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupedByFile {
+    pub file_name: String,
+    /// Average `video_duration`, ignoring zeros; `None` when no row has one.
+    pub duration: Option<f64>,
+    pub total_scrobble_duration: f64,
+    pub repeat_count: i64,
+    pub count: i64,
+}
+
+/// Totals over all matching scrobbles.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TotalTime {
+    pub total_video_duration: f64,
+    pub total_scrobble_duration: f64,
+}
+
+pub fn insert(conn: &Connection, scrobble: &Scrobble) -> Result<(), AppError> {
+    conn.execute(
+        "INSERT INTO scrobbles (id, file_name, title, played_at, created_at, video_duration, scrobble_duration, in_repeat)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            scrobble.id,
+            scrobble.file_name,
+            scrobble.title,
+            scrobble.played_at.map(format_utc),
+            format_utc(scrobble.created_at),
+            scrobble.video_duration,
+            scrobble.scrobble_duration,
+            scrobble.in_repeat,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn update_scrobble_duration(conn: &Connection, id: &str, seconds: f64) -> Result<(), AppError> {
+    conn.execute(
+        "UPDATE scrobbles SET scrobble_duration = ?1 WHERE id = ?2",
+        params![seconds, id],
+    )?;
+    Ok(())
+}
+
+/// Sortable columns of the history table. The serde names are the [`ScrobbleModel`] field
+/// names, so the UI can use the same id for the column and for sorting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HistoryColumn {
+    PlayedAt,
+    FileName,
+    Title,
+    VideoDuration,
+    ScrobbleDuration,
+}
+
+impl HistoryColumn {
+    /// The fixed SQL for each column — text from the UI never reaches SQL. Names compare
+    /// case-insensitively (`NOCASE` folds ASCII only), as a user expects in a table.
+    fn sql(self) -> &'static str {
+        match self {
+            HistoryColumn::PlayedAt => "played_at",
+            HistoryColumn::FileName => "file_name COLLATE NOCASE",
+            // A CSV import with a Title column stores "" for an empty cell; it sorts with NULL.
+            HistoryColumn::Title => "NULLIF(title, '') COLLATE NOCASE",
+            HistoryColumn::VideoDuration => "video_duration",
+            HistoryColumn::ScrobbleDuration => "scrobble_duration",
+        }
+    }
+}
+
+pub type HistorySort = Sort<HistoryColumn>;
+
+/// Newest first.
+pub const DEFAULT_HISTORY_SORT: HistorySort = Sort {
+    column: HistoryColumn::PlayedAt,
+    direction: SortDirection::Desc,
+};
+
+/// Sortable columns of the files table; serde names = the [`GroupedByFile`] field names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FilesColumn {
+    Count,
+    FileName,
+    Duration,
+    TotalScrobbleDuration,
+    RepeatCount,
+}
+
+impl FilesColumn {
+    /// The aliases given to the aggregates in [`GROUPED_SELECT`].
+    fn sql(self) -> &'static str {
+        match self {
+            FilesColumn::Count => "play_count",
+            FilesColumn::FileName => "file_name COLLATE NOCASE",
+            FilesColumn::Duration => "duration",
+            FilesColumn::TotalScrobbleDuration => "total_scrobble_duration",
+            FilesColumn::RepeatCount => "repeat_count",
+        }
+    }
+}
+
+pub type FilesSort = Sort<FilesColumn>;
+
+/// Most played first.
+pub const DEFAULT_FILES_SORT: FilesSort = Sort {
+    column: FilesColumn::Count,
+    direction: SortDirection::Desc,
+};
+
+/// Column list read by [`read_scrobble`].
+const SCROBBLE_SELECT: &str = "SELECT id, file_name, title, in_repeat, video_duration, scrobble_duration, played_at, created_at
+     FROM scrobbles";
+
+/// AVG skips NULLs, so `CASE … END` without ELSE leaves zero durations out of the average.
+/// The aliases are what [`FilesColumn::sql`] sorts by.
+const GROUPED_SELECT: &str = "SELECT file_name,
+            AVG(CASE WHEN video_duration <> 0 THEN video_duration END) AS duration,
+            TOTAL(COALESCE(scrobble_duration, video_duration, 0)) AS total_scrobble_duration,
+            SUM(CASE WHEN in_repeat THEN 1 ELSE 0 END) AS repeat_count,
+            COUNT(*) AS play_count
+     FROM scrobbles";
+
+/// All matching scrobbles, newest first (rows without a date last).
+pub fn list(conn: &Connection, filters: &Filters) -> Result<Vec<ScrobbleModel>, AppError> {
+    select_scrobbles(conn, &build_where(filters)?, DEFAULT_HISTORY_SORT, None)
+}
+
+/// One page of [`list`] in the chosen order, plus the number of all matching scrobbles.
+pub fn list_page(
+    conn: &Connection,
+    filters: &Filters,
+    sort: HistorySort,
+    page: PageRequest,
+) -> Result<PageResult<ScrobbleModel>, AppError> {
+    let clause = build_where(filters)?;
+    let total = count(conn, "SELECT COUNT(*) FROM scrobbles", &clause)?;
+    let items = select_scrobbles(conn, &clause, sort, Some(page))?;
+    Ok(PageResult { items, total })
+}
+
+/// Statistics per file, most played first.
+pub fn group_by_file(conn: &Connection, filters: &Filters) -> Result<Vec<GroupedByFile>, AppError> {
+    select_grouped(conn, &build_where(filters)?, DEFAULT_FILES_SORT, None)
+}
+
+/// One page of [`group_by_file`] in the chosen order, plus the number of all matching files.
+pub fn group_by_file_page(
+    conn: &Connection,
+    filters: &Filters,
+    sort: FilesSort,
+    page: PageRequest,
+) -> Result<PageResult<GroupedByFile>, AppError> {
+    let clause = build_where(filters)?;
+    // One group per distinct file name, so this is the number of rows `GROUP BY` gives.
+    let total = count(
+        conn,
+        "SELECT COUNT(DISTINCT file_name) FROM scrobbles",
+        &clause,
+    )?;
+    let items = select_grouped(conn, &clause, sort, Some(page))?;
+    Ok(PageResult { items, total })
+}
+
+fn count(conn: &Connection, select: &str, clause: &WhereClause) -> Result<i64, AppError> {
+    let sql = format!("{select}{}", clause.sql);
+    Ok(
+        conn.query_row(&sql, params_from_iter(clause.params.iter()), |row| {
+            row.get(0)
+        })?,
+    )
+}
+
+/// `ORDER BY` for a sort column and direction. Empty values (NULL) go last in both directions
+/// (SQLite puts them first for ASC), so an ascending sort does not open with imports.
+/// `tie_breaker` is unique per row, which keeps the order — and so the pages — stable when
+/// many rows share a value.
+fn order_by(column: &str, direction: SortDirection, tie_breaker: &str) -> String {
+    format!(
+        " ORDER BY {column} {} NULLS LAST, {tie_breaker}",
+        direction.sql()
+    )
+}
+
+/// `LIMIT ? OFFSET ?` for a page (nothing without one). The two values are appended to
+/// `params`: `?` are numbered by position, and these come after the `WHERE` ones.
+fn limit_sql(page: Option<PageRequest>, params: &mut Vec<Value>) -> &'static str {
+    match page {
+        Some(page) => {
+            let (limit, offset) = page.limit_offset();
+            params.push(Value::Integer(limit));
+            params.push(Value::Integer(offset));
+            " LIMIT ? OFFSET ?"
+        }
+        None => "",
+    }
+}
+
+fn select_scrobbles(
+    conn: &Connection,
+    clause: &WhereClause,
+    sort: HistorySort,
+    page: Option<PageRequest>,
+) -> Result<Vec<ScrobbleModel>, AppError> {
+    let mut params = clause.params.clone();
+    let sql = format!(
+        "{SCROBBLE_SELECT}{}{}{}",
+        clause.sql,
+        order_by(sort.column.sql(), sort.direction, "id"),
+        limit_sql(page, &mut params)
+    );
+    let mut statement = conn.prepare(&sql)?;
+    let rows = statement.query_map(params_from_iter(params.iter()), read_scrobble)?;
+
+    let mut result = Vec::new();
+    for row in rows {
+        result.push(ScrobbleModel::from(row?));
+    }
+    Ok(result)
+}
+
+fn select_grouped(
+    conn: &Connection,
+    clause: &WhereClause,
+    sort: FilesSort,
+    page: Option<PageRequest>,
+) -> Result<Vec<GroupedByFile>, AppError> {
+    let mut params = clause.params.clone();
+    // `file_name` is unique per group, so it breaks ties: the order stays the same between pages.
+    let sql = format!(
+        "{GROUPED_SELECT}{} GROUP BY file_name{}{}",
+        clause.sql,
+        order_by(sort.column.sql(), sort.direction, "file_name"),
+        limit_sql(page, &mut params)
+    );
+    let mut statement = conn.prepare(&sql)?;
+    let rows = statement.query_map(params_from_iter(params.iter()), |row| {
+        Ok(GroupedByFile {
+            file_name: row.get(0)?,
+            duration: row.get(1)?,
+            total_scrobble_duration: row.get(2)?,
+            repeat_count: row.get(3)?,
+            count: row.get(4)?,
+        })
+    })?;
+
+    let mut result = Vec::new();
+    for row in rows {
+        result.push(row?);
+    }
+    Ok(result)
+}
+
+/// Total video length and total watched time.
+pub fn total_time(conn: &Connection, filters: &Filters) -> Result<TotalTime, AppError> {
+    let clause = build_where(filters)?;
+    // TOTAL() is 0.0 for no rows (SUM would be NULL, which `f64` cannot hold).
+    let sql = format!(
+        "SELECT TOTAL(COALESCE(video_duration, 0)),
+                TOTAL(COALESCE(scrobble_duration, video_duration, 0))
+         FROM scrobbles{}",
+        clause.sql
+    );
+    let total = conn.query_row(&sql, params_from_iter(clause.params.iter()), |row| {
+        Ok(TotalTime {
+            total_video_duration: row.get(0)?,
+            total_scrobble_duration: row.get(1)?,
+        })
+    })?;
+    Ok(total)
+}
+
+/// Maps a row of `SELECT id, file_name, title, in_repeat, video_duration, scrobble_duration,
+/// played_at, created_at` to a [`Scrobble`].
+fn read_scrobble(row: &Row) -> rusqlite::Result<Scrobble> {
+    let played_at: Option<String> = row.get(6)?;
+    let created_at: String = row.get(7)?;
+    Ok(Scrobble {
+        id: row.get(0)?,
+        file_name: row.get(1)?,
+        title: row.get(2)?,
+        in_repeat: row.get(3)?,
+        video_duration: row.get(4)?,
+        scrobble_duration: row.get(5)?,
+        played_at: played_at
+            .map(|text| parse_time_column(6, &text))
+            .transpose()?,
+        created_at: parse_time_column(7, &created_at)?,
+    })
+}
+
+fn parse_time_column(index: usize, text: &str) -> rusqlite::Result<DateTime<Utc>> {
+    parse_utc(text).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(error))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::open_in_memory;
+
+    fn at(text: &str) -> DateTime<Utc> {
+        parse_utc(text).unwrap()
+    }
+
+    struct FixtureRow {
+        id: &'static str,
+        file: &'static str,
+        in_repeat: bool,
+        video: Option<f64>,
+        watched: Option<f64>,
+        played_at: Option<&'static str>,
+    }
+
+    /// A small database covering every filter case. Totals per filter are worked out in the tests.
+    fn fixture() -> Connection {
+        let conn = open_in_memory();
+        #[rustfmt::skip]
+        let rows = [
+            FixtureRow { id: "1", file: "a.mkv", in_repeat: false, video: Some(90.0), watched: Some(85.0), played_at: Some("2026-12-01T10:00:00Z") },
+            // the last half-second of the UTC day — day-boundary case for `to_date`
+            FixtureRow { id: "2", file: "a.mkv", in_repeat: true, video: Some(90.0), watched: Some(90.0), played_at: Some("2026-12-01T23:59:59.500Z") },
+            // zero video duration — left out of the average
+            FixtureRow { id: "3", file: "b.mkv", in_repeat: false, video: Some(0.0), watched: Some(30.0), played_at: Some("2026-12-02T00:00:00Z") },
+            // imported without a date
+            FixtureRow { id: "4", file: "b.mkv", in_repeat: false, video: Some(120.0), watched: None, played_at: None },
+            // watched zero seconds — excluded by `exclude_imported`, counts as 0 (not as video length)
+            FixtureRow { id: "5", file: "c OP1.mkv", in_repeat: false, video: Some(60.0), watched: Some(0.0), played_at: Some("2026-11-30T12:00:00Z") },
+            // imported with a date
+            FixtureRow { id: "6", file: "a.mkv", in_repeat: false, video: Some(90.0), watched: None, played_at: Some("2026-11-15T20:00:00Z") },
+        ];
+        for row in rows {
+            let mut scrobble = Scrobble::new(
+                row.file.to_string(),
+                Some(format!("Title {}", row.id)),
+                row.in_repeat,
+                row.video,
+                row.played_at.map(at),
+            );
+            scrobble.id = row.id.to_string();
+            scrobble.scrobble_duration = row.watched;
+            insert(&conn, &scrobble).unwrap();
+        }
+        conn
+    }
+
+    fn ids(conn: &Connection, filters: &Filters) -> Vec<String> {
+        list(conn, filters)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect()
+    }
+
+    fn totals(conn: &Connection, filters: &Filters) -> (f64, f64) {
+        let total = total_time(conn, filters).unwrap();
+        (total.total_video_duration, total.total_scrobble_duration)
+    }
+
+    fn regex(pattern: &str) -> Filters {
+        Filters {
+            file_name_regex: Some(pattern.to_string()),
+            ..Filters::default()
+        }
+    }
+
+    fn from(date: &str) -> Filters {
+        Filters {
+            from_date: Some(at(date)),
+            ..Filters::default()
+        }
+    }
+
+    fn to(date: &str) -> Filters {
+        Filters {
+            to_date: Some(at(date)),
+            ..Filters::default()
+        }
+    }
+
+    fn exclude_imported() -> Filters {
+        Filters {
+            exclude_imported: Some(true),
+            ..Filters::default()
+        }
+    }
+
+    /// Every filter alone and all of them together, against all three queries.
+    /// Expected: (ids newest first, total video, total watched).
+    #[test]
+    fn every_query_honours_every_filter() {
+        let conn = fixture();
+        let all = Filters {
+            file_name_regex: Some("mkv$".to_string()),
+            from_date: Some(at("2026-12-01T00:00:00Z")),
+            to_date: Some(at("2026-12-01T23:59:59.900Z")),
+            exclude_imported: Some(true),
+        };
+        #[rustfmt::skip]
+        let cases: Vec<(&str, Filters, Vec<&str>, f64, f64)> = vec![
+            ("none", Filters::default(), vec!["3", "2", "1", "5", "6", "4"], 450.0, 415.0),
+            ("regex", regex("^a"), vec!["2", "1", "6"], 270.0, 265.0),
+            ("regex matches inside", regex("OP\\d"), vec!["5"], 60.0, 0.0),
+            ("exclude imported", exclude_imported(), vec!["3", "2", "1"], 180.0, 205.0),
+            ("from", from("2026-12-01T12:00:00Z"), vec!["3", "2"], 90.0, 120.0),
+            ("to, whole second", to("2026-12-01T23:59:59Z"), vec!["1", "5", "6"], 240.0, 175.0),
+            ("to, with fraction", to("2026-12-01T23:59:59.500Z"), vec!["2", "1", "5", "6"], 330.0, 265.0),
+            ("from, another offset", from("2026-12-01T13:00:00+01:00"), vec!["3", "2"], 90.0, 120.0),
+            ("all together", all, vec!["2", "1"], 180.0, 175.0),
+        ];
+
+        for (name, filters, expected_ids, video, watched) in cases {
+            assert_eq!(ids(&conn, &filters), expected_ids, "list: {name}");
+            assert_eq!(
+                totals(&conn, &filters),
+                (video, watched),
+                "total_time: {name}"
+            );
+
+            let groups = group_by_file(&conn, &filters).unwrap();
+            let grouped_count: i64 = groups.iter().map(|group| group.count).sum();
+            let grouped_watched: f64 = groups
+                .iter()
+                .map(|group| group.total_scrobble_duration)
+                .sum();
+            assert_eq!(
+                grouped_count,
+                expected_ids.len() as i64,
+                "group_by_file count: {name}"
+            );
+            assert_eq!(grouped_watched, watched, "group_by_file watched: {name}");
+        }
+    }
+
+    #[test]
+    fn group_by_file_computes_average_totals_and_counts() {
+        let conn = fixture();
+        let groups = group_by_file(&conn, &Filters::default()).unwrap();
+        #[rustfmt::skip]
+        let expected = vec![
+            GroupedByFile { file_name: "a.mkv".into(), duration: Some(90.0), total_scrobble_duration: 265.0, repeat_count: 1, count: 3 },
+            // zero video duration ignored in the average; missing watched time falls back to video length
+            GroupedByFile { file_name: "b.mkv".into(), duration: Some(120.0), total_scrobble_duration: 150.0, repeat_count: 0, count: 2 },
+            GroupedByFile { file_name: "c OP1.mkv".into(), duration: Some(60.0), total_scrobble_duration: 0.0, repeat_count: 0, count: 1 },
+        ];
+        assert_eq!(groups, expected);
+    }
+
+    #[test]
+    fn average_duration_is_none_when_all_durations_are_zero_or_missing() {
+        let conn = open_in_memory();
+        insert(
+            &conn,
+            &Scrobble::new("x.mkv".into(), None, false, Some(0.0), None),
+        )
+        .unwrap();
+        insert(
+            &conn,
+            &Scrobble::new("x.mkv".into(), None, false, None, None),
+        )
+        .unwrap();
+        let groups = group_by_file(&conn, &Filters::default()).unwrap();
+        assert_eq!(groups[0].duration, None);
+        assert_eq!(groups[0].total_scrobble_duration, 0.0);
+    }
+
+    #[test]
+    fn empty_database_gives_zero_totals_and_empty_lists() {
+        let conn = open_in_memory();
+        assert_eq!(totals(&conn, &Filters::default()), (0.0, 0.0));
+        assert!(list(&conn, &Filters::default()).unwrap().is_empty());
+        assert!(
+            group_by_file(&conn, &Filters::default())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn invalid_regex_is_an_app_error() {
+        let conn = fixture();
+        assert!(matches!(list(&conn, &regex("(")), Err(AppError::Regex(_))));
+    }
+
+    #[test]
+    fn stored_format() {
+        let conn = open_in_memory();
+        let mut scrobble = Scrobble::new(
+            "0377. Witch Hat Atelier OP1.mkv".into(),
+            Some("Witch Hat Atelier".into()),
+            false,
+            Some(90.0),
+            Some(at("2026-12-01T12:15:01.1925713Z")),
+        );
+        scrobble.created_at = at("2026-12-01T12:15:01Z");
+        insert(&conn, &scrobble).unwrap();
+
+        let (id, created_at, played_at, in_repeat): (String, String, String, i64) = conn
+            .query_row(
+                "SELECT id, created_at, played_at, in_repeat FROM scrobbles",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(id.len(), 36);
+        assert_eq!(id, id.to_lowercase());
+        assert!(Uuid::parse_str(&id).is_ok());
+        assert_eq!(created_at, "2026-12-01T12:15:01.000Z");
+        assert_eq!(played_at, "2026-12-01T12:15:01.192Z");
+        assert_eq!(in_repeat, 0);
+    }
+
+    #[test]
+    fn model_has_formatted_times_and_truncated_durations() {
+        let conn = open_in_memory();
+        conn.execute_batch(
+            "INSERT INTO scrobbles VALUES ('0a1b2c3d-0000-0000-0000-000000000001', 'a.mkv', 'A',
+                '2026-12-01T12:15:01.000Z', '2026-12-01T12:16:00.000Z', 91.7, 90.9, 1);",
+        )
+        .unwrap();
+        let rows = list(&conn, &Filters::default()).unwrap();
+        assert_eq!(
+            rows,
+            vec![ScrobbleModel {
+                id: "0a1b2c3d-0000-0000-0000-000000000001".into(),
+                file_name: "a.mkv".into(),
+                title: Some("A".into()),
+                in_repeat: true,
+                // truncated, not rounded
+                video_duration: Some(91),
+                scrobble_duration: Some(90),
+                played_at: Some("2026-12-01T12:15:01.000Z".into()),
+                created_at: "2026-12-01T12:16:00.000Z".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn update_changes_only_the_duration() {
+        let conn = fixture();
+        update_scrobble_duration(&conn, "1", 42.5).unwrap();
+        let rows = list(&conn, &regex("^a")).unwrap();
+        let row = rows.iter().find(|row| row.id == "1").unwrap();
+        assert_eq!(row.scrobble_duration, Some(42));
+        assert_eq!(row.video_duration, Some(90));
+    }
+
+    #[test]
+    fn json_shape_is_camel_case() {
+        let json = serde_json::to_value(TotalTime {
+            total_video_duration: 1.0,
+            total_scrobble_duration: 2.0,
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "totalVideoDuration": 1.0, "totalScrobbleDuration": 2.0 })
+        );
+        let model = ScrobbleModel::from(Scrobble::new("a".into(), None, false, None, None));
+        let json = serde_json::to_value(model).unwrap();
+        let keys: Vec<&String> = json.as_object().unwrap().keys().collect();
+        assert_eq!(
+            keys,
+            [
+                "createdAt",
+                "fileName",
+                "id",
+                "inRepeat",
+                "playedAt",
+                "scrobbleDuration",
+                "title",
+                "videoDuration"
+            ]
+        );
+    }
+
+    /// Ties in every sort column, NULLs, and file names differing only in case.
+    /// Files: `A.mkv` (1 play, 60 s, watched 80, no repeat), `a.mkv` (1, 90, 10, 1),
+    /// `b.mkv` (2, 90, 110, 1), `c.mkv` (2, 120, 120, 0), `d.mkv` (1, none, 5, 0).
+    fn paging_fixture() -> Connection {
+        let conn = open_in_memory();
+        #[rustfmt::skip]
+        // (id, file, title, in_repeat, video, watched, played_at)
+        let rows = [
+            ("1", "b.mkv", Some("Beta"), true, Some(90.0), Some(80.0), Some("2026-12-01T10:00:00Z")),
+            ("2", "A.mkv", Some("alpha"), false, Some(60.0), Some(80.0), Some("2026-12-01T10:00:00Z")),
+            ("3", "c.mkv", None, false, None, None, None),
+            ("4", "a.mkv", Some("Alpha"), true, Some(90.0), Some(10.0), Some("2026-12-02T08:00:00Z")),
+            ("5", "b.mkv", Some("beta"), false, None, Some(30.0), Some("2026-11-30T08:00:00Z")),
+            ("6", "c.mkv", Some("Gamma"), false, Some(120.0), None, None),
+            ("7", "d.mkv", Some("Delta"), false, None, Some(5.0), Some("2026-12-03T08:00:00Z")),
+        ];
+        for (id, file, title, in_repeat, video, watched, played_at) in rows {
+            let mut scrobble = Scrobble::new(
+                file.to_string(),
+                title.map(str::to_string),
+                in_repeat,
+                video,
+                played_at.map(at),
+            );
+            scrobble.id = id.to_string();
+            scrobble.scrobble_duration = watched;
+            insert(&conn, &scrobble).unwrap();
+        }
+        conn
+    }
+
+    fn page(page_index: u32, page_size: u32) -> PageRequest {
+        PageRequest {
+            page_index,
+            page_size,
+        }
+    }
+
+    /// Reads every page of `size` rows and returns them joined, checking `total` on the way.
+    fn all_pages<T>(
+        size: u32,
+        mut read: impl FnMut(PageRequest) -> PageResult<T>,
+        expected_total: usize,
+    ) -> Vec<T> {
+        let mut result = Vec::new();
+        for index in 0.. {
+            let page = read(page(index, size));
+            assert_eq!(page.total, expected_total as i64);
+            let last = page.items.len() < size as usize;
+            result.extend(page.items);
+            if last {
+                return result;
+            }
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn history_sorts_by_every_column_with_nulls_last_and_stable_ties() {
+        use HistoryColumn::*;
+        use SortDirection::*;
+        let conn = paging_fixture();
+        #[rustfmt::skip]
+        let cases = [
+            (PlayedAt, Asc, ["5", "1", "2", "4", "7", "3", "6"]),
+            (PlayedAt, Desc, ["7", "4", "1", "2", "5", "3", "6"]),
+            // "A.mkv" and "a.mkv" are equal for NOCASE, so the id decides
+            (FileName, Asc, ["2", "4", "1", "5", "3", "6", "7"]),
+            (FileName, Desc, ["7", "3", "6", "1", "5", "2", "4"]),
+            (Title, Asc, ["2", "4", "1", "5", "7", "6", "3"]),
+            (Title, Desc, ["6", "7", "1", "5", "2", "4", "3"]),
+            (VideoDuration, Asc, ["2", "1", "4", "6", "3", "5", "7"]),
+            (VideoDuration, Desc, ["6", "1", "4", "2", "3", "5", "7"]),
+            (ScrobbleDuration, Asc, ["7", "4", "5", "1", "2", "3", "6"]),
+            (ScrobbleDuration, Desc, ["1", "2", "5", "4", "7", "3", "6"]),
+        ];
+        for (column, direction, expected) in cases {
+            let sort = Sort { column, direction };
+            // Page sizes 2 and 3 end on a partial page, 7 on a full one followed by an empty one.
+            for size in [2, 3, 7, 100] {
+                let ids: Vec<String> = all_pages(
+                    size,
+                    |page| list_page(&conn, &Filters::default(), sort, page).unwrap(),
+                    7,
+                )
+                .into_iter()
+                .map(|row| row.id)
+                .collect();
+                assert_eq!(ids, expected, "{column:?} {direction:?}, page size {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn files_sort_by_every_column_with_nulls_last_and_stable_ties() {
+        use FilesColumn::*;
+        use SortDirection::*;
+        let conn = paging_fixture();
+        #[rustfmt::skip]
+        let cases = [
+            (Count, Asc, ["A.mkv", "a.mkv", "d.mkv", "b.mkv", "c.mkv"]),
+            (Count, Desc, ["b.mkv", "c.mkv", "A.mkv", "a.mkv", "d.mkv"]),
+            (FileName, Asc, ["A.mkv", "a.mkv", "b.mkv", "c.mkv", "d.mkv"]),
+            // equal for NOCASE: the binary file_name tie-breaker stays ascending
+            (FileName, Desc, ["d.mkv", "c.mkv", "b.mkv", "A.mkv", "a.mkv"]),
+            (Duration, Asc, ["A.mkv", "a.mkv", "b.mkv", "c.mkv", "d.mkv"]),
+            (Duration, Desc, ["c.mkv", "a.mkv", "b.mkv", "A.mkv", "d.mkv"]),
+            (TotalScrobbleDuration, Asc, ["d.mkv", "a.mkv", "A.mkv", "b.mkv", "c.mkv"]),
+            (TotalScrobbleDuration, Desc, ["c.mkv", "b.mkv", "A.mkv", "a.mkv", "d.mkv"]),
+            (RepeatCount, Asc, ["A.mkv", "c.mkv", "d.mkv", "a.mkv", "b.mkv"]),
+            (RepeatCount, Desc, ["a.mkv", "b.mkv", "A.mkv", "c.mkv", "d.mkv"]),
+        ];
+        for (column, direction, expected) in cases {
+            let sort = Sort { column, direction };
+            for size in [2, 3, 5, 100] {
+                let names: Vec<String> = all_pages(
+                    size,
+                    |page| group_by_file_page(&conn, &Filters::default(), sort, page).unwrap(),
+                    5,
+                )
+                .into_iter()
+                .map(|row| row.file_name)
+                .collect();
+                assert_eq!(
+                    names, expected,
+                    "{column:?} {direction:?}, page size {size}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_title_sorts_last_like_null() {
+        let conn = open_in_memory();
+        for (id, title) in [("1", Some("")), ("2", None), ("3", Some("b"))] {
+            let mut scrobble =
+                Scrobble::new("x.mkv".into(), title.map(str::to_string), false, None, None);
+            scrobble.id = id.to_string();
+            insert(&conn, &scrobble).unwrap();
+        }
+        let sort = Sort {
+            column: HistoryColumn::Title,
+            direction: SortDirection::Asc,
+        };
+        let ids: Vec<String> = list_page(&conn, &Filters::default(), sort, page(0, 10))
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(ids, ["3", "1", "2"]);
+    }
+
+    #[test]
+    fn default_sorts_match_the_unpaginated_lists() {
+        let conn = paging_fixture();
+        let filters = Filters::default();
+        let history = list_page(&conn, &filters, DEFAULT_HISTORY_SORT, page(0, 100)).unwrap();
+        assert_eq!(history.items, list(&conn, &filters).unwrap());
+        let files = group_by_file_page(&conn, &filters, DEFAULT_FILES_SORT, page(0, 100)).unwrap();
+        assert_eq!(files.items, group_by_file(&conn, &filters).unwrap());
+    }
+
+    #[test]
+    fn page_boundaries_and_total() {
+        let conn = paging_fixture();
+        let filters = Filters::default();
+        let ids = |index, size| -> (Vec<String>, i64) {
+            let result =
+                list_page(&conn, &filters, DEFAULT_HISTORY_SORT, page(index, size)).unwrap();
+            (
+                result.items.into_iter().map(|row| row.id).collect(),
+                result.total,
+            )
+        };
+        assert_eq!(ids(0, 3), (vec!["7".into(), "4".into(), "1".into()], 7));
+        assert_eq!(ids(1, 3), (vec!["2".into(), "5".into(), "3".into()], 7));
+        // last, partial page
+        assert_eq!(ids(2, 3), (vec!["6".into()], 7));
+        // past the end: no rows, but the total is still there for the page count
+        assert_eq!(ids(3, 3), (Vec::new(), 7));
+        // page size 0 is treated as 1
+        assert_eq!(ids(1, 0), (vec!["4".into()], 7));
+    }
+
+    #[test]
+    fn total_honours_the_filters() {
+        let conn = paging_fixture();
+        let filters = Filters {
+            file_name_regex: Some("^[ab]".to_string()),
+            exclude_imported: Some(true),
+            ..Filters::default()
+        };
+        // rows 1, 4, 5 (row 2 is "A.mkv": the regex is case-sensitive)
+        let history = list_page(&conn, &filters, DEFAULT_HISTORY_SORT, page(0, 2)).unwrap();
+        assert_eq!(history.total, 3);
+        assert_eq!(history.items.len(), 2);
+        let files = group_by_file_page(&conn, &filters, DEFAULT_FILES_SORT, page(0, 1)).unwrap();
+        assert_eq!(files.total, 2);
+        assert_eq!(files.items[0].file_name, "b.mkv");
+    }
+
+    #[test]
+    fn sort_deserializes_from_camel_case_and_rejects_unknown_columns() {
+        let sort: HistorySort =
+            serde_json::from_str(r#"{"column":"scrobbleDuration","direction":"asc"}"#).unwrap();
+        assert_eq!(sort.column, HistoryColumn::ScrobbleDuration);
+        assert_eq!(sort.direction, SortDirection::Asc);
+        let sort: FilesSort =
+            serde_json::from_str(r#"{"column":"totalScrobbleDuration","direction":"desc"}"#)
+                .unwrap();
+        assert_eq!(sort.column, FilesColumn::TotalScrobbleDuration);
+        // a column of the other table, or SQL, is not a column
+        assert!(
+            serde_json::from_str::<FilesSort>(r#"{"column":"playedAt","direction":"asc"}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<HistorySort>(
+                r#"{"column":"id; DROP TABLE scrobbles","direction":"asc"}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn page_result_json_shape() {
+        let json = serde_json::to_value(PageResult {
+            items: vec![1, 2],
+            total: 7,
+        })
+        .unwrap();
+        assert_eq!(json, serde_json::json!({ "items": [1, 2], "total": 7 }));
+    }
+}
