@@ -702,14 +702,16 @@ liczby zgodne z API działającej wersji C# — metoda z F1 pkt 10.
 > **Zrobione 2026-12-18.** Test ręczny instalatora zaliczony (instalacja, scrobble, odinstalowanie
 > z danymi). **Niesprawdzone:** start po wylogowaniu i zalogowaniu — wpis `Run` powstał poprawnie;
 > sprawdzić po docelowej instalacji w F5. Świadomie zostawione: ręczna aktualizacja z „Uninstall
-> before installing” gubi autostart (obejście w `build.md`, docelowo updater — §5).
+> before installing” gubi autostart (rozwiązane 2026-12-19: o autostart pyta instalator).
 
 **Cel:** instalowalna wersja release zastępująca wersję Inno.
 
 0. **Najpierw zmiana nazwy i identyfikatora** — patrz §5 „Zmiana nazwy i identyfikatora”
    (decyzja użytkownika 2026-12-15: wsparcie dla więcej niż VLC; nazwa **Vidzi** — 2026-12-18).
 
-1. `tauri-plugin-autostart` (Windows: wpis w `HKCU\…\Run`); w parytecie autostart **włączany przy
+1. **Zmienione 2026-12-19 (decyzja użytkownika):** o autostart pyta instalator (pole na ostatniej
+   stronie, przy każdej ręcznej instalacji od nowa), aplikacja go nie rusza; plugin i `state.json`
+   usunięte. Szczegóły w `build.md`. Pierwotnie: `tauri-plugin-autostart` (Windows: wpis w `HKCU\…\Run`); w parytecie autostart **włączany przy
    pierwszym uruchomieniu** release (jak dziś robi instalator), bez przełącznika w UI (przełącznik
    = następny plan). Flaga „już włączono” w pliku stanu w katalogu danych, żeby nie nadpisywać
    późniejszego wyboru użytkownika.
@@ -798,7 +800,7 @@ W razie różnic z listą wyżej obowiązuje ta wersja.
 - `git merge --no-ff refactor/tauri` na `main`, bo zwykły merge zrobiłby fast-forward bez merge commita. Push wyśle też 3 lokalne commity z `main`, których nie ma na GitHubie. **Pytam przed merge'em i przed pushem.**
 - Gałąź usuwam dopiero po Twoim potwierdzeniu.
 - Wydanie `v1.0.0` skillem `github-release`: `CHANGELOG.md` z informacją, że Vidzi ma osobną bazę, a VLC Tracker można odinstalować (bez nieaktualnego „every play is counted twice”, także w skillu i `build.md`). **Pytam o treść, commit i publikację.**
-- Aktualizacja u Ciebie z 0.1.0 do 1.0.0: wybierz „Do not uninstall”, inaczej zniknie autostart. Potem sprawdzam wpis `Run`.
+- Aktualizacja u Ciebie z 0.1.0 do 1.0.0: instalator pyta o autostart na ostatniej stronie. Potem sprawdzam wpis `Run`.
 
 ##### Poza zakresem
 - Uwagi do UI, updater i mpv (§5 planu).
@@ -907,9 +909,8 @@ W razie różnic z listą wyżej obowiązuje ta wersja.
     i podpis jako artefakty wydania → skill `github-release` i `build.md`.
   - Do decyzji: kiedy sprawdzać (start / co jakiś czas / ręcznie z traya) i czy pytać przed
     instalacją. Przed restartem bieżący scrobble musi zostać zapisany (flush jak w B2a).
-  - Przy okazji powinno zniknąć gubienie autostartu przy aktualizacji (F4: zwykły instalator
-    najpierw odinstalowuje starą wersję i kasuje wpis `Run`, a `state.json` zostaje) — updater ma
-    uruchamiać instalator z `/UPDATE`; **sprawdzić przy wdrożeniu**.
+  - Autostart: aktualizacja ma zostawić wybór użytkownika bez pytania — updater ma uruchamiać
+    instalator pasywnie (`/P`, bez ostatniej strony) i z `/UPDATE`; **sprawdzić przy wdrożeniu**.
   - Pierwszą wersję z updaterem trzeba zainstalować ręcznie.
 - **Discord Rich Presence — „co oglądam” (po merge'u, „na kiedyś”).** Osobny plan:
   [`Discord — plan.md`](<Discord — plan.md>) (2026-12-17). Zależy od folderu/`location` (punkt

@@ -1,4 +1,3 @@
-mod autostart;
 mod commands;
 pub mod db;
 pub mod error;
@@ -186,10 +185,6 @@ fn init(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     app.manage(scrobbler);
     app.manage(loaded);
 
-    // Never in debug: the `Run` entry would start the build from `target\debug` at every logon.
-    if !cfg!(debug_assertions) {
-        autostart::init(app.handle(), &dirs.state_file());
-    }
     remove_stale_startup_errors(&dirs.logs, &std::env::temp_dir());
     create_main_window(app)?;
     Ok(())

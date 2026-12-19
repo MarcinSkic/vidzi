@@ -16,8 +16,7 @@ One process: a Tauri app with a tray icon, one window (hidden until asked for) a
 4. `db::open` — refuses an old database, runs migrations.
 5. `StatusState`, then `tray::create`.
 6. `scrobbler::service::start` — nothing polls if an earlier step failed.
-7. `autostart::init` — release builds only.
-8. Removal of stale start-up error files, then the window (`"create": false` in `tauri.conf.json`, built by `create_main_window`). It comes last, so every command finds its state.
+7. Removal of stale start-up error files, then the window (`"create": false` in `tauri.conf.json`, built by `create_main_window`). It comes last, so every command finds its state.
 
 An error from `init` goes to `report_startup_failure` (log, stderr, `startup-error.txt`) and the app exits with code 1.
 
@@ -132,12 +131,12 @@ One table, `scrobbles`, with indexes on `file_name` and `played_at`:
 
 Header `FileName,Count,Title,VideoDuration,Date`; only `FileName` is required, but without `Count` nothing is added. Each row becomes `Count` scrobbles without a watched time. `Date` is RFC 3339 with an offset, or local time / a bare date, converted to UTC in the computer's time zone. Everything is parsed first and inserted in one transaction: all or nothing.
 
-## Settings, logging, autostart — `settings.rs`, `paths.rs`, `autostart.rs`
+## Settings, logging, autostart — `settings.rs`, `paths.rs`
 
 - `settings::load` runs once. A missing file is written with defaults; an invalid one is `AppError::InvalidSettings` and the app does not start, because silent defaults could switch `dbPath` to an empty database. It is never rewritten. Unknown keys become `warnings`.
 - Log file `vidzi.log`, rotated at about 1 MB with 5 old files kept; debug builds also log to the console. With invalid settings, logging starts at the default level so that the refusal is logged. The HTTP client is limited to `warn`. Frontend errors go to the same file through `logError`.
 - `startup-error.txt` goes to the log directory, or to the temp directory as `vidzi-startup-error.txt` if the failure came before the directories were known. The next successful start removes both.
-- Autostart is enabled once, remembered in `state.json` as `autostartInitialized`. Only that file decides, never the registry: a missing `Run` entry may be the user's choice. Failures are only logged. Details in [build.md](build.md).
+- Autostart is not the app's job: the installer asks about it and writes the `Run` entry ([build.md](build.md)).
 
 ## Frontend data flow — `src/`
 
@@ -158,4 +157,4 @@ Ordinary debt with a known direction. Don't cite it as precedent. UI wishes and 
 - The progress message prints raw floats (`62.9999999999`), in the window and in the tooltip.
 - The window opens at 800×600 with no minimum size, and a long title makes the table scroll sideways (the title column is not truncated).
 - A start-up failure shows no dialog, only `startup-error.txt` and the log.
-- There is no updater, and a manual upgrade with "Uninstall before installing" loses autostart ([build.md](build.md)).
+- There is no updater.

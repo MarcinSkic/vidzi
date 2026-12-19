@@ -10,8 +10,6 @@ use crate::error::AppError;
 
 pub const SETTINGS_FILE_NAME: &str = "settings.json";
 pub const DEFAULT_DB_FILE_NAME: &str = "tracker.db";
-/// What the app itself remembers between runs (see `autostart.rs`).
-pub const STATE_FILE_NAME: &str = "state.json";
 /// Written when the app fails to start, so a release build (no console) leaves a trace.
 pub const STARTUP_ERROR_FILE_NAME: &str = "startup-error.txt";
 /// Name used in the system temp directory, where other apps' files live too.
@@ -25,7 +23,7 @@ const DEV_IDENTIFIER_SUFFIX: &str = ".dev";
 pub struct AppDirs {
     /// `%APPDATA%\<identifier>\` — settings.
     pub config: PathBuf,
-    /// `%LOCALAPPDATA%\<identifier>\` — the default database and `state.json`.
+    /// `%LOCALAPPDATA%\<identifier>\` — the default database.
     pub data: PathBuf,
     /// `%LOCALAPPDATA%\<identifier>\logs\` — log files and `startup-error.txt`.
     pub logs: PathBuf,
@@ -55,10 +53,6 @@ impl AppDirs {
 
     pub fn default_db_file(&self) -> PathBuf {
         self.data.join(DEFAULT_DB_FILE_NAME)
-    }
-
-    pub fn state_file(&self) -> PathBuf {
-        self.data.join(STATE_FILE_NAME)
     }
 }
 
@@ -104,10 +98,6 @@ mod tests {
         assert_eq!(
             dirs().default_db_file(),
             PathBuf::from(r"C:\Local\me.skic.vidzi.dev\tracker.db")
-        );
-        assert_eq!(
-            dirs().state_file(),
-            PathBuf::from(r"C:\Local\me.skic.vidzi.dev\state.json")
         );
     }
 

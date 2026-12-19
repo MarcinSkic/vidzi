@@ -68,10 +68,6 @@ Vidzi has its own database and settings and does not read the old ones. You can 
 version in Windows Settings → Apps → VlcTracker.
 ```
 
-Later releases: remind the user that choosing "Uninstall before installing" in the installer drops
-the autostart entry (build.md, "Upgrading over an older version"), and ask whether to say so in the
-notes.
-
 ## 5. Bump the version
 
 - Set `version = "{NUMERIC_VERSION}"` under `[package]` in `src-tauri/Cargo.toml` (nothing to change

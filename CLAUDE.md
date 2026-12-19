@@ -47,13 +47,13 @@ vidzi/
 │       ├── commands.rs              ← everything the window can invoke
 │       ├── status.rs, tray.rs       ← live status → event + tooltip
 │       ├── settings.rs, paths.rs    ← settings.json, data directories
-│       └── autostart.rs, error.rs, time.rs
+│       └── error.rs, time.rs
 └── .claude/                         ← Claude setup (docs, agents, skills, plans)
 ```
 
 ## Tech Stack
 
-- Rust (stable, `x86_64-pc-windows-msvc`), Tauri 2 (with its tray icon) and the single-instance, log, dialog and autostart plugins; `serde`, `rusqlite` (bundled SQLite) + `rusqlite_migration` (a version pair — bump together), `reqwest`, `tokio`, `chrono`, `thiserror`
+- Rust (stable, `x86_64-pc-windows-msvc`), Tauri 2 (with its tray icon) and the single-instance, log and dialog plugins; `serde`, `rusqlite` (bundled SQLite) + `rusqlite_migration` (a version pair — bump together), `reqwest`, `tokio`, `chrono`, `thiserror`
 - Vue 3 + TypeScript + Vite, Tailwind + shadcn-vue, TanStack Table, Pinia, Zod, ESLint `@antfu/eslint-config`, Vitest; package manager **pnpm**
 - Tauri is pinned to one minor on both sides — `tauri = "~2.x"` in `Cargo.toml`, `@tauri-apps/api` / `@tauri-apps/cli` `~2.x.0` in `package.json` — and always bumped together (the Tauri CLI refuses a major.minor mismatch). The same goes for the log and dialog plugins and their npm packages
 - Version source of truth: `src-tauri/Cargo.toml` (D10); identifier `me.skic.vidzi`, `productName` `Vidzi`, exe `vidzi.exe` (D11)
@@ -85,7 +85,7 @@ The first Rust build takes minutes; later builds are incremental. Installer deta
 
 - **Files** (`<id>` = `me.skic.vidzi`, dev `me.skic.vidzi.dev`): settings `%APPDATA%\<id>\settings.json`, database `%LOCALAPPDATA%\<id>\tracker.db` (unless `dbPath` points elsewhere), logs `%LOCALAPPDATA%\<id>\logs\vidzi.log`. A failed start also writes `startup-error.txt` to the logs directory (or `%TEMP%\vidzi-startup-error.txt` before the directories are known).
 - **`settings.json`** is created with defaults when missing and **read once at startup** — changes need a restart. Keys (camelCase): `dbPath` (optional, null), `percentageRequiredToScrobble` (0.7, range (0, 1]), `vlcPassword` ("password"), `saveDate` (true), `vlcPort` (number, 9080), `logLevel` (`off`/`error`/`warn`/`info`/`debug`/`trace`, default `warn`).
-- **Autostart:** the first run of a *release* build adds `Vidzi` to `HKCU\…\CurrentVersion\Run`, once; a debug build never does. `%LOCALAPPDATA%\<id>\state.json` (`autostartInitialized`, written by the app, not a settings file) remembers it, so a later choice of the user is never overwritten. A failure or an invalid `state.json` is only a warning in the log.
+- **Autostart** is chosen on the last page of the installer (`src-tauri/windows/installer-hooks.nsh`), which writes or deletes `Vidzi` in `HKCU\…\CurrentVersion\Run`. The app itself never touches it.
 - **VLC** must run with its HTTP interface enabled (Preferences → All → Interface → Main interfaces → Web, with a Lua HTTP password) on `vlcPort`.
 - One instance at a time: a second launch shows the window of the first. Closing the window hides it to the tray; "Quit" in the tray menu ends the app.
 

@@ -46,26 +46,27 @@ Configured in `bundle` of `src-tauri/tauri.conf.json`: NSIS only, `installMode: 
 | What | Where |
 |---|---|
 | `settings.json` | `%APPDATA%\me.skic.vidzi\` |
-| `tracker.db` (unless `dbPath` points elsewhere), `state.json`, WebView2 cache | `%LOCALAPPDATA%\me.skic.vidzi\` |
+| `tracker.db` (unless `dbPath` points elsewhere), WebView2 cache | `%LOCALAPPDATA%\me.skic.vidzi\` |
 | Logs, `startup-error.txt` | `%LOCALAPPDATA%\me.skic.vidzi\logs\` |
 
 ### Autostart
 
-Not done by the installer: the app enables it on the **first run of a release build** (`src-tauri/src/autostart.rs`, `tauri-plugin-autostart`).
+Chosen in the installer, not in the app: the checkbox "Start Vidzi with Windows" on the last page, ticked by default (`src-tauri/windows/installer-hooks.nsh`, a hook of Tauri's NSIS script).
 
-- Key `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value **`Vidzi`** (= `productName`), data = the exe path in quotes, no arguments.
-- Done once, remembered as `autostartInitialized` in `state.json`. To make the app do it again, delete `state.json`.
-- If the first run is elevated ("Run as administrator"), the plugin writes to `HKLM` instead, which the uninstaller does not clean.
+- Ticked: writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value **`Vidzi`** (= `productName`), data = the exe path in quotes, and clears an earlier "Disabled" from Task Manager. Unticked: deletes the value.
+- Every manual installation asks again, whatever the previous state was.
+- Passive and silent installs (`/P`, `/S`) have no last page and leave autostart as it is, so a first installation done that way has none.
+- Between installations it is changed in Windows Settings → Apps → Startup or in Task Manager.
+- The hook relies on Tauri's macro `NSIS_HOOK_PREFINISHPAGE` and on the position of the two checkboxes above; look at the last page after bumping Tauri.
 
 ### Uninstall
 
 - Always removes the program, the shortcuts and the `Vidzi` value from the `HKCU` `Run` key.
 - The "Delete the application data" checkbox also deletes **both** `%APPDATA%\me.skic.vidzi\` and `%LOCALAPPDATA%\me.skic.vidzi\`, including the default `tracker.db`. A database elsewhere (`dbPath`) is not touched.
-- Without the checkbox `state.json` stays, so a later installation does **not** enable autostart again.
 
 ### Upgrading over an older version
 
-The installer offers "Uninstall before installing" (preselected) or "Do not uninstall". The first one runs the uninstaller and so removes the autostart entry, and because `state.json` stays, the new version does not bring it back. **Choose "Do not uninstall"**, or run the installer with `/UPDATE`.
+The installer offers "Uninstall before installing" (preselected) or "Do not uninstall". Both keep the settings and the database, unless "Delete the application data" is ticked in the uninstaller. Either way the last page asks about autostart again.
 
 ## Moving from VLC Tracker
 
