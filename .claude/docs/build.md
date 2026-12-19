@@ -71,7 +71,7 @@ The installer offers "Uninstall before installing" (preselected) or "Do not unin
 
 Vidzi and its C# predecessor share no files: each has its own settings and its own database, so they may run side by side, each recording plays in its own. The old one can be uninstalled whenever the user likes (Windows Settings → Apps → VlcTracker).
 
-Vidzi does not read the old database. The history is converted once with `convert_ef_db` (see `CLAUDE.md`), from a copy into a new file, and `dbPath` is set to that file by hand.
+Vidzi does not read the old database and refuses to start if `dbPath` points at one. The author's history was already converted once; the converter (`src-tauri/examples/convert_ef_db.rs`) exists only in git history, last in commit `5aa6781`.
 
 ## Project Info
 

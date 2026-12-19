@@ -46,9 +46,7 @@ pub enum AppError {
     /// The database of VLC Tracker (the old version, EF Core) or a dev database from F1. The app
     /// does not read those (D6).
     #[error(
-        "the database is in the old format (C# / F1). Convert a copy of it from src-tauri/ with \
-         `cargo run --example convert_ef_db -- <EF db> <new file>` and point dbPath at the new file \
-         (a dev database from F1 can simply be deleted)"
+        "the database is in the old VLC Tracker format, which Vidzi does not read; point `dbPath` in settings.json at another file"
     )]
     LegacySchema,
 

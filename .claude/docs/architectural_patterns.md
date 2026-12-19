@@ -117,7 +117,7 @@ One table, `scrobbles`, with indexes on `file_name` and `played_at`:
 
 - **Times** are UTC RFC 3339 text with milliseconds and `Z`, written only by `time::format_utc`. The width is fixed, so text order is time order — range filters and sorting rely on it.
 - **Migrations:** `MIGRATION_STEPS`, run by `rusqlite_migration`, which counts them in `PRAGMA user_version`. Only ever append an `M::up`.
-- **Old databases are refused:** `ensure_not_legacy` recognises the EF schema of VLC Tracker and the early development (F1) schema and returns `AppError::LegacySchema`. It must run before the migrations, because the F1 schema also has `user_version = 1`. This detection is all the app knows about EF; reading it is the job of `examples/convert_ef_db.rs`.
+- **Old databases are refused:** `ensure_not_legacy` recognises the EF schema of VLC Tracker and the early development (F1) schema and returns `AppError::LegacySchema`. It must run before the migrations, because the F1 schema also has `user_version = 1`. This detection is all the app knows about EF; nothing in the repo reads that format.
 - `open_read_only` (used by `examples/dump_stats.rs`) neither writes nor migrates.
 
 ## Filters, paging and statistics — `db/filters.rs`, `db/paging.rs`

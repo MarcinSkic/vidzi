@@ -725,6 +725,13 @@ aplikacja startuje po zalogowaniu, ikona w trayu, scrobbluje do bazy z `settings
 
 ### F5 — Weryfikacja parytetu, sprzątanie, merge
 
+> **Etapy 1–3 zrobione 2026-12-19, zostaje etap 4 (merge i wydanie).** Prawdziwa historia
+> przekonwertowana do `G:\MyStuff\Vidzi\tracker.db`: 4362 wiersze, sumy równe, oryginał bez zmian.
+> Vidzi 0.1.0 zainstalowane i sprawdzone na żywo: 8 odtworzeń = 8 wierszy, tyle samo co w starej
+> wersji działającej równolegle. Konwerter usunięty, ostatnio jest w commicie `5aa6781`.
+> **Niesprawdzone:** start po wylogowaniu i zalogowaniu (wpis `Run` powstał poprawnie) —
+> użytkownik sprawdzi 2026-12-20; etap 3 zrobiony wcześniej na jego prośbę.
+
 1. ~~**Test równoległy**~~ — **pominięty decyzją użytkownika (2026-12-16):** silnik sprawdzony
    ręcznie w F2/F2.1, oryginał bazy na G: zostaje nietknięty jako kopia na powrót. Kolejność
    potwierdzona: F3 → F4 → F5 (pełny plan), **potem wdrożenie mpv** (§5 „mpv — wynik F2.5”), po
@@ -813,7 +820,7 @@ W razie różnic z listą wyżej obowiązuje ta wersja.
 ## 5. Otwarte pytania
 
 - **B5** — klucz tożsamości wybierany po analizie odpowiedzi VLC przy „Otwórz folder” (F2).
-- **Wersja pierwszego wydania Tauri** — `v1.0.0`? — przy F5.
+- ~~**Wersja pierwszego wydania Tauri**~~ — `v1.0.0` (decyzja użytkownika 2026-12-19).
 - **Zmiana nazwy i identyfikatora — przed F4 (pierwszym wydaniem Tauri).** Decyzja użytkownika
   2026-12-15: nazwa ma się zmienić, bo aplikacja ma wspierać nie tylko VLC (mpv — F2.5 i plan po
   merge'u). **Ustalone 2026-12-18: Vidzi** (*vidi* + „widzi” + *video*; bez VLC i bez „scrobble”
@@ -889,6 +896,9 @@ W razie różnic z listą wyżej obowiązuje ta wersja.
     (`app.windows` w `tauri.conf.json`), za małe na tabelę. Ustalić większy rozmiar domyślny
     i minimalny; do rozważenia zapamiętywanie rozmiaru i położenia (oficjalny
     `tauri-plugin-window-state`).
+  - **Dwuklik na ikonie w trayu otwiera okno** (2026-12-19, z testu ręcznego F5): tak działa
+    większość aplikacji. Ma robić to samo co „Show window” w menu traya (pokazać okno i dać mu
+    fokus, także gdy jest zminimalizowane); menu pod prawym przyciskiem zostaje.
 - **Automatyczne aktualizacje — po merge'u** (życzenie użytkownika 2026-12-18). Oficjalny
   `tauri-plugin-updater`, nowe wersje z GitHub Releases (`MarcinSkic/vidzi`, repo publiczne).
   - Do zrobienia: para kluczy podpisu aktualizacji (darmowa, wymagana przez plugin; to nie jest

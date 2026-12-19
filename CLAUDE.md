@@ -8,7 +8,7 @@ GitHub repo: `MarcinSkic/vidzi`. The predecessor, VLC Tracker (C#/.NET), exists 
 
 ## Hard rules
 
-- **Own schema, append-only migrations** (D6): one `scrobbles` table (snake_case, `id` = lowercase UUID, times as UTC RFC 3339 text with milliseconds and `Z`, e.g. `2026-12-01T12:15:01.192Z`, formatted only by `time::format_utc`). Schema changes = append a new `M::up` to `MIGRATION_STEPS` in `src-tauri/src/db/mod.rs` — never edit an existing one. The app refuses a database in the old EF format; that history is moved once with `convert_ef_db`, which never modifies its source.
+- **Own schema, append-only migrations** (D6): one `scrobbles` table (snake_case, `id` = lowercase UUID, times as UTC RFC 3339 text with milliseconds and `Z`, e.g. `2026-12-01T12:15:01.192Z`, formatted only by `time::format_utc`). Schema changes = append a new `M::up` to `MIGRATION_STEPS` in `src-tauri/src/db/mod.rs` — never edit an existing one. The app refuses a database in the old EF format (VLC Tracker) and never reads or converts it.
 - **Never write to the real database in development** (D7). All directories are the standard Tauri ones of the app's identifier; `pnpm tauri:dev` runs with `me.skic.vidzi.dev`, so development has its own. A debug build with the release identifier (plain `cargo run` / `target\debug\vidzi.exe`) refuses to start. Do not run the bare release exe during development either.
 - **`settings.json` belongs to the user** (D8): a typed serde struct (not `tauri-plugin-store`), camelCase keys. An invalid file (syntax, type, unknown value, out of range) makes the app refuse to start, with the file and reason in `startup-error.txt` and the log; an existing file is never rewritten. Unknown keys are only warnings.
 - **Rust ↔ Vue contract** (D4): Tauri commands (`invoke`) and events (`emit`/`listen`); serde with `rename_all = "camelCase"`; the frontend parses every response with a Zod schema. A change on one side includes the other.
@@ -38,7 +38,7 @@ vidzi/
 │   └── pages/main/                  ← the only window
 ├── src-tauri/                       ← Rust crate (lib `vidzi_lib`), run cargo from here
 │   ├── Cargo.toml, tauri.conf.json, tauri.dev.conf.json, capabilities/, icons/
-│   ├── examples/                    ← dump_stats, convert_ef_db
+│   ├── examples/                    ← dump_stats
 │   └── src/
 │       ├── main.rs → lib.rs         ← Builder, start-up order, exit, logging
 │       ├── scrobbler/               ← engine.rs (pure state machine), service.rs (loop + effects)
@@ -77,7 +77,6 @@ cargo clippy -- -D warnings         # must be warning-free
 cargo test
 cargo build
 cargo run --example dump_stats -- <db copy> [--regex R] [--from …] [--to …] [--exclude-imported]  # stats as JSON; read-only, only on DB copies
-cargo run --example convert_ef_db -- <EF db copy> <new file>   # one-time EF → own schema; source read-only, target must not exist
 ```
 
 The first Rust build takes minutes; later builds are incremental. Installer details, autostart and uninstall: see [.claude/docs/build.md](.claude/docs/build.md).

@@ -65,9 +65,8 @@ compiler would have caught; report their real output in its own section.
 - **Data (D6):** a schema change that is not a new `M::up` appended to `MIGRATION_STEPS` (editing an
   existing step is 🔴); `id` not a lowercase UUID; times not written through `time::format_utc`
   (UTC RFC 3339, fixed milliseconds, `Z`) or stored in local time; knowledge of the old EF format in the
-  app beyond `ensure_not_legacy`, which only detects and refuses it (reading it belongs to
-  `examples/convert_ef_db.rs`); `rusqlite` and `rusqlite_migration`
-  versions bumped separately.
+  app beyond `ensure_not_legacy`, which only detects and refuses it; `rusqlite` and
+  `rusqlite_migration` versions bumped separately.
 - **Isolation (D7):** directories come only from Tauri for the app's identifier
   (`app_config_dir` for settings, `app_local_data_dir` for the default DB, `app_log_dir` for logs) —
   no hand-built paths. Development is isolated by the identifier:

@@ -94,7 +94,7 @@ Before you add anything:
   at the edges (CSV import, filters and display in the UI).
 - Database (D6): a schema change = a new `M::up` appended to `MIGRATION_STEPS` in `db/mod.rs`, never
   an edit of an existing step. The app only detects and refuses the old EF format
-  (`ensure_not_legacy`); reading it belongs to `examples/convert_ef_db.rs`.
+  (`ensure_not_legacy`); never add code that reads it.
 - Cleanup: Tauri event subscriptions unlistened, DOM listeners removed, timers cleared.
 - **Rust async:** no blocking work (rusqlite, file I/O) directly on the async runtime — use
   `spawn_blocking`; never hold a `MutexGuard` across `.await`.

@@ -56,11 +56,6 @@ tempfile = "3"
 # Real time-zone rules (Europe/Warsaw) so DST tests do not depend on the machine's zone.
 chrono-tz = "0.10"
 
-# Unit tests inside this example run with `cargo test` (examples are only built by default).
-[[example]]
-name = "convert_ef_db"
-test = true
-
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]
 codegen-units = 1

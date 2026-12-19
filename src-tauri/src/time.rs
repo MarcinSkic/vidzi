@@ -34,10 +34,7 @@ pub fn local_to_utc(local: NaiveDateTime) -> (DateTime<Utc>, LocalTimeKind) {
 
 /// [`local_to_utc`] for any time zone — generic (`Tz: TimeZone`) so tests can use a fixed
 /// zone instead of whatever zone the machine is in.
-pub fn local_to_utc_in<Tz: TimeZone>(
-    tz: &Tz,
-    local: NaiveDateTime,
-) -> (DateTime<Utc>, LocalTimeKind) {
+fn local_to_utc_in<Tz: TimeZone>(tz: &Tz, local: NaiveDateTime) -> (DateTime<Utc>, LocalTimeKind) {
     match tz.from_local_datetime(&local) {
         LocalResult::Single(value) => (value.with_timezone(&Utc), LocalTimeKind::Exact),
         LocalResult::Ambiguous(earliest, _latest) => {
