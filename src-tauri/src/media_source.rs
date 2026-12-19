@@ -1,4 +1,4 @@
-//! Where a scrobble comes from: recognises a media address (VLC, mpv later, the CSV import) and
+//! Where a scrobble comes from: recognises a media address (VLC, mpv, the CSV import) and
 //! names the player. Only the beginning of the address decides. The disk is never checked: the
 //! file may be gone by now, and the file extension says nothing about the source.
 
@@ -34,11 +34,18 @@ impl SourceKind {
 #[serde(rename_all = "lowercase")]
 pub enum Player {
     Vlc,
-    /// Not scrobbled yet (#21), but the database already accepts it.
     Mpv,
 }
 
 impl Player {
+    /// The name shown to the user, unlike `as_str`, which goes to the database.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Player::Vlc => "VLC",
+            Player::Mpv => "mpv",
+        }
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             Player::Vlc => "vlc",

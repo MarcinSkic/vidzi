@@ -4,8 +4,9 @@ import { scrobbleModelSchema } from './scrobbles'
 export const statusSchema = z.object({
   message: z.string(),
   currentScrobble: scrobbleModelSchema.nullable(),
-  // Both stay null until VLC reports the length / the scrobble starts counting.
+  // Null before the first poll.
   scrobbleDuration: z.number().nullable(),
+  // Also null while the length of the file is unknown, and for a live stream, which has none.
   totalDuration: z.number().nullable(),
   currentScrobbleSaved: z.boolean(),
   warnings: z.array(z.string()),

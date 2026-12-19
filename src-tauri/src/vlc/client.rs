@@ -9,8 +9,9 @@ use reqwest::header::ACCEPT;
 use reqwest::{RequestBuilder, StatusCode};
 
 use super::location::LocationCache;
-use super::models::{VlcPoll, VlcStatus, find_uri, parse_status};
+use super::models::{find_uri, parse_status};
 use crate::error::AppError;
+use crate::player::{PlayerPoll, PlayerSnapshot};
 
 /// Limit for opening the connection. On localhost a listening VLC accepts at once, while a
 /// closed port is refused only after ~2 s on Windows (it retries the refused connection).
@@ -19,7 +20,7 @@ use crate::error::AppError;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 /// Limit for the whole request. A VLC that is connected but slow to answer (seeking, opening a
 /// file) is `TimedOut`, which keeps the current scrobble. Waiting this long does not delay
-/// closing the app: the scrobbler drops a pending poll when it is told to stop.
+/// closing the app: the scrobbler does not wait for a pending poll when it is told to stop.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Limit for `playlist.json`. Shorter, because the answer to `status.json` waits for it, and a
 /// late poll means watched time not counted.
@@ -52,27 +53,31 @@ impl VlcClient {
     }
 
     /// Asks VLC for its status once and adds the address of the file. Never fails: every outcome
-    /// is a [`VlcPoll`], and a missing address does not change it.
-    pub async fn poll(&mut self) -> VlcPoll {
+    /// is a [`PlayerPoll`], and a missing address does not change it.
+    pub async fn poll(&mut self) -> PlayerPoll {
         let mut poll = self.poll_status().await;
         match &mut poll {
-            // `status` points into `poll`, not into `self`, so `self` is free to be changed. The
-            // right side only reads `status` and is done with it before the result is stored.
-            VlcPoll::Status(status) => status.location = self.location_of(status).await,
-            VlcPoll::Unreachable | VlcPoll::NothingPlaying => self.locations.clear(),
+            // `snapshot` points into `poll`, not into `self`, so `self` is free to be changed. The
+            // right side only reads `snapshot` and is done with it before the result is stored.
+            PlayerPoll::Snapshot(snapshot) => {
+                snapshot.address = self.address_of(snapshot).await;
+            }
+            PlayerPoll::Unreachable | PlayerPoll::NothingPlaying => self.locations.clear(),
             // These say nothing about the playlist, so the address is still good.
-            VlcPoll::TimedOut | VlcPoll::Unauthorized | VlcPoll::Malformed(_) => {}
+            PlayerPoll::TimedOut
+            | PlayerPoll::Loading
+            | PlayerPoll::Unauthorized
+            | PlayerPoll::Malformed(_) => {}
         }
         poll
     }
 
-    /// The address of the file in `status`, asking VLC only if it is not known yet.
-    async fn location_of(&mut self, status: &VlcStatus) -> Option<String> {
+    /// The address of the file in `snapshot`, asking VLC only if it is not known yet.
+    async fn address_of(&mut self, snapshot: &PlayerSnapshot) -> Option<String> {
         // Without an id (VLC also writes -1 for "none") there is nothing to look for.
-        let plid = status.current_plid.filter(|plid| *plid >= 0)?;
-        let file_name = &status.information.as_ref()?.category.meta.filename;
+        let plid = snapshot.item_id.filter(|plid| *plid >= 0)?;
 
-        self.locations.switch_to(plid, file_name);
+        self.locations.switch_to(plid, &snapshot.file_name);
         if self.locations.should_fetch() {
             match self.fetch_uri(plid).await {
                 Ok(uri) => self.locations.store(uri),
@@ -108,7 +113,7 @@ impl VlcClient {
             .basic_auth("", Some(&self.password))
     }
 
-    async fn poll_status(&self) -> VlcPoll {
+    async fn poll_status(&self) -> PlayerPoll {
         let response = match self.get("status.json").send().await {
             Ok(response) => response,
             Err(error) => return classify_error(&error),
@@ -116,10 +121,10 @@ impl VlcClient {
 
         let status = response.status();
         if status == StatusCode::UNAUTHORIZED {
-            return VlcPoll::Unauthorized;
+            return PlayerPoll::Unauthorized;
         }
         if !status.is_success() {
-            return VlcPoll::Malformed(format!("VLC answered HTTP {status}"));
+            return PlayerPoll::Malformed(format!("VLC answered HTTP {status}"));
         }
 
         match response.bytes().await {
@@ -141,13 +146,13 @@ fn describe_error(error: reqwest::Error) -> String {
 /// A failed request: VLC is not there (`Unreachable`) or it is there but did not answer in time
 /// (`TimedOut`). The connect check comes first: a connect that hits `CONNECT_TIMEOUT` reports
 /// both `is_connect()` and `is_timeout()`.
-fn classify_error(error: &reqwest::Error) -> VlcPoll {
+fn classify_error(error: &reqwest::Error) -> PlayerPoll {
     if error.is_connect() {
-        VlcPoll::Unreachable
+        PlayerPoll::Unreachable
     } else if error.is_timeout() {
-        VlcPoll::TimedOut
+        PlayerPoll::TimedOut
     } else {
-        VlcPoll::Unreachable
+        PlayerPoll::Unreachable
     }
 }
 
@@ -209,8 +214,8 @@ mod tests {
         let mut locations = Vec::new();
         for _ in 0..5 {
             match tauri::async_runtime::block_on(client.poll()) {
-                VlcPoll::Status(status) => locations.push(status.location),
-                other => panic!("expected Status, got {other:?}"),
+                PlayerPoll::Snapshot(snapshot) => locations.push(snapshot.address),
+                other => panic!("expected Snapshot, got {other:?}"),
             }
         }
         let playlist_requests = received
@@ -232,11 +237,11 @@ mod tests {
     fn without_an_item_id_the_playlist_is_not_asked_for() {
         let (mut client, received) = fake_vlc(Some(PLAYLIST));
         for plid in [None, Some(-1)] {
-            let VlcPoll::Status(mut status) = parse_status(STATUS.as_bytes()) else {
-                panic!("expected Status");
+            let PlayerPoll::Snapshot(mut snapshot) = parse_status(STATUS.as_bytes()) else {
+                panic!("expected Snapshot");
             };
-            status.current_plid = plid;
-            let location = tauri::async_runtime::block_on(client.location_of(&status));
+            snapshot.item_id = plid;
+            let location = tauri::async_runtime::block_on(client.address_of(&snapshot));
             assert_eq!(location, None);
         }
         assert_eq!(received.try_iter().count(), 0);

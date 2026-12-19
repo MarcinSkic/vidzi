@@ -17,6 +17,9 @@ pub struct Settings {
     pub db_path: Option<PathBuf>,
     /// Share of the file (0–1] that must be played before it counts as a scrobble.
     pub percentage_required_to_scrobble: f64,
+    /// Minutes of a live broadcast (> 0) that must be played before it counts as a scrobble: it
+    /// has no length to take a share of.
+    pub live_minutes_required_to_scrobble: f64,
     pub vlc_password: String,
     /// Store when a file was played (`played_at`); off = `NULL`.
     pub save_date: bool,
@@ -29,6 +32,7 @@ impl Default for Settings {
         Self {
             db_path: None,
             percentage_required_to_scrobble: 0.7,
+            live_minutes_required_to_scrobble: 10.0,
             vlc_password: "password".to_string(),
             save_date: true,
             vlc_port: 9080,
@@ -150,6 +154,12 @@ fn parse(text: &str) -> Result<LoadedSettings, String> {
             "percentageRequiredToScrobble must be above 0 and at most 1, got {percentage}"
         ));
     }
+    let live_minutes = settings.live_minutes_required_to_scrobble;
+    if !(live_minutes > 0.0 && live_minutes.is_finite()) {
+        return Err(format!(
+            "liveMinutesRequiredToScrobble must be above 0, got {live_minutes}"
+        ));
+    }
     if settings.vlc_port == 0 {
         return Err("vlcPort must not be 0".to_string());
     }
@@ -171,6 +181,7 @@ mod tests {
         let loaded = parse(r#"{ "vlcPassword": "secret" }"#).unwrap();
         assert_eq!(loaded.settings.vlc_password, "secret");
         assert_eq!(loaded.settings.percentage_required_to_scrobble, 0.7);
+        assert_eq!(loaded.settings.live_minutes_required_to_scrobble, 10.0);
         assert_eq!(loaded.settings.vlc_port, 9080);
         assert_eq!(loaded.settings.log_level, LogLevel::Warn);
         assert_eq!(loaded.settings.db_path, None);
@@ -180,11 +191,13 @@ mod tests {
     #[test]
     fn reads_every_key() {
         let json = r#"{"dbPath":"D:\\data\\tracker.db","percentageRequiredToScrobble":0.5,
+            "liveMinutesRequiredToScrobble":2.5,
             "vlcPassword":"p","saveDate":false,"vlcPort":8080,"logLevel":"info"}"#;
         let loaded = parse(json).unwrap();
         let settings = loaded.settings;
         assert_eq!(settings.db_path(), Some(Path::new(r"D:\data\tracker.db")));
         assert_eq!(settings.percentage_required_to_scrobble, 0.5);
+        assert_eq!(settings.live_minutes_required_to_scrobble, 2.5);
         assert_eq!(settings.vlc_password, "p");
         assert!(!settings.save_date);
         assert_eq!(settings.vlc_port, 8080);
@@ -230,6 +243,33 @@ mod tests {
         }
         let loaded = parse(r#"{ "percentageRequiredToScrobble": 1 }"#).unwrap();
         assert_eq!(loaded.settings.percentage_required_to_scrobble, 1.0);
+        assert!(loaded.warnings.is_empty());
+    }
+
+    #[test]
+    fn live_minutes_must_be_a_number_above_zero() {
+        for value in ["0", "-1", "-0.5"] {
+            let reason = parse(&format!(
+                r#"{{ "liveMinutesRequiredToScrobble": {value} }}"#
+            ))
+            .unwrap_err();
+            assert!(
+                reason.contains("liveMinutesRequiredToScrobble"),
+                "{value}: {reason}"
+            );
+        }
+        // 1e999 is more than an f64 can hold
+        for value in [r#""10""#, "null", "1e999"] {
+            assert!(
+                parse(&format!(
+                    r#"{{ "liveMinutesRequiredToScrobble": {value} }}"#
+                ))
+                .is_err(),
+                "{value}"
+            );
+        }
+        let loaded = parse(r#"{ "liveMinutesRequiredToScrobble": 1 }"#).unwrap();
+        assert_eq!(loaded.settings.live_minutes_required_to_scrobble, 1.0);
         assert!(loaded.warnings.is_empty());
     }
 
@@ -287,6 +327,7 @@ mod tests {
             serde_json::json!({
                 "dbPath": null,
                 "percentageRequiredToScrobble": 0.7,
+                "liveMinutesRequiredToScrobble": 10.0,
                 "vlcPassword": "password",
                 "saveDate": true,
                 "vlcPort": 9080,
@@ -321,6 +362,11 @@ mod tests {
                 "at most 1",
             ),
             ("port 0", r#"{ "vlcPort": 0 }"#, "vlcPort"),
+            (
+                "no live minutes",
+                r#"{ "liveMinutesRequiredToScrobble": 0 }"#,
+                "liveMinutesRequiredToScrobble",
+            ),
         ];
         for (name, content, expected) in cases {
             let dir = tempfile::tempdir().unwrap();
@@ -355,6 +401,9 @@ mod tests {
         let loaded = load(&path).unwrap();
         assert_eq!(loaded.settings.vlc_password, "x");
         assert_eq!(loaded.settings.vlc_port, 1234);
+        // a file from before this key existed: the default, without a warning
+        assert_eq!(loaded.settings.live_minutes_required_to_scrobble, 10.0);
+        assert!(loaded.warnings.is_empty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
     }
 }

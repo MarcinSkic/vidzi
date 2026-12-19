@@ -1,32 +1,30 @@
-//! The background task: once a second poll VLC, let the engine decide, carry out its effects.
+//! The background task: takes the answers of all players from one channel, lets the [`Tracker`]
+//! decide, saves and shows the result.
 //! Writes go through the [`WriteQueue`]; this file decides when it may try (after an error only
 //! every [`SAVE_RETRY_DELAY`]).
-//! On exit it flushes the current scrobble (B2a) and reports back, so `lib.rs` can let the app
+//! On exit it flushes the current scrobbles (B2a) and reports back, so `lib.rs` can let the app
 //! close.
 
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use chrono::Utc;
 use tauri::AppHandle;
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::oneshot;
-use tokio::time::{Instant, MissedTickBehavior};
+use tokio::time::Instant;
 
-use super::engine::{Effect, Engine, EngineSettings, StatusUpdate};
+use super::engine::EngineSettings;
+use super::sources;
+use super::tracker::{Event, Tracker};
 use super::write_queue::{PendingWrite, WriteQueue};
 use crate::db::{self, with_db};
 use crate::error::AppError;
 use crate::settings::Settings;
 use crate::status::StatusState;
 use crate::vlc::client::VlcClient;
-use crate::vlc::models::VlcPoll;
-
-/// How often VLC is polled. Must stay equal to `SERVICE_FREQUENCY` in the engine, which counts
-/// each poll as that many seconds.
-const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How long the write queue rests after a failed attempt. Each attempt on a locked database can
-/// take a second (`BUSY_TIMEOUT` in `db`), which holds up polling, so not every round may try.
+/// take a second (`BUSY_TIMEOUT` in `db`), which holds up the status, so not every round may try.
 pub const SAVE_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 /// Limit of the last save when the app closes. Longer than `BUSY_TIMEOUT`, so a locked database
@@ -66,15 +64,16 @@ impl ScrobblerHandle {
     }
 }
 
-/// Starts the polling task on Tauri's async runtime.
+/// Starts the scrobbler on Tauri's async runtime.
 pub fn start(
     app: &AppHandle,
     settings: &Settings,
     status: StatusState,
 ) -> Result<ScrobblerHandle, AppError> {
-    let mut client = VlcClient::new(settings.vlc_port, settings.vlc_password.clone())?;
+    let vlc = VlcClient::new(settings.vlc_port, settings.vlc_password.clone())?;
     let engine_settings = EngineSettings {
         percentage_required_to_scrobble: settings.percentage_required_to_scrobble,
+        live_minutes_required_to_scrobble: settings.live_minutes_required_to_scrobble,
         save_date: settings.save_date,
     };
     let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -85,7 +84,8 @@ pub fn start(
     // (a cheap handle to the same app).
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        run(&app, &mut client, &engine_settings, &status, cancel_rx).await;
+        let events = sources::start(vlc);
+        run(&app, events, engine_settings, &status, cancel_rx).await;
         // Nobody listening (exit gave up waiting) is fine.
         let _ = done_tx.send(());
     });
@@ -101,7 +101,6 @@ pub fn start(
 /// What the loop remembers about saving from one round to the next.
 #[derive(Debug, Default)]
 struct SaveState {
-    queue: WriteQueue,
     /// Set after a failed save: no new attempt before this moment.
     next_attempt: Option<Instant>,
     /// The waiting writes as they were last logged, so that a database locked all night does not
@@ -111,84 +110,72 @@ struct SaveState {
 
 async fn run(
     app: &AppHandle,
-    client: &mut VlcClient,
-    settings: &EngineSettings,
+    mut events: UnboundedReceiver<Event>,
+    settings: EngineSettings,
     status: &StatusState,
     mut cancel: oneshot::Receiver<()>,
 ) {
-    let mut engine = Engine::new();
+    let mut tracker = Tracker::new(settings);
     let mut save = SaveState::default();
-    // A plain `interval` ticks at once; `interval_at` makes the first poll one second in.
-    let mut interval = tokio::time::interval_at(Instant::now() + POLL_INTERVAL, POLL_INTERVAL);
-    // After a stall (sleep, a slow poll) continue one interval later instead of firing the
-    // missed ticks in a burst — the engine counts ticks as seconds.
-    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     loop {
-        // Waits for whichever finishes first. The wait *and* the HTTP request are inside the
-        // race, so a stop request does not wait for a slow VLC; dropping an unfinished request
-        // is harmless because the engine has not seen it yet. `&mut cancel`: the receiver is
-        // borrowed, not consumed, so the next loop round can wait on it again.
+        // Waits for whichever finishes first. The players are polled by their own tasks, so a
+        // stop request does not wait for a slow one. `&mut cancel`: the receiver is borrowed,
+        // not consumed, so the next loop round can wait on it again.
         // A dropped sender (`Err`) also means "stop".
-        let poll = tokio::select! {
-            poll = next_poll(&mut interval, client) => poll,
+        let event = tokio::select! {
+            event = events.recv() => event,
             _ = &mut cancel => break,
         };
-        if let VlcPoll::Malformed(reason) = &poll {
-            log::warn!("Could not deserialize VLC status as video: {reason}");
-        }
-        let effects = engine.step(poll, Utc::now(), settings);
-        execute(app, status, &mut save, effects).await;
+        // `None` = all polling tasks are gone, so nothing can come any more.
+        let Some(event) = event else {
+            log::error!("No player is polled any more");
+            break;
+        };
+        tracker.handle(event);
+        // Saves first, then shows the status, so that the ✓ and the warning already reflect how
+        // the save went. VLC reports every second, also when it is closed, so there is always a
+        // next round that retries the waiting writes.
+        save_if_due(app, &mut tracker.queue, &mut save).await;
+        status.apply(
+            app,
+            tracker.shown(),
+            &tracker.queue,
+            tracker.mpv_untracked(),
+        );
     }
 
-    log::info!("Scrobbler stopping, flushing the current scrobble");
-    // `shutdown` gives at most a watched time, never a status, so the result is not needed.
-    enqueue(&mut save.queue, engine.shutdown());
-    save_before_exit(app, &mut save.queue).await;
+    log::info!("Scrobbler stopping, flushing the current scrobbles");
+    tracker.finish(&mut events);
+    save_before_exit(app, &mut tracker.queue).await;
     log::info!("Scrobbler stopped");
 }
 
-async fn next_poll(interval: &mut tokio::time::Interval, client: &mut VlcClient) -> VlcPoll {
-    interval.tick().await;
-    client.poll().await
-}
-
-/// Carries out the effects of one step: saves first, then shows the status, so that the ✓ and the
-/// warning already reflect how the save went. Runs every loop round, also without new writes, so
-/// it is also what retries the waiting ones.
-async fn execute(
-    app: &AppHandle,
-    status: &StatusState,
-    save: &mut SaveState,
-    effects: Vec<Effect>,
-) {
-    let updates = enqueue(&mut save.queue, effects);
-    if !save.queue.is_empty() && may_try(save.next_attempt, Instant::now()) {
-        let result = save_waiting(app, &mut save.queue).await;
-        // The clock is read again: the attempt itself may have taken a second.
-        save.next_attempt = next_attempt_after(result.is_ok(), Instant::now());
-        match result {
-            Ok(()) => save.logged.clear(),
-            Err(error) => log_waiting(save, &error),
-        }
+/// Tries to save the waiting writes, unless there are none or the last attempt failed recently.
+async fn save_if_due(app: &AppHandle, queue: &mut WriteQueue, save: &mut SaveState) {
+    if queue.is_empty() || !may_try(save.next_attempt, Instant::now()) {
+        return;
     }
-    for update in updates {
-        log::debug!("{}", update.message);
-        status.apply(app, update, &save.queue);
+    let result = save_waiting(app, queue).await;
+    // The clock is read again: the attempt itself may have taken a second.
+    save.next_attempt = next_attempt_after(result.is_ok(), Instant::now());
+    match result {
+        Ok(()) => save.logged.clear(),
+        Err(error) => log_waiting(save, queue, &error),
     }
 }
 
 /// After a failed attempt: the reason every time, the data needed to restore a scrobble by hand
 /// only when it is new. Warnings, because the writes are still going to be repeated.
-fn log_waiting(save: &mut SaveState, error: &AppError) {
+fn log_waiting(save: &mut SaveState, queue: &WriteQueue, error: &AppError) {
     log::warn!(
         "Cannot save to the database, scrobbles waiting: {}: {error}",
-        save.queue.waiting_scrobbles()
+        queue.waiting_scrobbles()
     );
-    for write in not_yet_logged(&save.queue, &save.logged) {
+    for write in not_yet_logged(queue, &save.logged) {
         log::warn!("Waiting to be saved: {}", write.describe());
     }
-    save.logged = save.queue.pending().cloned().collect();
+    save.logged = queue.pending().cloned().collect();
 }
 
 /// The waiting writes that differ from what was last logged: new ones, and those whose watched
@@ -215,19 +202,6 @@ fn next_attempt_after(all_done: bool, now: Instant) -> Option<Instant> {
     } else {
         Some(now + SAVE_RETRY_DELAY)
     }
-}
-
-/// Puts the writes of one step into the queue and returns its status updates.
-fn enqueue(queue: &mut WriteQueue, effects: Vec<Effect>) -> Vec<StatusUpdate> {
-    let mut updates = Vec::new();
-    for effect in effects {
-        match effect {
-            Effect::Insert(scrobble) => queue.push_insert(scrobble),
-            Effect::UpdateDuration { id, seconds } => queue.push_duration(id, seconds),
-            Effect::Status(update) => updates.push(update),
-        }
-    }
-    updates
 }
 
 /// One attempt to save everything in the queue; logs what was saved or given up and tells the
@@ -297,34 +271,18 @@ async fn save_before_exit(app: &AppHandle, queue: &mut WriteQueue) {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{DateTime, TimeDelta};
+    use chrono::{DateTime, TimeDelta, Utc};
 
+    use super::super::engine::Engine;
+    use super::super::tracker::enqueue;
+    use super::super::tracker::tests::playing;
     use super::*;
     use crate::db::filters::Filters;
     use crate::db::open_in_memory;
     use crate::db::scrobbles::Scrobble;
+    use crate::media_source::Player;
+    use crate::player::PlayerPoll;
     use crate::time::parse_utc;
-    use crate::vlc::models::{PlaybackState, VlcCategory, VlcInformation, VlcMeta, VlcStatus};
-
-    /// VLC playing second `second` of a 64 s file.
-    fn playing(file: &str, second: u32) -> VlcPoll {
-        VlcPoll::Status(VlcStatus {
-            position: f64::from(second) / 64.0,
-            length: 64.0,
-            repeat: false,
-            state: PlaybackState::Playing,
-            current_plid: Some(4),
-            information: Some(VlcInformation {
-                category: VlcCategory {
-                    meta: VlcMeta {
-                        filename: file.to_string(),
-                        title: None,
-                    },
-                },
-            }),
-            location: None,
-        })
-    }
 
     #[test]
     fn without_a_pause_the_queue_may_try() {
@@ -386,12 +344,13 @@ mod tests {
         let conn = open_in_memory();
         let settings = EngineSettings {
             percentage_required_to_scrobble: 0.7,
+            live_minutes_required_to_scrobble: 10.0,
             save_date: true,
         };
-        let mut engine = Engine::new();
+        let mut engine = Engine::new(Player::Vlc);
         let mut queue = WriteQueue::new();
         let mut now: DateTime<Utc> = parse_utc("2026-12-15T18:00:00Z").unwrap();
-        let mut step = |queue: &mut WriteQueue, poll: VlcPoll| {
+        let mut step = |queue: &mut WriteQueue, poll: PlayerPoll| {
             let effects = engine.step(poll, now, &settings);
             now += TimeDelta::seconds(1);
             enqueue(queue, effects);
@@ -410,7 +369,7 @@ mod tests {
 
         conn.pragma_update(None, "query_only", false).unwrap();
         // VLC is closed by now; the next round of the loop still saves both.
-        let outcome = step(&mut queue, VlcPoll::Unreachable);
+        let outcome = step(&mut queue, PlayerPoll::Unreachable);
         assert_eq!(outcome.saved.len(), 2);
         assert!(outcome.dropped.is_empty() && outcome.error.is_none());
         assert!(queue.is_empty());

@@ -13,6 +13,11 @@ use crate::scrobbler::service::SAVE_RETRY_DELAY;
 use crate::scrobbler::write_queue::WriteQueue;
 use crate::tray;
 
+/// The warning when mpv runs, but none of its windows has our script.
+const MPV_UNTRACKED_WARNING: &str = "mpv is running, but is not tracked. Copy vidzi-ipc.lua to \
+    mpv's \"scripts\" folder (portable_config\\scripts next to mpv.exe, or %APPDATA%\\mpv\\scripts) \
+    and restart mpv. A window with its own input-ipc-server setting cannot be tracked.";
+
 /// Name of the Tauri event carrying a [`Status`].
 pub const STATUS_CHANGED_EVENT: &str = "status-changed";
 
@@ -23,12 +28,13 @@ pub struct Status {
     pub current_scrobble: Option<ScrobbleModel>,
     /// `None` only before the first poll.
     pub scrobble_duration: Option<f64>,
-    /// `None` also while the length of the current file is unknown (F2.1 Q9).
+    /// `None` also while the length of the current file is unknown (F2.1 Q9), and for a live
+    /// broadcast, which has none.
     pub total_duration: Option<f64>,
     /// The current scrobble is already in the database (shown as a ✓ in the tray tooltip).
     pub current_scrobble_saved: bool,
     /// Problems the user should see: unknown keys in `settings.json` (for as long as the app
-    /// runs), and scrobbles waiting for the database (while they wait).
+    /// runs), scrobbles waiting for the database (while they wait) and an mpv without our script.
     pub warnings: Vec<String>,
 }
 
@@ -50,8 +56,8 @@ impl Status {
 #[derive(Debug)]
 struct LiveStatus {
     status: Status,
-    /// Set once; kept apart because `status.warnings` also has the warning about the queue,
-    /// which comes and goes.
+    /// Set once; kept apart because `status.warnings` also has the warnings about the queue and
+    /// mpv, which come and go.
     startup_warnings: Vec<String>,
 }
 
@@ -64,24 +70,48 @@ impl LiveStatus {
     }
 
     /// Takes over the engine's update, corrected by what the write queue knows: a scrobble whose
-    /// insert still waits is not saved, whatever the engine thinks.
-    fn apply(&mut self, update: StatusUpdate, queue: &WriteQueue) {
+    /// insert still waits is not saved, whatever the engine thinks. Without an update (no player
+    /// was polled yet) only the warnings change. Returns whether anything is different now.
+    fn apply(
+        &mut self,
+        update: Option<&StatusUpdate>,
+        queue: &WriteQueue,
+        mpv_untracked: bool,
+    ) -> bool {
+        let mut warnings = self.startup_warnings.clone();
+        // An `Option` counts as a list of zero or one item.
+        warnings.extend(queue_warning(queue.waiting_scrobbles()));
+        if mpv_untracked {
+            warnings.push(MPV_UNTRACKED_WARNING.to_string());
+        }
+
+        let status = match update {
+            Some(update) => Self::status_from(update.clone(), queue, warnings),
+            None => Status {
+                warnings,
+                ..self.status.clone()
+            },
+        };
+        if status == self.status {
+            return false;
+        }
+        self.status = status;
+        true
+    }
+
+    fn status_from(update: StatusUpdate, queue: &WriteQueue, warnings: Vec<String>) -> Status {
         let insert_waiting = match &update.current_scrobble {
             Some(scrobble) => queue.is_insert_waiting(&scrobble.id),
             None => false,
         };
-        let mut warnings = self.startup_warnings.clone();
-        // An `Option` counts as a list of zero or one item.
-        warnings.extend(queue_warning(queue.waiting_scrobbles()));
-
-        self.status = Status {
+        Status {
             message: update.message,
             current_scrobble: update.current_scrobble,
             scrobble_duration: Some(update.scrobble_duration),
             total_duration: update.total_duration,
             current_scrobble_saved: update.current_scrobble_saved && !insert_waiting,
             warnings,
-        };
+        }
     }
 }
 
@@ -115,28 +145,34 @@ impl StatusState {
         }
     }
 
-    pub fn apply(&self, app: &AppHandle, update: StatusUpdate, queue: &WriteQueue) {
-        self.change(app, |live| live.apply(update, queue));
+    /// Brings the status up to date. When it has changed, emits the new value and asks for a tray
+    /// tooltip refresh; so nothing happens at the polls of a player that is not shown. The lock
+    /// is released before both (`snapshot` is a copy), so a slow listener never holds up the
+    /// scrobbler, and the main thread can read the status for the tooltip.
+    pub fn apply(
+        &self,
+        app: &AppHandle,
+        update: Option<&StatusUpdate>,
+        queue: &WriteQueue,
+        mpv_untracked: bool,
+    ) {
+        let snapshot = {
+            let mut live = self.lock();
+            if !live.apply(update, queue, mpv_untracked) {
+                return;
+            }
+            live.status.clone()
+        }; // the `MutexGuard` is dropped here, which unlocks the mutex
+        log::debug!("{}", snapshot.message);
+        if let Err(error) = app.emit(STATUS_CHANGED_EVENT, &snapshot) {
+            log::warn!("Cannot emit {STATUS_CHANGED_EVENT}: {error}");
+        }
+        tray::refresh_tooltip(app);
     }
 
     /// A copy of the current status (`get_status`, the first tray tooltip).
     pub fn snapshot(&self) -> Status {
         self.lock().status.clone()
-    }
-
-    /// Changes the status, emits the new value and asks for a tray tooltip refresh. The lock
-    /// is released before both (`snapshot` is a copy), so a slow listener never holds up the
-    /// scrobbler, and the main thread can read the status for the tooltip.
-    fn change(&self, app: &AppHandle, edit: impl FnOnce(&mut LiveStatus)) {
-        let snapshot = {
-            let mut live = self.lock();
-            edit(&mut live);
-            live.status.clone()
-        }; // the `MutexGuard` is dropped here, which unlocks the mutex
-        if let Err(error) = app.emit(STATUS_CHANGED_EVENT, &snapshot) {
-            log::warn!("Cannot emit {STATUS_CHANGED_EVENT}: {error}");
-        }
-        tray::refresh_tooltip(app);
     }
 
     /// A mutex is "poisoned" when a thread panicked while holding it. The status is plain
@@ -173,7 +209,7 @@ mod tests {
     fn engine_updates_keep_the_warnings() {
         let warnings = vec!["first warning".to_string(), "second warning".to_string()];
         let mut live = LiveStatus::new(warnings.clone());
-        live.apply(update("VLC is paused"), &WriteQueue::new());
+        live.apply(Some(&update("VLC is paused")), &WriteQueue::new(), false);
         let status = live.status;
         assert_eq!(status.message, "VLC is paused");
         assert_eq!(status.scrobble_duration, Some(12.0));
@@ -193,7 +229,7 @@ mod tests {
 
         // The insert waits: the engine says saved, but there is no row yet.
         queue.push_insert(scrobble.clone());
-        live.apply(playing.clone(), &queue);
+        live.apply(Some(&playing), &queue, false);
         assert!(!live.status.current_scrobble_saved);
         assert_eq!(
             live.status.warnings,
@@ -205,20 +241,48 @@ mod tests {
 
         // Saved: the ✓ comes, the warning goes, the one from the settings stays.
         assert!(queue.flush(&conn).error.is_none());
-        live.apply(playing.clone(), &queue);
+        live.apply(Some(&playing), &queue, false);
         assert!(live.status.current_scrobble_saved);
         assert_eq!(live.status.warnings, ["from settings"]);
 
         // Only a watched time waits: the row exists, so the ✓ stays.
         queue.push_duration(scrobble.id, 63.0);
-        live.apply(playing.clone(), &queue);
+        live.apply(Some(&playing), &queue, false);
         assert!(live.status.current_scrobble_saved);
         assert_eq!(live.status.warnings.len(), 2);
 
         // Not saved according to the engine: no ✓, also with an empty queue.
         playing.current_scrobble_saved = false;
-        live.apply(playing, &WriteQueue::new());
+        live.apply(Some(&playing), &WriteQueue::new(), false);
         assert!(!live.status.current_scrobble_saved);
+    }
+
+    #[test]
+    fn mpv_warning_comes_and_goes() {
+        let queue = WriteQueue::new();
+        let mut live = LiveStatus::new(vec!["from settings".to_string()]);
+        // also before the first poll, when there is no update yet
+        assert!(live.apply(None, &queue, true));
+        assert_eq!(live.status.message, "Scrobbler is initializing");
+        assert_eq!(
+            live.status.warnings,
+            ["from settings", MPV_UNTRACKED_WARNING]
+        );
+        assert!(live.apply(Some(&update("VLC is disabled")), &queue, true));
+        assert_eq!(live.status.warnings.len(), 2);
+
+        assert!(live.apply(Some(&update("VLC is disabled")), &queue, false));
+        assert_eq!(live.status.warnings, ["from settings"]);
+    }
+
+    #[test]
+    fn unchanged_status_is_not_reported() {
+        let queue = WriteQueue::new();
+        let mut live = LiveStatus::new(Vec::new());
+        assert!(!live.apply(None, &queue, false));
+        assert!(live.apply(Some(&update("VLC is paused")), &queue, false));
+        assert!(!live.apply(Some(&update("VLC is paused")), &queue, false));
+        assert!(live.apply(Some(&update("VLC is stopped")), &queue, false));
     }
 
     #[test]

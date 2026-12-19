@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-Vidzi is a personal, Last.fm-style "scrobbler" for VLC on Windows: a native desktop app (Rust + Tauri 2 + Vue) with a tray icon and a statistics window. It polls VLC's built-in HTTP interface once a second, decides when a file has been watched/listened to long enough to count, and stores each such play ("scrobble") in a local SQLite database. The tray tooltip and the window show the current scrobble; the window also has the history, per-file statistics, filters and CSV import.
+Vidzi is a personal, Last.fm-style "scrobbler" for VLC and mpv on Windows: a native desktop app (Rust + Tauri 2 + Vue) with a tray icon and a statistics window. Once a second it polls VLC (its built-in HTTP interface) and every mpv window (a named pipe opened by our Lua script), decides when a file has been watched/listened to long enough to count, and stores each such play ("scrobble") in a local SQLite database. The tray tooltip and the window show the current scrobble; the window also has the history, per-file statistics, filters and CSV import.
 
 GitHub repo: `MarcinSkic/vidzi`. The predecessor, VLC Tracker (C#/.NET), exists only in git history. [`.claude/.plans/Tauri — plan migracji.md`](<.claude/.plans/Tauri — plan migracji.md>) is the decision record of the rewrite — D1–D12, B1–B6 and Q1–Q12 in code comments and docs refer to it. Future work is in GitHub issues ([.claude/docs/issues.md](.claude/docs/issues.md)).
 
@@ -36,13 +36,16 @@ vidzi/
 │   ├── lib/                         ← pure helpers: cn, time, filters, sorting, errors
 │   ├── components/ui/               ← shadcn-vue (generated)
 │   └── pages/main/                  ← the only window
+├── mpv/                             ← vidzi-ipc.lua (the user copies it to mpv), README.md
 ├── src-tauri/                       ← Rust crate (lib `vidzi_lib`), run cargo from here
 │   ├── Cargo.toml, tauri.conf.json, tauri.dev.conf.json, capabilities/, icons/
 │   ├── examples/                    ← dump_stats
 │   └── src/
 │       ├── main.rs → lib.rs         ← Builder, start-up order, exit, logging
-│       ├── scrobbler/               ← engine.rs (pure state machine), write_queue.rs (saving, retries), service.rs (loop + effects)
-│       ├── vlc/                     ← client.rs (HTTP), models.rs (status.json, playlist.json, VlcPoll), location.rs (when to ask for the file's address)
+│       ├── scrobbler/               ← sources.rs (polling tasks), tracker.rs (engine per source, what to show), engine.rs (pure state machine), write_queue.rs (saving, retries), service.rs (loop)
+│       ├── player.rs                ← PlayerPoll, PlayerSnapshot: what every player's answer becomes
+│       ├── vlc/                     ← client.rs (HTTP), models.rs (status.json, playlist.json), location.rs (when to ask for the file's address)
+│       ├── mpv/                     ← client.rs (named pipe), models.rs (properties, yt-dlp data), item.rs (memory of the current item), script_check.rs (mpv without our script)
 │       ├── db/                      ← schema + migrations, queries, filters, paging, CSV import
 │       ├── media_source.rs          ← address → location + source (file/stream/disc); Player
 │       ├── commands.rs              ← everything the window can invoke
@@ -85,23 +88,25 @@ The first Rust build takes minutes; later builds are incremental. Installer deta
 ## Runtime
 
 - **Files** (`<id>` = `me.skic.vidzi`, dev `me.skic.vidzi.dev`): settings `%APPDATA%\<id>\settings.json`, database `%LOCALAPPDATA%\<id>\tracker.db` (unless `dbPath` points elsewhere), logs `%LOCALAPPDATA%\<id>\logs\vidzi.log`. A failed start also writes `startup-error.txt` to the logs directory (or `%TEMP%\vidzi-startup-error.txt` before the directories are known).
-- **`settings.json`** is created with defaults when missing and **read once at startup** — changes need a restart. Keys (camelCase): `dbPath` (optional, null), `percentageRequiredToScrobble` (0.7, range (0, 1]), `vlcPassword` ("password"), `saveDate` (true), `vlcPort` (number, 9080), `logLevel` (`off`/`error`/`warn`/`info`/`debug`/`trace`, default `warn`).
+- **`settings.json`** is created with defaults when missing and **read once at startup** — changes need a restart. Keys (camelCase): `dbPath` (optional, null), `percentageRequiredToScrobble` (0.7, range (0, 1]), `liveMinutesRequiredToScrobble` (10, above 0; live broadcasts), `vlcPassword` ("password"), `saveDate` (true), `vlcPort` (number, 9080), `logLevel` (`off`/`error`/`warn`/`info`/`debug`/`trace`, default `warn`).
 - **Autostart** is chosen on the last page of the installer (`src-tauri/windows/installer-hooks.nsh`), which writes or deletes `Vidzi` in `HKCU\…\CurrentVersion\Run`. The app itself never touches it.
 - **VLC** must run with its HTTP interface enabled (Preferences → All → Interface → Main interfaces → Web, with a Lua HTTP password) on `vlcPort`.
+- **mpv** needs the script `mpv/vidzi-ipc.lua` in its `scripts` folder ([mpv/README.md](mpv/README.md)); the app warns when mpv runs without it. Neither the app nor the installer copies it.
 - One instance at a time: a second launch shows the window of the first. Closing the window hides it to the tray; "Quit" in the tray menu ends the app.
 
 ## Key Conventions
 
 Frontend conventions: [.claude/docs/frontend_conventions.md](.claude/docs/frontend_conventions.md). Rust side:
 
-- **The engine is pure:** `scrobbler/engine.rs` does no I/O and reads no clock; it gets a `VlcPoll` and `now`, and returns `Vec<Effect>`. `scrobbler/service.rs` carries the effects out. New scrobbling behaviour = engine change + engine test.
+- **The engine is pure:** `scrobbler/engine.rs` does no I/O and reads no clock; it gets a `PlayerPoll` and `now`, and returns `Vec<Effect>`. It knows no player: `vlc/` and `mpv/` turn their answers into `PlayerPoll`, and a bad answer is a variant of it, never a panic (which ends the release app). New scrobbling behaviour = engine change + engine test.
+- **One polling task and one `Engine` per source** (VLC, each mpv window). The tasks only send events; `Tracker` (`scrobbler/tracker.rs`) owns the engines and chooses the source to show: the one that started playing last, then the one paused last.
 - **Every statistics query goes through `build_where(&Filters)`** (`db/filters.rs`), so all of them honour the same filters. Lists shown in the window are paged and sorted by the database; sort columns are enums mapped to fixed SQL, never text from the frontend.
 - **Database work from async code goes through `db::with_db`** (a blocking thread with the one shared `Mutex<Connection>`). After writing scrobbles call `db::notify_scrobbles_changed`.
 - **The engine's scrobbles are saved only through `WriteQueue`** (`scrobbler/write_queue.rs`), which keeps failed writes and repeats them; never write them to the database directly.
 - **`Scrobble` is the table row, `ScrobbleModel` is what the UI gets** — convert with `From`, do not serialize the row.
 - **Errors:** one `AppError` (`thiserror`); commands return `Result<T, AppError>`, which reaches the frontend as its message text.
 - **Times** are `DateTime<Utc>` in Rust and `format_utc` text in the database and JSON. Local time exists only at the edges (CSV import, the window's date filters and display).
-- **Status changes go through `StatusState`**, which emits the event and refreshes the tray tooltip.
+- **Status changes go through `StatusState`**, which emits the event and refreshes the tray tooltip, only when something has changed.
 - Window permissions (`capabilities/default.json`) stay minimal; prefer a narrow Rust command over a broad plugin permission.
 
 ## Additional Documentation
