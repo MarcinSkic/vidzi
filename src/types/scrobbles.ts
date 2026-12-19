@@ -24,6 +24,12 @@ export const scrobbleModelSchema = z.object({
   scrobbleDuration: secondsSchema.nullable(),
   playedAt: utcDateTimeSchema.nullable(),
   createdAt: utcDateTimeSchema,
+  // `null` = unknown, as in all rows from before these fields existed.
+  source: z.enum(['file', 'stream', 'disc']).nullable(),
+  /** Full path or URL. */
+  location: z.string().nullable(),
+  live: z.boolean().nullable(),
+  player: z.enum(['vlc', 'mpv']).nullable(),
 })
 export type ScrobbleModel = z.infer<typeof scrobbleModelSchema>
 

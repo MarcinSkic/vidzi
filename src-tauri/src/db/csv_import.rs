@@ -6,9 +6,10 @@ use serde::Deserialize;
 
 use super::scrobbles::{Scrobble, insert};
 use crate::error::AppError;
+use crate::media_source;
 use crate::time::{local_to_utc, parse_utc};
 
-/// One CSV row: header `FileName,Count,Title,VideoDuration,Date`.
+/// One CSV row: header `FileName,Count,Title,VideoDuration,Date,Location`.
 /// A missing column is not an error, so a minimal file is enough to import: optional
 /// columns become `None`, a missing `Count` becomes 0. Only `FileName` is required.
 #[derive(Debug, Deserialize)]
@@ -23,6 +24,9 @@ struct CsvRow {
     video_duration: Option<f64>,
     #[serde(default)]
     date: Option<String>,
+    /// A path or a URL; `source` is worked out from it.
+    #[serde(default)]
+    location: Option<String>,
 }
 
 /// Imports scrobbles from CSV: each row is added `Count` times, all in one transaction
@@ -60,15 +64,21 @@ pub fn import_csv(conn: &mut Connection, input: impl Read) -> Result<usize, AppE
             None
         };
 
+        let (location, source) = media_source::recognise(row.location.as_deref().unwrap_or(""));
+
         for _ in 0..row.count {
-            // Imported rows never have a watched time: the CSV has no column for it.
-            scrobbles.push(Scrobble::new(
+            // Imported rows never have a watched time, a player or `live`: the CSV has no
+            // columns for them.
+            let mut scrobble = Scrobble::new(
                 row.file_name.clone(),
                 title.clone(),
                 false,
                 row.video_duration,
                 date,
-            ));
+            );
+            scrobble.location = location.clone();
+            scrobble.source = source;
+            scrobbles.push(scrobble);
         }
     }
 
@@ -110,6 +120,7 @@ mod tests {
     use crate::db::filters::Filters;
     use crate::db::open_in_memory;
     use crate::db::scrobbles::list;
+    use crate::media_source::SourceKind;
 
     #[test]
     fn expands_each_row_count_times() {
@@ -145,7 +156,48 @@ mod tests {
         let rows = list(&conn, &Filters::default()).unwrap();
         assert!(rows.iter().all(|row| row.title.is_none()
             && row.video_duration.is_none()
-            && row.played_at.is_none()));
+            && row.played_at.is_none()
+            && row.location.is_none()
+            && row.source.is_none()));
+    }
+
+    #[test]
+    fn location_gives_the_source() {
+        let mut conn = open_in_memory();
+        let csv = "FileName,Count,Location\n\
+                   path.mkv,2,F:\\Films\\path.mkv\n\
+                   url.mkv,1,file:///F:/a%20b.mkv\n\
+                   stream.mp4,1,http://user:secret@example.com/stream.mp4\n\
+                   other.mkv,1,somewhere else\n\
+                   empty.mkv,1,\n";
+        assert_eq!(import_csv(&mut conn, csv.as_bytes()).unwrap(), 6);
+
+        let file = Some(SourceKind::File);
+        let stream = Some(SourceKind::Stream);
+        let rows = list(&conn, &Filters::default()).unwrap();
+        for (file_name, count, location, source) in [
+            ("path.mkv", 2, Some(r"F:\Films\path.mkv"), file),
+            ("url.mkv", 1, Some(r"F:\a b.mkv"), file),
+            (
+                "stream.mp4",
+                1,
+                Some("http://example.com/stream.mp4"),
+                stream,
+            ),
+            ("other.mkv", 1, Some("somewhere else"), None),
+            ("empty.mkv", 1, None, None),
+        ] {
+            let found: Vec<_> = rows
+                .iter()
+                .filter(|row| row.file_name == file_name)
+                .collect();
+            assert_eq!(found.len(), count, "{file_name}");
+            for row in found {
+                assert_eq!(row.location.as_deref(), location, "{file_name}");
+                assert_eq!(row.source, source, "{file_name}");
+                assert_eq!((row.player, row.live), (None, None), "{file_name}");
+            }
+        }
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! The rules (B…, Q… and F2.1 are the labels of these decisions in the migration plan):
 //! - **Identity:** one scrobble = one VLC playlist item + file name (B5). A change of either
 //!   starts a new scrobble. The title is refreshed until the save, as VLC may send it late (Q11).
+//!   So is the location (#19), which is not part of the identity.
 //! - **Watched time:** every poll in the `playing` state adds one second — a count of polls, not
 //!   a clock (Q1). `paused` and `stopped` do not count (Q8).
 //! - **File length:** VLC's `length`; only when VLC does not report it (streams), the median of
@@ -29,6 +30,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use uuid::Uuid;
 
 use crate::db::scrobbles::{Scrobble, ScrobbleModel};
+use crate::media_source::{self, Player};
 use crate::vlc::models::{PlaybackState, VlcMeta, VlcPoll, VlcStatus};
 
 /// Seconds between polls. `current_duration` grows by this much per counted poll.
@@ -196,7 +198,7 @@ impl Engine {
 
         self.remember_vlc_length(status);
         self.try_calculate_total_duration(status.position);
-        self.refresh_unsaved(&meta);
+        self.refresh_unsaved(status, &meta);
 
         // F2.1 Q8: `stopped` does not count either.
         // F2.1 Q4: `last_position` is not updated here, so a seek back during the pause
@@ -280,7 +282,7 @@ impl Engine {
 
     /// Until the insert, the scrobble follows what VLC reports; after it, the row stays as
     /// written (no extra database update for these fields).
-    fn refresh_unsaved(&mut self, meta: &VlcMeta) {
+    fn refresh_unsaved(&mut self, status: &VlcStatus, meta: &VlcMeta) {
         if self.saved {
             return;
         }
@@ -295,6 +297,7 @@ impl Engine {
         if let Some(title) = &meta.title {
             scrobble.title = Some(title.clone());
         }
+        take_location(scrobble, status);
     }
 
     /// B2(b): every `DURATION_CHECKPOINT_SECS` after the insert, store the watched time with the
@@ -379,7 +382,7 @@ impl Engine {
         self.current_plid = status.current_plid;
 
         // Built by hand rather than with `Scrobble::new`, which reads the system clock.
-        self.current = Some(Scrobble {
+        let mut scrobble = Scrobble {
             id: Uuid::new_v4().to_string(),
             file_name: meta.filename,
             title: meta.title,
@@ -388,7 +391,14 @@ impl Engine {
             scrobble_duration: None,
             played_at: settings.save_date.then_some(now),
             created_at: now,
-        });
+            source: None,
+            location: None,
+            // VLC does not say whether a stream is live.
+            live: None,
+            player: Some(Player::Vlc),
+        };
+        take_location(&mut scrobble, status);
+        self.current = Some(scrobble);
     }
 
     /// Flushes and drops the current scrobble: nothing is playing any more.
@@ -457,6 +467,17 @@ impl Engine {
     }
 }
 
+/// Sets where the file comes from. The address may come a few polls late or not at all, so a
+/// missing one does not wipe one we already have.
+fn take_location(scrobble: &mut Scrobble, status: &VlcStatus) {
+    let address = status.location.as_deref().unwrap_or("");
+    let (location, source) = media_source::recognise(address);
+    if location.is_some() {
+        scrobble.location = location;
+        scrobble.source = source;
+    }
+}
+
 /// B5 fix: has VLC moved to another playlist item? When either id is unknown (an old VLC or an
 /// odd answer without `currentplid`) we cannot tell, so only the file name decides.
 fn plid_changed(current: Option<i64>, new: Option<i64>) -> bool {
@@ -469,6 +490,7 @@ fn plid_changed(current: Option<i64>, new: Option<i64>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media_source::SourceKind;
     use crate::vlc::models::{VlcCategory, VlcInformation};
     use chrono::TimeZone;
 
@@ -553,7 +575,16 @@ mod tests {
                     },
                 },
             }),
+            location: None,
         })
+    }
+
+    /// The same poll with the address of the file.
+    fn at_location(mut poll: VlcPoll, address: Option<&str>) -> VlcPoll {
+        if let VlcPoll::Status(status) = &mut poll {
+            status.location = address.map(str::to_string);
+        }
+        poll
     }
 
     /// Feeds polls one second apart, like the real loop.
@@ -1131,6 +1162,59 @@ mod tests {
         let later = run.tick(poll_plid(Some(PLID), FILE, Some("Other"), 46.0 / 64.0));
         let current = last_status(&later).current_scrobble.unwrap();
         assert_eq!(current.title.as_deref(), Some("OP1"));
+    }
+
+    #[test]
+    fn location_arriving_late_is_taken_until_the_save() {
+        let mut run = Run::new();
+        let first = run.tick(poll_length(FILE, 0.0, LEN));
+        let current = last_status(&first).current_scrobble.unwrap();
+        assert_eq!((current.location, current.source), (None, None));
+
+        let mut effects = Vec::new();
+        for second in 1..=45 {
+            // known from second 3 to 19; its later absence must not wipe it
+            let known = (3..20).contains(&second);
+            let address = known.then_some("file:///F:/Films/a%20b.mkv");
+            let poll = poll_length(FILE, f64::from(second) / 64.0, LEN);
+            effects.extend(run.tick(at_location(poll, address)));
+        }
+        let inserted = inserts(&effects);
+        assert_eq!(inserted.len(), 1);
+        assert_eq!(inserted[0].location.as_deref(), Some(r"F:\Films\a b.mkv"));
+        assert_eq!(inserted[0].source, Some(SourceKind::File));
+        assert_eq!(inserted[0].player, Some(Player::Vlc));
+        assert_eq!(inserted[0].live, None);
+
+        // after the save the location stays as written, and another one is not a new scrobble
+        let poll = poll_length(FILE, 46.0 / 64.0, LEN);
+        let later = run.tick(at_location(poll, Some("http://example.com/a.mkv")));
+        let current = last_status(&later).current_scrobble.unwrap();
+        assert_eq!(current.id, inserted[0].id);
+        assert_eq!(current.location.as_deref(), Some(r"F:\Films\a b.mkv"));
+        assert_eq!(current.source, Some(SourceKind::File));
+    }
+
+    #[test]
+    fn another_file_gets_its_own_location() {
+        let mut run = Run::new();
+        let mut location_after = |plid, file, address| {
+            let poll = poll_plid(Some(plid), file, None, 0.0);
+            let effects = run.tick(at_location(poll, address));
+            let current = last_status(&effects).current_scrobble.unwrap();
+            (current.location, current.source)
+        };
+        assert_eq!(
+            location_after(4, "a.mkv", Some("file:///F:/a.mkv")),
+            (Some(r"F:\a.mkv".to_string()), Some(SourceKind::File))
+        );
+        let address = "http://example.com/b.mkv";
+        assert_eq!(
+            location_after(5, "b.mkv", Some(address)),
+            (Some(address.to_string()), Some(SourceKind::Stream))
+        );
+        // not known yet: the one of the previous file must not stay
+        assert_eq!(location_after(6, "c.mkv", None), (None, None));
     }
 
     #[test]

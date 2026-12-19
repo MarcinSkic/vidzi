@@ -55,6 +55,10 @@ impl PendingWrite {
                     "scrobble_duration": scrobble.scrobble_duration,
                     // 0 or 1, as in the table
                     "in_repeat": i32::from(scrobble.in_repeat),
+                    "source": scrobble.source,
+                    "location": scrobble.location,
+                    "live": scrobble.live.map(i32::from),
+                    "player": scrobble.player,
                 });
                 format!("new scrobble {columns}")
             }
@@ -166,6 +170,7 @@ mod tests {
     use crate::db::filters::Filters;
     use crate::db::open_in_memory;
     use crate::db::scrobbles::ScrobbleModel;
+    use crate::media_source::{Player, SourceKind};
     use crate::time::parse_utc;
 
     fn scrobble(id: &str) -> Scrobble {
@@ -178,6 +183,10 @@ mod tests {
             scrobble_duration: None,
             played_at: Some(parse_utc("2026-12-01T12:15:01.192Z").unwrap()),
             created_at: parse_utc("2026-12-01T12:15:01.192Z").unwrap(),
+            source: Some(SourceKind::File),
+            location: Some(format!(r"F:\Films\{id}.mkv")),
+            live: None,
+            player: Some(Player::Vlc),
         }
     }
 
@@ -337,6 +346,7 @@ mod tests {
     fn description_has_every_column_as_stored() {
         let mut waiting = scrobble("a");
         waiting.scrobble_duration = Some(63.5);
+        waiting.live = Some(true);
         let text = PendingWrite::Insert(waiting).describe();
         let json = text.strip_prefix("new scrobble ").unwrap();
         let columns: serde_json::Value = serde_json::from_str(json).unwrap();
@@ -350,7 +360,11 @@ mod tests {
                 "created_at": "2026-12-01T12:15:01.192Z",
                 "video_duration": 90.0,
                 "scrobble_duration": 63.5,
-                "in_repeat": 1
+                "in_repeat": 1,
+                "source": "file",
+                "location": r"F:\Films\a.mkv",
+                "live": 1,
+                "player": "vlc"
             })
         );
     }

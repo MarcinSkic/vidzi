@@ -48,6 +48,14 @@ const MIGRATION_STEPS: &[M] = &[
         CREATE INDEX ix_scrobbles_file_name ON scrobbles (file_name);
         CREATE INDEX ix_scrobbles_played_at ON scrobbles (played_at);",
     ),
+    // v2 (#19) — where a scrobble comes from. NULL = unknown, as in every older row (a `CHECK`
+    // lets NULL through).
+    M::up(
+        "ALTER TABLE scrobbles ADD COLUMN source   TEXT CHECK (source IN ('file', 'stream', 'disc'));
+        ALTER TABLE scrobbles ADD COLUMN location TEXT;
+        ALTER TABLE scrobbles ADD COLUMN live     INTEGER CHECK (live IN (0, 1));
+        ALTER TABLE scrobbles ADD COLUMN player   TEXT CHECK (player IN ('vlc', 'mpv'));",
+    ),
 ];
 
 pub const MIGRATIONS: Migrations = Migrations::from_slice(MIGRATION_STEPS);
@@ -174,18 +182,20 @@ pub(crate) fn open_in_memory() -> Connection {
 mod tests {
     use super::*;
 
+    fn user_version(conn: &Connection) -> i64 {
+        conn.pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap()
+    }
+
     #[test]
     fn migrations_are_valid() {
         MIGRATIONS.validate().unwrap();
     }
 
     #[test]
-    fn fresh_database_gets_schema_v1() {
+    fn fresh_database_gets_the_newest_schema() {
         let conn = open_in_memory();
-        let version: i64 = conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(user_version(&conn), 2);
 
         let columns: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info('scrobbles') ORDER BY cid")
@@ -204,7 +214,11 @@ mod tests {
                 "created_at",
                 "video_duration",
                 "scrobble_duration",
-                "in_repeat"
+                "in_repeat",
+                "source",
+                "location",
+                "live",
+                "player"
             ]
         );
 
@@ -235,6 +249,79 @@ mod tests {
             [],
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn source_columns_accept_only_known_values() {
+        let conn = open_in_memory();
+        let insert = |column: &str, value: &str| {
+            conn.execute(
+                &format!(
+                    "INSERT INTO scrobbles (id, file_name, created_at, {column})
+                     VALUES ('{column} ' || {value}, 'a', 'now', {value})"
+                ),
+                [],
+            )
+        };
+        for (column, value) in [
+            ("source", "'file'"),
+            ("source", "'stream'"),
+            ("source", "'disc'"),
+            ("live", "0"),
+            ("live", "1"),
+            ("player", "'vlc'"),
+            ("player", "'mpv'"),
+        ] {
+            insert(column, value).unwrap();
+        }
+        for (column, value) in [("source", "'File'"), ("live", "2"), ("player", "'winamp'")] {
+            assert!(insert(column, value).is_err(), "{column} {value}");
+        }
+    }
+
+    #[test]
+    fn migration_from_v1_keeps_the_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        MIGRATIONS.to_version(&mut conn, 1).unwrap();
+        conn.execute_batch(
+            "INSERT INTO scrobbles VALUES
+                ('0a1b2c3d-0000-0000-0000-000000000001', 'a.mkv', 'A', '2026-12-01T12:15:01.000Z',
+                 '2026-12-01T12:16:00.000Z', 91.0, 90.0, 1),
+                ('0a1b2c3d-0000-0000-0000-000000000002', 'b.mkv', NULL, NULL,
+                 '2026-12-02T12:16:00.000Z', NULL, NULL, 0);",
+        )
+        .unwrap();
+        assert_eq!(user_version(&conn), 1);
+
+        migrate(&mut conn).unwrap();
+        assert_eq!(user_version(&conn), 2);
+        let rows = scrobbles::list(&conn, &filters::Filters::default()).unwrap();
+        let a = scrobbles::ScrobbleModel {
+            id: "0a1b2c3d-0000-0000-0000-000000000001".into(),
+            file_name: "a.mkv".into(),
+            title: Some("A".into()),
+            in_repeat: true,
+            video_duration: Some(91),
+            scrobble_duration: Some(90),
+            played_at: Some("2026-12-01T12:15:01.000Z".into()),
+            created_at: "2026-12-01T12:16:00.000Z".into(),
+            source: None,
+            location: None,
+            live: None,
+            player: None,
+        };
+        let b = scrobbles::ScrobbleModel {
+            id: "0a1b2c3d-0000-0000-0000-000000000002".into(),
+            file_name: "b.mkv".into(),
+            title: None,
+            in_repeat: false,
+            video_duration: None,
+            scrobble_duration: None,
+            played_at: None,
+            created_at: "2026-12-02T12:16:00.000Z".into(),
+            ..a.clone()
+        };
+        assert_eq!(rows, vec![a, b]);
     }
 
     /// Minimal shape of a VLC Tracker (the old version) database: the EF history table is enough

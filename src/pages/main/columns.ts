@@ -15,9 +15,9 @@ function sortableHeader<TData>(label: string) {
   })
 }
 
-/** File names can be very long; one line, full name on hover. */
-function fileNameCell(fileName: string) {
-  return h('div', { class: 'max-w-96 truncate', title: fileName }, fileName)
+/** File names can be very long; one line, full name (or the given tooltip) on hover. */
+function fileNameCell(fileName: string, tooltip = fileName) {
+  return h('div', { class: 'max-w-96 truncate', title: tooltip }, fileName)
 }
 
 function durationCell(seconds: number | null) {
@@ -34,7 +34,7 @@ export const historyColumns: ColumnDef<ScrobbleModel>[] = [
     accessorKey: 'fileName',
     sortDescFirst: false,
     header: sortableHeader('File'),
-    cell: ({ row }) => fileNameCell(row.original.fileName),
+    cell: ({ row }) => fileNameCell(row.original.fileName, row.original.location ?? undefined),
   },
   {
     accessorKey: 'title',
