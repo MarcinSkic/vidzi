@@ -7,7 +7,7 @@ export default defineConfig(configEnv =>
     viteConfig(configEnv),
     {
       test: {
-        exclude: [...configDefaults.exclude, 'src-tauri/**', 'VlcTracker.Service/**'],
+        exclude: [...configDefaults.exclude, 'src-tauri/**'],
         root: fileURLToPath(new URL('./', import.meta.url)),
       },
     },

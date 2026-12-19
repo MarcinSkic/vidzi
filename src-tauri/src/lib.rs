@@ -2,7 +2,6 @@ mod autostart;
 mod commands;
 pub mod db;
 pub mod error;
-mod old_version;
 pub mod paths;
 pub mod scrobbler;
 pub mod settings;
@@ -183,7 +182,7 @@ fn init(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     // The product name (not hard-coded): "Vidzi (dev)" in dev, and the name may change.
     let tooltip = tray::tooltip_text(&app.package_info().name, &status.snapshot());
     tray::create(app, &tooltip)?;
-    let scrobbler = scrobbler::service::start(app.handle(), &loaded.settings, status.clone())?;
+    let scrobbler = scrobbler::service::start(app.handle(), &loaded.settings, status)?;
     app.manage(scrobbler);
     app.manage(loaded);
 
@@ -191,7 +190,6 @@ fn init(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     if !cfg!(debug_assertions) {
         autostart::init(app.handle(), &dirs.state_file());
     }
-    check_old_version(app.handle(), status);
     remove_stale_startup_errors(&dirs.logs, &std::env::temp_dir());
     create_main_window(app)?;
     Ok(())
@@ -208,21 +206,6 @@ fn create_main_window(app: &App) -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("missing the main window in tauri.conf.json (app.windows)")?;
     WebviewWindowBuilder::from_config(app.handle(), config)?.build()?;
     Ok(())
-}
-
-/// D12: warns in the status when the old C# version still runs. `tasklist` takes a moment,
-/// so it runs on a blocking thread and the start-up does not wait for it.
-fn check_old_version(app: &AppHandle, status: StatusState) {
-    // `move`: the closure runs on another thread, so it takes its own `AppHandle` and status.
-    let app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || match old_version::is_running() {
-        Ok(true) => {
-            log::warn!("{}", old_version::WARNING);
-            status.add_warning(&app, old_version::WARNING.to_string());
-        }
-        Ok(false) => {}
-        Err(error) => log::warn!("Cannot check for the old version (tasklist): {error}"),
-    });
 }
 
 /// A successful start makes an earlier `startup-error.txt` misleading, so it goes — both the

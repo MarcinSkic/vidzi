@@ -1,8 +1,8 @@
 import { z } from 'zod'
 
 // Durations are not range-checked: the database has no CHECK on them and history converted
-// from the C# version is copied as-is, so one odd legacy value must not fail a whole page.
-// `formatDuration` shows negatives as 0.
+// from VLC Tracker (the old version) is copied as-is, so one odd legacy value must not fail a
+// whole page. `formatDuration` shows negatives as 0.
 
 /** Whole seconds (`i64` in Rust, truncated from the stored value). */
 const secondsSchema = z.number().int()
@@ -14,7 +14,8 @@ const fractionalSecondsSchema = z.number()
 const utcDateTimeSchema = z.iso.datetime()
 
 export const scrobbleModelSchema = z.object({
-  // Shape only (`z.guid()`), not the RFC version/variant bits: converted ids are EF's GUIDs.
+  // Shape only (`z.guid()`), not the RFC version/variant bits: ids converted from VLC Tracker
+  // (the old version) are GUIDs that need not have them.
   id: z.guid(),
   fileName: z.string(),
   title: z.string().nullable(),

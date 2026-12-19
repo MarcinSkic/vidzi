@@ -53,9 +53,8 @@ pub struct AppliedTooltip(Mutex<String>);
 /// Brings the tooltip up to date with the current status, without waiting. The tray lives on
 /// the main thread, and `TrayIcon::set_tooltip` called from elsewhere blocks until the main
 /// thread has done it — that would stall the scrobbler's async task. So the work is queued
-/// for the main thread. The text is computed there, from the status *at that moment*: two
-/// status changes from different threads (scrobbler, old-version check) may queue in either
-/// order, but the last task always sees the newest status, so the tooltip never stays stale.
+/// for the main thread. The text is computed there, from the status *at that moment*, not when
+/// the work was queued: however long it waits, it shows the newest status.
 /// The tray is only touched when the text differs from the one applied before.
 pub fn refresh_tooltip(app: &AppHandle) {
     // `move`: the closure runs later on the main thread, so it takes its own `AppHandle` clone.

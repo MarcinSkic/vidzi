@@ -23,20 +23,18 @@ filing.
 
 Before reviewing anything:
 
-1. **Locate the project root** — in this repo the frontend is the Tauri app's Vue side at the
-   **repo root** (`package.json`, `src/`). `src-tauri/` (Rust) and `VlcTracker.Service/` (C#
-   reference) are out of your scope. Run every command below (lint, type-check, `git diff`, tree
+1. **Locate the project root** — in this repo the frontend is the app's Vue side at the
+   **repo root** (`package.json`, `src/`). `src-tauri/` (Rust) is out of your scope. Run every command below (lint, type-check, `git diff`, tree
    listing) from the repo root.
 2. **Read the project's own docs** — `CLAUDE.md` and, above all,
    `.claude/docs/frontend_conventions.md`: the layout, the Rust contract rules (D4), the
    calibration and the exclusions you judge against. Follow whatever they say over your own
-   defaults. For intent, the Tauri plan (`.claude/.plans/Tauri — plan migracji.md`, §1–§2).
+   defaults. For why something was decided: `.claude/.plans/Tauri — plan migracji.md`, §1.
 3. **Look at the actual directory tree** (`find <root>/src -maxdepth 2 -type d`) and at
    `package.json`. Docs drift. Where a doc and the tree disagree, **the tree wins** — and say so
    in your report so the doc gets fixed.
 4. **Find comparable existing code before calling something inconsistent.** A finding must name
-   the file that establishes the pattern being broken — or, while the frontend is still young, the
-   rule in `.claude/docs/frontend_conventions.md`. If you can point at neither, you are inventing
+   the file that establishes the pattern being broken, or the rule in `.claude/docs/frontend_conventions.md`. If you can point at neither, you are inventing
    a convention — drop the finding.
 
 **Precedent is not automatically convention.** Where the project's docs mark an area as known
@@ -148,7 +146,7 @@ Two modes. Decide which one you are in, and say so in the report.
 
 **Diff review (default).** `git diff`, plus `--cached` and `git status` for untracked files. If
 the diff is empty, review the last commit (`git show HEAD`) and say so — do not diff against
-`main`: on `refactor/tauri` that contains the whole rewrite. **If the caller names a base commit
+`main` on your own: a long-lived branch holds far more than the change under review. **If the caller names a base commit
 or branch, diff against that instead** — under `plan-execution` the work under review is one plan's
 worth of changes and may already span several commits.
 
@@ -177,8 +175,7 @@ report.
   style findings against it; only flag such a file if it was hand-modified in the diff under
   review.
   Here: `src/components/ui/` (shadcn-vue), `dist/`, `node_modules/`, `pnpm-lock.yaml`.
-- `src-tauri/` (→ `rust-code-reviewer`), `VlcTracker.Service/` (→ `csharp-code-reviewer`) and
-  `.claude/` are out of scope — except that you read Rust serde types to check contract drift.
+- `src-tauri/` (→ `rust-code-reviewer`) and `.claude/` are out of scope — except that you read Rust serde types to check contract drift.
 - Do not propose refactors outside the code under review. If a pattern is violated repo-wide, say
   so once as a single observation, not once per file.
 

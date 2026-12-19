@@ -93,7 +93,7 @@ Szczegóły mechanizmów: [`.claude/docs/architectural_patterns.md`](../docs/arc
 | D9 | **Logi: `tauri-plugin-log`** — plik w `app_log_dir()` (cel `LogDir`), rotacja wg rozmiaru, konsola stdout w dev; `startup-error.txt` też w `app_log_dir()` (awaryjnie w katalogu tymczasowym). Od F3 logi frontendu przez `@tauri-apps/plugin-log` do tego samego pliku. `tracing` — nie (więcej pojęć bez potrzeby). | Dziś logi z zainstalowanej wersji nigdzie nie trafiają. |
 | D10 | **Wersja: `src-tauri/Cargo.toml` jest źródłem prawdy** (`tauri.conf.json` bez pola `version` → Tauri bierze ją z Cargo). `package.json` ma `"private": true` bez znaczącej wersji. Pierwsza wersja Tauri: **decyzja przy wydaniu** (propozycja `v1.0.0` jako granica przepisania). | Jedno miejsce, jak dziś `.csproj`. |
 | D11 | **Od F4: identyfikator `me.skic.vidzi`** (dev `me.skic.vidzi.dev`), `productName` `Vidzi`, nazwa exe `vidzi` (decyzja użytkownika 2026-12-18, §5). Do F4: `me.skic.vlctracker`, `VLC Tracker`, `vlc-tracker`. Ikona z `VlcTracker.Service/Assets/logo.ico` przez `pnpm tauri icon`. | `skic.me` jest już w `.iss` jako URL wydawcy. |
-| D12 | **Przejście z wersji Inno → NSIS: ręczne** — przed instalacją nowej wersji odinstalować starą (jej deinstalator usuwa wpis `VlcTracker` z `HKCU\…\Run`). Punkt na checkliście wydania + instrukcja w CHANGELOG. Nowa wersja na starcie **wykrywa** działającą starą (proces `VlcTracker.exe`) i pokazuje ostrzeżenie w statusie. | Jedyny użytkownik to autor; automatyczna deinstalacja przez hooki NSIS to sporo kruchej pracy dla jednorazowego zdarzenia. |
+| D12 | **Zmienione 2026-12-19 (decyzja użytkownika):** wykrywanie działającej starej wersji usunięte w F5; obie mogą działać równolegle, bo każda ma własną bazę, a stara zostaje chwilowo jako backup. Pierwotnie: **Przejście z wersji Inno → NSIS: ręczne** — przed instalacją nowej wersji odinstalować starą (jej deinstalator usuwa wpis `VlcTracker` z `HKCU\…\Run`). Punkt na checkliście wydania + instrukcja w CHANGELOG. Nowa wersja na starcie **wykrywa** działającą starą (proces `VlcTracker.exe`) i pokazuje ostrzeżenie w statusie. | Jedyny użytkownik to autor; automatyczna deinstalacja przez hooki NSIS to sporo kruchej pracy dla jednorazowego zdarzenia. |
 
 ### 1.1 Poprawki znanych błędów włączone do parytetu
 
@@ -753,6 +753,49 @@ aplikacja startuje po zalogowaniu, ikona w trayu, scrobbluje do bazy z `settings
 **Kryterium odbioru planu:** wszystkie wiersze §0.1 zrealizowane, B1–B4 naprawione, B5 przeanalizowane i naprawione wg analizy,
 B6 i pozostałe dziwactwa silnika (F2.1) przeanalizowane, każde poprawione albo opisane jako świadoma decyzja; `main` zawiera wyłącznie wersję Tauri.
 
+#### F5 — plan szczegółowy (zatwierdzony 2026-12-19)
+
+W razie różnic z listą wyżej obowiązuje ta wersja.
+
+**Stan wyjściowy:** testy Rusta (131) i frontendu (34), clippy, lint i typy przechodzą. Drzewo robocze jest czyste.
+**Twoje decyzje:** baza w `G:\MyStuff\Vidzi\tracker.db`, folder C# usuwany w całości, `logo.ico` nie zostaje, wersja `v1.0.0`.
+
+##### Etap 1. Sprzątanie (jedyna zmiana zachowania: znika ostrzeżenie o starej wersji)
+- Usunąć `VlcTracker.Service/` razem z plikami spoza gita (także instalator 0.2.0), `.config/dotnet-tools.json` i `.claude/agents/csharp-code-reviewer.md`. Powrót do C# będzie wymagał zbudowania go z historii gita.
+- `eslint.config.js`, `vitest.config.ts`: usunąć wykluczenia dla C#.
+- `src-tauri/src/` (głównie `scrobbler/engine.rs`, poza tym `service.rs`, `status.rs`, `commands.rs`, `vlc/`, `db/`): usunąć odsyłacze `C#: …`. Jeśli komentarz tłumaczy *dlaczego*, zostaje przeredagowany bez odwołania do C#.
+- Usunąć sprawdzanie, czy działa stara wersja (zmiana D12, Twoja decyzja z 2026-12-19): `old_version.rs` z testami, `check_old_version` i jego wywołanie w `lib.rs`, nieużywane już `add_warning` w `status.rs` oraz wzmianki w `build.md`. D12 w planie migracji dostaje adnotację.
+- Samo pole `warnings` w statusie zostaje, bo pokazuje nieznane klucze z `settings.json`. Kontrakt z Vue się nie zmienia.
+- Obie wersje mogą działać równolegle: każda pisze do własnej bazy, więc w żadnej nic się nie dubluje.
+- Zostają: odmowa otwarcia bazy EF i F1, import dat lokalnych z CSV oraz `dump_stats.rs` (zmienione tylko komentarze).
+- `CLAUDE.md`: opis gotowej aplikacji, bez sekcji o refaktorze i C#. Trafiają tam konwencje Tauri z §1 i §2 planu, a folder `vlc-scrobbler` zmienia się na `vidzi`.
+- `architectural_patterns.md`: napisany od nowa na podstawie kodu Rust (maszyna stanów, efekty, komendy i zdarzenia, katalogi danych, schemat, migracje tylko przez dopisanie `M::up`).
+- `build.md`, `frontend_conventions.md`, skill `plan-execution`, agenci `implementer`, `rust-code-reviewer` i `vue-code-reviewer`: usunąć zakres C#.
+- Wykonuje `implementer`, potem review Rust i Vue oraz pełne testy. **Pytam o commit 1.**
+
+##### Etap 2. Przejście na prawdziwą historię (każdy krok po Twojej zgodzie)
+1. Buduję instalator z gałęzi (`pnpm tauri build`, wersja 0.1.0). Z ustawień C# odczytuję próg i port, bez wypisywania hasła.
+2. VlcTracker zostaje zainstalowany i działa dalej jako tymczasowy backup. Nie zamykam go i nie sprawdzam. Odinstalujesz go, kiedy zechcesz.
+3. Kopiuję bazę z `G:` do katalogu tymczasowego (gdy VLC nic nie odtwarza), sprawdzam spójność kopii (`PRAGMA integrity_check`) i konwertuję **kopię** do `G:\MyStuff\Vidzi\tracker.db`. Porównuję liczbę wierszy i sumy kopii z nową bazą. Oryginał tylko czytam, dalej dopisuje do niego VlcTracker.
+   - Odtworzenia między kopią a pierwszym startem Vidzi trafią tylko do starej bazy, więc kroki 3–6 robimy jeden po drugim.
+4. Ty instalujesz Vidzi i **odznaczasz uruchomienie** na ostatniej stronie.
+5. Tworzę `%APPDATA%\me.skic.vidzi\settings.json` (UTF-8 bez BOM) z `dbPath`, hasłem z ustawień dev oraz progiem i portem z C#.
+6. Ty uruchamiasz Vidzi i sprawdzasz historię, nowy scrobble oraz start po wylogowaniu i zalogowaniu.
+
+##### Etap 3. Usunięcie konwertera (gdy potwierdzisz, że działa)
+- Usunąć `examples/convert_ef_db.rs`, wpis `[[example]]` w `Cargo.toml` i wzmianki w dokumentacji. `chrono-tz` zostaje, bo używają go testy `time.rs`.
+- `error.rs`: komunikat o starej bazie nie może już odsyłać do konwertera. Propozycja: „baza w starym formacie VLC Tracker, Vidzi jej nie czyta; ustaw `dbPath` na inny plik”.
+- W planie migracji oznaczyć F5 jako zrobione. Testy i review. **Pytam o commit 2.**
+
+##### Etap 4. Merge i wydanie
+- `git merge --no-ff refactor/tauri` na `main`, bo zwykły merge zrobiłby fast-forward bez merge commita. Push wyśle też 3 lokalne commity z `main`, których nie ma na GitHubie. **Pytam przed merge'em i przed pushem.**
+- Gałąź usuwam dopiero po Twoim potwierdzeniu.
+- Wydanie `v1.0.0` skillem `github-release`: `CHANGELOG.md` z informacją, że Vidzi ma osobną bazę, a VLC Tracker można odinstalować (bez nieaktualnego „every play is counted twice”, także w skillu i `build.md`). **Pytam o treść, commit i publikację.**
+- Aktualizacja u Ciebie z 0.1.0 do 1.0.0: wybierz „Do not uninstall”, inaczej zniknie autostart. Potem sprawdzam wpis `Run`.
+
+##### Poza zakresem
+- Uwagi do UI, updater i mpv (§5 planu).
+
 ---
 
 ## 4. Ryzyka
@@ -780,6 +823,17 @@ B6 i pozostałe dziwactwa silnika (F2.1) przeanalizowane, każde poprawione albo
   `tauri.dev.conf.json` (`.dev`), `Cargo.toml` (nazwa pakietu → exe), teksty w trayu, CLAUDE.md
   i plan. **Musi być przed pierwszym wydaniem:** identyfikator wyznacza katalogi danych (D7) —
   zmiana po wydaniu przenosi ustawienia i bazę domyślną. Zrobione w F4.
+- **BŁĄD: nieudany zapis scrobbla przepada — do naprawy po merge'u** (znalezione w F5, 2026-12-19,
+  przez czytanie kodu; nieodtworzone na żywo). Gdy `Effect::Insert` się nie uda (np. dysk z bazą
+  na chwilę zniknie albo baza jest zablokowana), `service.rs` tylko loguje „Cannot save scrobble
+  of …”, a silnik (`engine.rs`) uznaje scrobble za zapisany. Wiersz nie powstaje, zapis nie jest
+  ponawiany, a późniejsze `UPDATE`-y czasu oglądania nie trafiają w żaden wiersz i nie zgłaszają
+  błędu.
+  - Do ustalenia: jak silnik ma się dowiedzieć o porażce (pozostając czysty, bez I/O), jak długo
+    i jak często ponawiać, co przy zmianie pliku i zamknięciu aplikacji, zanim zapis się uda, oraz
+    czy pokazać błąd w oknie / trayu. `UPDATE`, który zmienił 0 wierszy, powinien być błędem
+    w logu.
+  - Testy: nieudany zapis, potem udany — dokładnie jeden wiersz z właściwym czasem oglądania.
 - **Folder pliku w scrobblach — po merge'u.** Życzenie użytkownika 2026-12-15: oprócz nazwy pliku
   przechowywać też jego **folder**. Kolejność (decyzja użytkownika):
   1. **Edycja scrobbli w UI** (nowa funkcja po merge'u) — najpierw, bo użytkownik musi ręcznie

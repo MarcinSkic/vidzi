@@ -1,6 +1,6 @@
-//! The background task (C#: `ScrobblerBackgroundService.ExecuteAsync`): once a second poll
-//! VLC, let the engine decide, carry out its effects. On exit it flushes the current scrobble
-//! (B2a) and reports back, so `lib.rs` can let the app close.
+//! The background task: once a second poll VLC, let the engine decide, carry out its effects.
+//! On exit it flushes the current scrobble (B2a) and reports back, so `lib.rs` can let the app
+//! close.
 
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -18,7 +18,8 @@ use crate::status::StatusState;
 use crate::vlc::client::VlcClient;
 use crate::vlc::models::VlcPoll;
 
-/// C#: `ServiceFrequency`.
+/// How often VLC is polled. Must stay equal to `SERVICE_FREQUENCY` in the engine, which counts
+/// each poll as that many seconds.
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Handle to the running task, managed as Tauri state. Used once, by the exit handler.
@@ -93,7 +94,7 @@ async fn run(
     mut cancel: oneshot::Receiver<()>,
 ) {
     let mut engine = Engine::new();
-    // Like C#'s `Task.Delay` before the first request: the first poll is one second in.
+    // A plain `interval` ticks at once; `interval_at` makes the first poll one second in.
     let mut interval = tokio::time::interval_at(Instant::now() + POLL_INTERVAL, POLL_INTERVAL);
     // After a stall (sleep, a slow poll) continue one interval later instead of firing the
     // missed ticks in a burst — the engine counts ticks as seconds.
@@ -127,7 +128,7 @@ async fn next_poll(interval: &mut tokio::time::Interval, client: &VlcClient) -> 
 }
 
 /// Carries out the engine's effects in order. A database error is logged and the loop goes on;
-/// the engine state is not rolled back (in C# such an exception stopped the whole service).
+/// the engine state is not rolled back (one failed write must not stop the scrobbling).
 async fn execute(app: &AppHandle, status: &StatusState, effects: Vec<Effect>) {
     for effect in effects {
         match effect {

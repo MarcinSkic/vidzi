@@ -248,8 +248,9 @@ mod tests {
         }
     }
 
+    /// Level names of other logging systems are refused, not guessed.
     #[test]
-    fn dotnet_log_level_names_are_rejected() {
+    fn foreign_log_level_names_are_rejected() {
         for name in ["warning", "information", "critical", "none"] {
             assert!(
                 parse(&format!(r#"{{ "logLevel": "{name}" }}"#)).is_err(),
@@ -310,7 +311,7 @@ mod tests {
                 "expected u16 at line 1 column 21",
             ),
             (
-                ".NET log level",
+                "unknown log level",
                 r#"{ "logLevel": "warning" }"#,
                 "unknown logLevel",
             ),

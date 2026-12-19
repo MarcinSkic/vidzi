@@ -15,18 +15,15 @@ Read `CLAUDE.md` and the plan. Identify which scope(s) the plan touches and whic
 user wants executed. If the user did not say which phase, ask with AskUserQuestion, listing the
 plan's phases that are not yet marked done.
 
-During the Tauri refactor there are three scopes (check the tree, not this table — parts of the
-Tauri app land phase by phase):
+There are two scopes:
 
 | Scope | Root | Checks | Reviewer |
 |---|---|---|---|
 | **Rust** (Tauri backend) | `src-tauri/` | `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test` | `rust-code-reviewer` |
 | **Vue** (Tauri frontend) | repo root (`package.json`, `src/`) | `pnpm lint`, `pnpm type-check`, `pnpm vitest run` | `vue-code-reviewer` |
-| **C# reference** (read-only until F5) | `VlcTracker.Service/` | `dotnet csharpier check .` (repo root), `dotnet build` | `csharp-code-reviewer` |
 
-The implementer runs the fixing variants (`cargo fmt`, `pnpm lint:fix`,
-`dotnet csharpier format .`); the supervisor and reviewers run the checking ones above. The C#
-scope is normally untouched on `refactor/tauri` — a diff there needs a reason in the plan.
+The implementer runs the fixing variants (`cargo fmt`, `pnpm lint:fix`); the supervisor and
+reviewers run the checking ones above.
 
 ## 1. Ensure a detailed plan exists
 
@@ -98,12 +95,11 @@ could not fix, **stop and surface it to the user** instead of starting the next 
 
 When all phases are implemented, pick reviewers by the scopes the diff touches (§0 table):
 `src-tauri/` → `rust-code-reviewer`; `src/`, `package.json` or frontend config →
-`vue-code-reviewer`; `VlcTracker.Service/` → `csharp-code-reviewer`. Several scopes touched →
-spawn several reviewers, in parallel. A change to the Rust ↔ Vue contract (command, event, serde
+`vue-code-reviewer`. Both scopes touched → spawn both reviewers, in parallel. A change to the Rust ↔ Vue contract (command, event, serde
 type, Zod schema) always gets both the Rust and the Vue reviewer. Each runs a **diff review** of
 its scope; give it the plan file path, the scope root, and the diff base (normally the
-uncommitted working tree; name a base commit if part of the work is committed — never `main`,
-which on `refactor/tauri` contains the whole rewrite).
+uncommitted working tree; name a base commit if part of the work is committed — not `main`, which
+on a long-lived branch covers far more than this plan).
 
 - 🔴 and 🟡 findings you agree with → back to an `implementer` (preferably the one that wrote the
   code, via `SendMessage`) as a fix brief.
@@ -126,7 +122,6 @@ Run the checks yourself for every scope the plan touched (§0 table), from its r
 
 - **Rust** (`src-tauri/`): `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`
 - **Vue** (repo root): `pnpm lint`, `pnpm type-check`, `pnpm vitest run`
-- **C# reference** (`VlcTracker.Service/`): `dotnet csharpier check .` (repo root), `dotnet build`
 
 Anything failing goes back to an `implementer`, not into a hand fix by you.
 

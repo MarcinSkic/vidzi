@@ -1,4 +1,4 @@
-//! Polls VLC's web interface (C#: `GetVlcClient` and the request part of `ExecuteAsync`).
+//! Polls VLC's web interface.
 
 use std::time::Duration;
 
@@ -69,9 +69,9 @@ impl VlcClient {
     }
 }
 
-/// A failed request: VLC is not there (`Unreachable`, like C#'s `HttpRequestException`) or it
-/// is there but did not answer in time (`TimedOut`). The connect check comes first: a connect
-/// that hits `CONNECT_TIMEOUT` reports both `is_connect()` and `is_timeout()`.
+/// A failed request: VLC is not there (`Unreachable`) or it is there but did not answer in time
+/// (`TimedOut`). The connect check comes first: a connect that hits `CONNECT_TIMEOUT` reports
+/// both `is_connect()` and `is_timeout()`.
 fn classify_error(error: &reqwest::Error) -> VlcPoll {
     if error.is_connect() {
         VlcPoll::Unreachable

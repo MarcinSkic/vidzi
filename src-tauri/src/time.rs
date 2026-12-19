@@ -26,8 +26,8 @@ pub enum LocalTimeKind {
     Skipped,
 }
 
-/// Local wall-clock time (as the C# version stored `Date`, as the user types a filter) → UTC,
-/// in the computer's time zone.
+/// Local wall-clock time (as VLC Tracker, the old version, stored dates, or as the user
+/// types a filter) → UTC, in the computer's time zone.
 pub fn local_to_utc(local: NaiveDateTime) -> (DateTime<Utc>, LocalTimeKind) {
     local_to_utc_in(&chrono::Local, local)
 }

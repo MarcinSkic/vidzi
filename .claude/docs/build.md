@@ -1,6 +1,6 @@
 # Build Documentation — Vidzi
 
-How to build and release the **Tauri app**. The C# predecessor (VLC Tracker) has a short section [at the end](#c-version-until-f5); it goes away in F5 of [the migration plan](<../.plans/Tauri — plan migracji.md>).
+How to build and release the app. Decision codes (D10, …) refer to [the migration plan](<../.plans/Tauri — plan migracji.md>).
 
 ## Prerequisites
 
@@ -67,17 +67,19 @@ Not done by the installer: the app enables it on the **first run of a release bu
 
 The installer offers "Uninstall before installing" (preselected) or "Do not uninstall". The first one runs the uninstaller and so removes the autostart entry, and because `state.json` stays, the new version does not bring it back. **Choose "Do not uninstall"**, or run the installer with `/UPDATE`.
 
-## Moving from the C# version (Inno Setup)
+## Moving from VLC Tracker
 
-Manual, once (D12): **uninstall VlcTracker first** (Windows Settings → Apps → VlcTracker; its uninstaller removes its own `VlcTracker` autostart value), then install Vidzi. With both running every play is counted twice; Vidzi shows a warning when it sees `VlcTracker.exe`. The apps share no files; the history is converted with `convert_ef_db` (see `CLAUDE.md`) and `dbPath` is set by hand.
+Vidzi and its C# predecessor share no files: each has its own settings and its own database, so they may run side by side, each recording plays in its own. The old one can be uninstalled whenever the user likes (Windows Settings → Apps → VlcTracker).
+
+Vidzi does not read the old database. The history is converted once with `convert_ef_db` (see `CLAUDE.md`), from a copy into a new file, and `dbPath` is set to that file by hand.
 
 ## Project Info
 
 | Key | Value |
 |---|---|
-| GitHub repo | `MarcinSkic/vidzi` (renamed from `vlc-scrobbler`; the local folder keeps the old name) |
+| GitHub repo | `MarcinSkic/vidzi` (local folder `vidzi`) |
 | CHANGELOG | `CHANGELOG.md` in repo root — **does not exist yet**, the first release creates it |
-| Tags | `vX.Y.Z`, created by the `github-release` skill; **none yet** — earlier C# versions are marked only by `build: release` commits |
+| Tags | `vX.Y.Z`, created by the `github-release` skill; **none yet** — versions of the C# predecessor are marked only by `build: release` commits |
 | Sub-repos | none |
 
 ## Release Artifacts
@@ -87,17 +89,3 @@ Attach to every GitHub release:
 | File | Platform |
 |---|---|
 | `src-tauri/target/release/bundle/nsis/Vidzi_{VERSION}_x64-setup.exe` (version without the `v`) | Windows x64 |
-
-## C# version (until F5)
-
-Only for urgent fixes of the old version, made on `main`. Needs the .NET 9 SDK and Inno Setup 6. From `VlcTracker.Service/`:
-
-```bash
-dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true
-"C:/Program Files (x86)/Inno Setup 6/ISCC.exe" vlc-tracker.iss
-```
-
-- Inno Setup may also be under `%LOCALAPPDATA%\Programs\Inno Setup 6\`.
-- The version is `<Version>` in `VlcTracker.Service.csproj`; every build regenerates `installer-vars.iss` from it (never edit that by hand, commit both).
-- The publish flags are **reconstructed** from the existing output (single ~105 MB exe), not recorded anywhere — confirm with the user before a release.
-- Result: `VlcTracker.Service/bin/Installer/VlcTrackerInstaller-{VERSION}.exe`, installing `VlcTracker.exe`.

@@ -1,6 +1,6 @@
 //! SQLite access (D5/D6): opening, the REGEXP function, schema migrations, and running work on
 //! the app's shared connection.
-//! Schema changes = a new `M::up` appended to [`MIGRATIONS`]; existing entries are never edited.
+//! Schema changes = a new `M::up` appended to `MIGRATION_STEPS`; existing entries are never edited.
 
 pub mod csv_import;
 pub mod filters;
@@ -113,9 +113,9 @@ pub fn migrate(conn: &mut Connection) -> Result<(), AppError> {
     Ok(())
 }
 
-/// The C# (EF) schema and the F1 schema both have a `Scrobbles` table with a `FileName`
-/// column; EF also leaves `__EFMigrationsHistory`. Table names in SQLite are case-insensitive,
-/// so `pragma_table_info('scrobbles')` finds `Scrobbles` too.
+/// The schema of VLC Tracker (the old version, EF Core) and the F1 schema both have a
+/// `Scrobbles` table with a `FileName` column; EF also leaves `__EFMigrationsHistory`. Table
+/// names in SQLite are case-insensitive, so `pragma_table_info('scrobbles')` finds `Scrobbles` too.
 fn ensure_not_legacy(conn: &Connection) -> Result<(), AppError> {
     let legacy: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '__EFMigrationsHistory')
@@ -229,7 +229,8 @@ mod tests {
         assert!(result.is_err());
     }
 
-    /// Minimal shape of the C# (EF) database: the history table is enough to recognise it.
+    /// Minimal shape of a VLC Tracker (the old version) database: the EF history table is enough
+    /// to recognise it.
     #[test]
     fn refuses_an_ef_database() {
         let mut conn = Connection::open_in_memory().unwrap();

@@ -1,6 +1,5 @@
-//! Prints `group_by_file` and `total_time` for a database file as JSON, in the same shape as
-//! the C# API's `/scrobbles/filenames` and `/scrobbles/total-time` — for comparing the two
-//! implementations on a converted copy of the real database (`convert_ef_db`, plan F1.5).
+//! Prints `group_by_file` and `total_time` for a database file as JSON — for checking
+//! the statistics outside the app, e.g. comparing two copies of a database.
 //! Opens the file read-only. `--from`/`--to` are local times, converted to UTC.
 //!
 //! cargo run --example dump_stats -- <db-path> [--regex R] [--from YYYY-MM-DDTHH:MM:SS]
@@ -19,8 +18,8 @@ use vidzi_lib::time::local_to_utc;
 const USAGE: &str = "usage: dump_stats <db-path> [--regex R] [--from YYYY-MM-DDTHH:MM:SS] \
                      [--to YYYY-MM-DDTHH:MM:SS] [--exclude-imported]";
 
-/// `filenames` = body of `/scrobbles/filenames`, `totalTime` = body of `/scrobbles/total-time`.
-/// A struct (not `json!`) keeps the fields in the C# order.
+/// `filenames` = the statistics per file, `totalTime` = the totals over all of them.
+/// A struct (not `json!`) keeps the fields in this order, so two outputs are easy to diff.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Output {
@@ -68,7 +67,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// A local `YYYY-MM-DDTHH:MM:SS` (like the old C# API took it), converted to UTC.
+/// A local `YYYY-MM-DDTHH:MM:SS`, converted to UTC.
 fn local_arg(
     args: &mut impl Iterator<Item = String>,
     option: &str,

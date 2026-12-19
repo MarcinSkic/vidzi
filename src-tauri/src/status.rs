@@ -1,4 +1,4 @@
-//! The live status shown in the UI (C#: `StatusService` + `Models/Api/Status`).
+//! The live status shown in the UI.
 //! Every change is sent to the frontend as the `status-changed` event and shown in the tray
 //! tooltip.
 
@@ -19,19 +19,19 @@ pub const STATUS_CHANGED_EVENT: &str = "status-changed";
 pub struct Status {
     pub message: String,
     pub current_scrobble: Option<ScrobbleModel>,
-    /// `None` only before the first poll (as in C#).
+    /// `None` only before the first poll.
     pub scrobble_duration: Option<f64>,
     /// `None` also while the length of the current file is unknown (F2.1 Q9).
     pub total_duration: Option<f64>,
     /// The current scrobble is already in the database (shown as a ✓ in the tray tooltip).
     pub current_scrobble_saved: bool,
-    /// Start-up problems the user should see: unknown keys in `settings.json`, the old C#
-    /// version still running (D12). The scrobbler never changes these.
+    /// Start-up problems the user should see: unknown keys in `settings.json`. Set once at
+    /// start-up; the scrobbler never changes these.
     pub warnings: Vec<String>,
 }
 
 impl Status {
-    /// C#: the initial value in `StatusService`.
+    /// The status from start-up until the first poll.
     pub fn initial(warnings: Vec<String>) -> Self {
         Self {
             message: "Scrobbler is initializing".to_string(),
@@ -51,10 +51,6 @@ impl Status {
         self.total_duration = update.total_duration;
         self.current_scrobble_saved = update.current_scrobble_saved;
     }
-
-    pub fn add_warning(&mut self, warning: String) {
-        self.warnings.push(warning);
-    }
 }
 
 /// The shared status, managed as Tauri state. `Clone` copies only the `Arc` (a pointer with a
@@ -73,10 +69,6 @@ impl StatusState {
 
     pub fn apply(&self, app: &AppHandle, update: StatusUpdate) {
         self.change(app, |status| status.apply(update));
-    }
-
-    pub fn add_warning(&self, app: &AppHandle, warning: String) {
-        self.change(app, |status| status.add_warning(warning));
     }
 
     /// A copy of the current status (`get_status`, the first tray tooltip).
@@ -130,20 +122,14 @@ mod tests {
 
     #[test]
     fn engine_updates_keep_the_warnings() {
-        let mut status = Status::initial(vec!["settings warning".to_string()]);
-        status.add_warning("old version running".to_string());
+        let warnings = vec!["first warning".to_string(), "second warning".to_string()];
+        let mut status = Status::initial(warnings.clone());
         status.apply(update("VLC is paused"));
         assert_eq!(status.message, "VLC is paused");
         assert_eq!(status.scrobble_duration, Some(12.0));
         assert_eq!(status.total_duration, Some(90.0));
         assert!(status.current_scrobble_saved);
-        assert_eq!(
-            status.warnings,
-            vec![
-                "settings warning".to_string(),
-                "old version running".to_string()
-            ]
-        );
+        assert_eq!(status.warnings, warnings);
     }
 
     #[test]

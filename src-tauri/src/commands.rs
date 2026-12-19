@@ -1,5 +1,5 @@
-//! Tauri commands for the window (F3): everything the C# HTTP API gave — status, the
-//! statistics, CSV import — plus opening the app's folders.
+//! Tauri commands for the window (F3): status, the statistics, CSV import and opening
+//! the app's folders.
 //!
 //! The database commands are `async`: Tauri runs a plain `fn` command on the main thread, which
 //! a query must not block. They take `AppHandle` (an owned handle) rather than a borrowed
@@ -30,8 +30,7 @@ pub fn get_status(status: State<'_, StatusState>) -> Result<Status, AppError> {
     Ok(status.snapshot())
 }
 
-/// One page of the history (`GET /scrobbles`). Without `page`: the first 100 rows; without
-/// `sort`: newest first.
+/// One page of the history. Without `page`: the first 100 rows; without `sort`: newest first.
 #[tauri::command]
 pub async fn get_scrobbles(
     app: AppHandle,
@@ -48,8 +47,7 @@ pub async fn get_scrobbles(
     .await
 }
 
-/// One page of the statistics per file (`GET /scrobbles/filenames`). Without `sort`: most
-/// played first.
+/// One page of the statistics per file. Without `sort`: most played first.
 #[tauri::command]
 pub async fn get_scrobbles_by_file(
     app: AppHandle,
@@ -65,14 +63,14 @@ pub async fn get_scrobbles_by_file(
     .await
 }
 
-/// `GET /scrobbles/total-time`.
+/// Total video length and total watched time of the matching scrobbles.
 #[tauri::command]
 pub async fn get_total_time(app: AppHandle, filters: Filters) -> Result<TotalTime, AppError> {
     with_db(&app, move |conn| scrobbles::total_time(conn, &filters)).await
 }
 
-/// `POST /scrobbles/import/csv`: imports the CSV file at `path` (picked in the window with the
-/// dialog plugin) and returns the number of scrobbles added. All or nothing.
+/// Imports the CSV file at `path` (picked in the window with the dialog plugin) and returns the
+/// number of scrobbles added. All or nothing.
 ///
 /// Accepts any path from the page, deliberately: the frontend is our own local code (no
 /// remote content), and the file is only read and parsed as CSV, never executed or written.

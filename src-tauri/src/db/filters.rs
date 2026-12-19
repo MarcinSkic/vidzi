@@ -6,7 +6,7 @@ use serde::Deserialize;
 use crate::error::AppError;
 use crate::time::format_utc;
 
-/// The filter set shared by every statistics query — `Models/Api/Core/Filters.cs`.
+/// The filter set shared by every statistics query.
 /// Dates are instants: JSON may carry any offset, serde normalises them to UTC. The UI turns
 /// a local choice ("from the start of the day") into such an instant.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -25,8 +25,8 @@ pub struct WhereClause {
     pub params: Vec<Value>,
 }
 
-/// Turns [`Filters`] into SQL — the Rust side of `GetFilteredQuery` in `ScrobblesService.cs`,
-/// with the same semantics, so every query honours the same filters.
+/// Turns [`Filters`] into SQL. Every statistics query goes through this one function, so all
+/// of them honour the same filters.
 pub fn build_where(filters: &Filters) -> Result<WhereClause, AppError> {
     let mut conditions: Vec<&str> = Vec::new();
     let mut params: Vec<Value> = Vec::new();
@@ -90,7 +90,7 @@ mod tests {
     #[test]
     fn invalid_regex_is_rejected_before_sql() {
         let filters = Filters {
-            // lookahead works in .NET, not in the `regex` crate (D5)
+            // lookahead: common in other regex engines, not supported by the `regex` crate (D5)
             file_name_regex: Some("OP(?=1)".to_string()),
             ..Filters::default()
         };

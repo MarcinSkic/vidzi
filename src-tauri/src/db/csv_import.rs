@@ -8,8 +8,8 @@ use super::scrobbles::{Scrobble, insert};
 use crate::error::AppError;
 use crate::time::{local_to_utc, parse_utc};
 
-/// One CSV row (`Models/Api/ImportedScrobblesDto.cs`): header `FileName,Count,Title,VideoDuration,Date`.
-/// Like the C# import (`MissingFieldFound = null`), a missing column is not an error: optional
+/// One CSV row: header `FileName,Count,Title,VideoDuration,Date`.
+/// A missing column is not an error, so a minimal file is enough to import: optional
 /// columns become `None`, a missing `Count` becomes 0. Only `FileName` is required.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -29,8 +29,8 @@ struct CsvRow {
 /// (an error anywhere means nothing is imported). Returns the number of rows added.
 pub fn import_csv(conn: &mut Connection, input: impl Read) -> Result<usize, AppError> {
     let mut reader = csv::Reader::from_reader(input);
-    // CsvHelper (C#) reads an empty Title cell as "" and a missing Title column as null. The
-    // csv crate turns an empty cell into `None`, so we tell the two cases apart by the header.
+    // An empty Title cell is stored as "" and a missing Title column as NULL. The csv crate
+    // turns an empty cell into `None` too, so we tell the two cases apart by the header.
     let has_title_column = reader.headers()?.iter().any(|header| header == "Title");
 
     // Parse everything first, so a bad row stops the import before anything is written.
@@ -61,7 +61,7 @@ pub fn import_csv(conn: &mut Connection, input: impl Read) -> Result<usize, AppE
         };
 
         for _ in 0..row.count {
-            // Imported rows never have a watched time (`ScrobbleDuration = null` in C#).
+            // Imported rows never have a watched time: the CSV has no column for it.
             scrobbles.push(Scrobble::new(
                 row.file_name.clone(),
                 title.clone(),
@@ -82,9 +82,9 @@ pub fn import_csv(conn: &mut Connection, input: impl Read) -> Result<usize, AppE
 
 /// Accepted date formats:
 /// - RFC 3339 with an offset (`2026-12-01T13:15:01+01:00`, `…Z`) — an exact instant;
-/// - local time (as the C# version wrote it): `2026-12-01 13:15:01[.fraction]`, the same
-///   with `T` instead of the space, or a bare date `2026-12-01` (midnight) — converted to UTC
-///   in the computer's time zone.
+/// - local time (as VLC Tracker, the old version, stored it): `2026-12-01 13:15:01[.fraction]`,
+///   the same with `T` instead of the space, or a bare date `2026-12-01` (midnight) — converted
+///   to UTC in the computer's time zone.
 fn parse_csv_date(text: &str) -> Option<DateTime<Utc>> {
     let text = text.trim();
     if let Ok(instant) = parse_utc(text) {
@@ -132,7 +132,7 @@ mod tests {
         assert_ne!(a[0].id, a[1].id);
 
         let b = rows.iter().find(|row| row.file_name == "b.mkv").unwrap();
-        // empty cell → "" like CsvHelper; only a missing column gives None
+        // empty cell → ""; only a missing column gives None
         assert_eq!(b.title.as_deref(), Some(""));
         assert_eq!(b.played_at, None);
     }

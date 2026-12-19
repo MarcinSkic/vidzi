@@ -1,6 +1,6 @@
 //! Autostart (F4): the first run of a release build adds the app to the current user's
-//! `HKCU\…\Run`, as the installer of the C# version did. Only once: after that the user
-//! decides (Task Manager or Windows Settings → Startup apps) and the app never interferes.
+//! `HKCU\…\Run`. Only once: after that the user decides (Task Manager or Windows Settings →
+//! Startup apps) and the app never interferes.
 
 use std::path::Path;
 

@@ -31,8 +31,8 @@ pub enum AppError {
     #[error("CSV error: {0}")]
     Csv(#[from] csv::Error),
 
-    /// Patterns use the Rust `regex` syntax, which — unlike .NET — has no lookaround and no
-    /// backreferences, so a filter that worked in the C# version can be rejected here.
+    /// Patterns use the Rust `regex` syntax, which — unlike many regex engines — has no
+    /// lookaround and no backreferences, so a pattern that works elsewhere can be rejected here.
     #[error("invalid file name regex (lookaround and backreferences are not supported): {0}")]
     Regex(#[from] regex::Error),
 
@@ -43,7 +43,8 @@ pub enum AppError {
     #[error("schema migration failed: {0}")]
     Migration(#[from] rusqlite_migration::Error),
 
-    /// The C# (EF) database or a dev database from F1. The app does not read those (D6).
+    /// The database of VLC Tracker (the old version, EF Core) or a dev database from F1. The app
+    /// does not read those (D6).
     #[error(
         "the database is in the old format (C# / F1). Convert a copy of it from src-tauri/ with \
          `cargo run --example convert_ef_db -- <EF db> <new file>` and point dbPath at the new file \

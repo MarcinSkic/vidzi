@@ -1,11 +1,10 @@
 # Frontend Conventions — Vue / TypeScript (`src/`)
 
-Conventions for the Tauri app's frontend, and the calibration `vue-code-reviewer` judges changes
-by. Adapted from the `harmonify-frontend` conventions the user already works with (plan D3).
+Conventions for Vidzi's frontend, and the calibration `vue-code-reviewer` judges changes
+by. Adapted from the `harmonify-frontend` conventions the user already works with (D3 in
+[the migration plan](<../.plans/Tauri — plan migracji.md>)).
 
-The frontend is being scaffolded phase by phase (Tauri plan, F0 and F3), so some paths below are
-**planned** and may not exist yet. Where this file and the tree disagree, the tree wins — fix this
-file.
+Where this file and the tree disagree, the tree wins — fix this file.
 
 ## Automated checks — run them, do not eyeball them
 
@@ -108,8 +107,7 @@ appears, give it its own folder under `src/pages/`; code used by several pages i
 ## Error handling and feedback
 
 - A **user-initiated** action that can fail (CSV import, refreshing stats with a bad regex filter)
-  surfaces the failure with `toast.error(...)` (`vue-sonner` via shadcn-vue's Sonner — added with
-  the first such action, F3). A silent `catch`, or one that only
+  surfaces the failure with `toast.error(...)` (`vue-sonner` via shadcn-vue's Sonner). A silent `catch`, or one that only
   logs, is not acceptable for user-initiated work.
 - Background failures (an event payload failing to parse) may only log — a toast every second
   would be noise.
@@ -139,4 +137,4 @@ extraction — a trigger to investigate, not a rule. A long template of straight
 
 - `src/components/ui/` (generated) — flag only if hand-modified in the diff under review.
 - `dist/`, `node_modules/`, `pnpm-lock.yaml`, `.claude/`.
-- `src-tauri/` and `VlcTracker.Service/` — other reviewers' scope.
+- `src-tauri/` — `rust-code-reviewer`'s scope.

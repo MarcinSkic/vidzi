@@ -23,7 +23,8 @@ pub struct Scrobble {
     pub scrobble_duration: Option<f64>,
     /// When it was played; `None` for imports and when `saveDate` is off.
     pub played_at: Option<DateTime<Utc>>,
-    /// When the row was written.
+    /// When this record was created: the start of playback for a play (the row itself is written
+    /// later, once the threshold is passed), the time of the import for a CSV row.
     pub created_at: DateTime<Utc>,
 }
 
@@ -49,7 +50,7 @@ impl Scrobble {
     }
 }
 
-/// What the UI gets for a single scrobble (`Models/Api/ScrobbleModel.cs` plus `createdAt`).
+/// What the UI gets for a single scrobble.
 /// Times are already formatted (RFC 3339 UTC, milliseconds, `Z`) so the JSON always has the
 /// same shape — chrono's own serde output drops the fraction when it is zero.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -65,7 +66,7 @@ pub struct ScrobbleModel {
     pub created_at: String,
 }
 
-/// `ScrobbleModel.FromScrobble`. Implementing `From` gives us `ScrobbleModel::from(row)` and
+/// Database row → what the UI gets. Implementing `From` gives us `ScrobbleModel::from(row)` and
 /// `row.into()` for free.
 impl From<Scrobble> for ScrobbleModel {
     fn from(scrobble: Scrobble) -> Self {
@@ -74,7 +75,7 @@ impl From<Scrobble> for ScrobbleModel {
             file_name: scrobble.file_name,
             title: scrobble.title,
             in_repeat: scrobble.in_repeat,
-            // `as i64` truncates toward zero, like the `(int?)` cast in C#.
+            // `as i64` truncates toward zero: the UI shows whole seconds.
             video_duration: scrobble.video_duration.map(|seconds| seconds as i64),
             scrobble_duration: scrobble.scrobble_duration.map(|seconds| seconds as i64),
             played_at: scrobble.played_at.map(format_utc),
@@ -83,7 +84,7 @@ impl From<Scrobble> for ScrobbleModel {
     }
 }
 
-/// Statistics of one file (`Models/Api/ScrobblesGroupedResponse.cs`).
+/// Statistics of one file.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupedByFile {
@@ -95,7 +96,7 @@ pub struct GroupedByFile {
     pub count: i64,
 }
 
-/// Totals over all matching scrobbles (`Models/Api/TotalScrobblingTimeResponse.cs`).
+/// Totals over all matching scrobbles.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TotalTime {
@@ -158,7 +159,7 @@ impl HistoryColumn {
 
 pub type HistorySort = Sort<HistoryColumn>;
 
-/// Newest first, as in C# `GetScrobbles`.
+/// Newest first.
 pub const DEFAULT_HISTORY_SORT: HistorySort = Sort {
     column: HistoryColumn::PlayedAt,
     direction: SortDirection::Desc,
@@ -190,7 +191,7 @@ impl FilesColumn {
 
 pub type FilesSort = Sort<FilesColumn>;
 
-/// Most played first, as in C# `GetScrobblesByFilename`.
+/// Most played first.
 pub const DEFAULT_FILES_SORT: FilesSort = Sort {
     column: FilesColumn::Count,
     direction: SortDirection::Desc,
@@ -209,7 +210,7 @@ const GROUPED_SELECT: &str = "SELECT file_name,
             COUNT(*) AS play_count
      FROM scrobbles";
 
-/// All matching scrobbles, newest first (rows without a date last) — `GetScrobbles`.
+/// All matching scrobbles, newest first (rows without a date last).
 pub fn list(conn: &Connection, filters: &Filters) -> Result<Vec<ScrobbleModel>, AppError> {
     select_scrobbles(conn, &build_where(filters)?, DEFAULT_HISTORY_SORT, None)
 }
@@ -227,7 +228,7 @@ pub fn list_page(
     Ok(PageResult { items, total })
 }
 
-/// Statistics per file, most played first — `GetScrobblesByFilename`.
+/// Statistics per file, most played first.
 pub fn group_by_file(conn: &Connection, filters: &Filters) -> Result<Vec<GroupedByFile>, AppError> {
     select_grouped(conn, &build_where(filters)?, DEFAULT_FILES_SORT, None)
 }
@@ -314,7 +315,7 @@ fn select_grouped(
     page: Option<PageRequest>,
 ) -> Result<Vec<GroupedByFile>, AppError> {
     let mut params = clause.params.clone();
-    // `file_name` is unique per group, so it breaks ties (C# left them in unspecified order).
+    // `file_name` is unique per group, so it breaks ties: the order stays the same between pages.
     let sql = format!(
         "{GROUPED_SELECT}{} GROUP BY file_name{}{}",
         clause.sql,
@@ -339,10 +340,10 @@ fn select_grouped(
     Ok(result)
 }
 
-/// Total video length and total watched time — `GetTotalScrobblingTime`.
+/// Total video length and total watched time.
 pub fn total_time(conn: &Connection, filters: &Filters) -> Result<TotalTime, AppError> {
     let clause = build_where(filters)?;
-    // TOTAL() is 0.0 for no rows (SUM would be NULL), matching EF's SumAsync.
+    // TOTAL() is 0.0 for no rows (SUM would be NULL, which `f64` cannot hold).
     let sql = format!(
         "SELECT TOTAL(COALESCE(video_duration, 0)),
                 TOTAL(COALESCE(scrobble_duration, video_duration, 0))
@@ -522,7 +523,7 @@ mod tests {
     }
 
     #[test]
-    fn group_by_file_matches_csharp_aggregates() {
+    fn group_by_file_computes_average_totals_and_counts() {
         let conn = fixture();
         let groups = group_by_file(&conn, &Filters::default()).unwrap();
         #[rustfmt::skip]
@@ -615,7 +616,7 @@ mod tests {
                 file_name: "a.mkv".into(),
                 title: Some("A".into()),
                 in_repeat: true,
-                // truncated like `(int?)` in C#
+                // truncated, not rounded
                 video_duration: Some(91),
                 scrobble_duration: Some(90),
                 played_at: Some("2026-12-01T12:15:01.000Z".into()),

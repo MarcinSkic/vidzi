@@ -1,18 +1,27 @@
-//! The scrobbling state machine, ported from `ScrobblerBackgroundService.cs`.
+//! The scrobbling state machine: decides from VLC's answers what counts as a play.
 //!
 //! **Pure:** no I/O and no system clock. [`Engine::step`] gets one VLC poll and the current time
 //! and returns what should happen (`Vec<Effect>`); `scrobbler::service` performs the effects
 //! (database, status). That split is what makes the logic testable without VLC or a database.
 //!
-//! The comments `// C#: Name` point to the C# method each part comes from; they go away in F5
-//! together with the C# reference. The structure follows C#; deliberate differences:
-//! - **B5 fix:** identity = VLC playlist item + file name; title refreshed until the save (Q11);
-//! - **F2.1** (plan, decisions 2026-12-16): file length from VLC's `length` with the median
-//!   estimate only as a fallback (Q2, Q3); simpler seek-back arithmetic (Q5); a small seek back
-//!   after the save keeps the scrobble (Q6); `in_repeat` taken at the save (Q7); `stopped`
-//!   counts as paused (Q8); unknown length is `None`, not 0 (Q9); one write when a saved
-//!   scrobble is paused (Q10). Q1, Q4 and Q12 stay as in C# — see the comments there;
-//! - B2(b) checkpoints, and the `TimedOut` / `NothingPlaying` handling.
+//! The rules (B…, Q… and F2.1 are the labels of these decisions in the migration plan):
+//! - **Identity:** one scrobble = one VLC playlist item + file name (B5). A change of either
+//!   starts a new scrobble. The title is refreshed until the save, as VLC may send it late (Q11).
+//! - **Watched time:** every poll in the `playing` state adds one second — a count of polls, not
+//!   a clock (Q1). `paused` and `stopped` do not count (Q8).
+//! - **File length:** VLC's `length`; only when VLC does not report it (streams), the median of
+//!   estimates from how fast the position moves (Q2, Q3). Unknown length is `None`, not 0 (Q9).
+//! - **Save:** one insert, once the watched share of the file exceeds the threshold from the
+//!   settings; with an estimated length only after 7 estimates (Q3). `in_repeat` is VLC's
+//!   "repeat one" at that moment (Q7).
+//! - **Seek back:** before the save it takes the skipped part back (Q5), also when the seek
+//!   happened during a pause (Q4). After the save it starts a new scrobble only if the rest of
+//!   the file can still reach the threshold, e.g. a loop (Q6).
+//! - **After the save** the watched time is written again every `DURATION_CHECKPOINT_SECS` (B2b),
+//!   once on a pause (Q10), and when the scrobble or the app ends (B2a). It never exceeds the
+//!   file length.
+//! - **No usable answer:** VLC closed, an unreadable answer or nothing loaded (Stop, Q12) ends
+//!   the current scrobble; a wrong password or a timeout keeps it and only changes the status.
 
 use std::collections::VecDeque;
 
@@ -22,13 +31,12 @@ use uuid::Uuid;
 use crate::db::scrobbles::{Scrobble, ScrobbleModel};
 use crate::vlc::models::{PlaybackState, VlcMeta, VlcPoll, VlcStatus};
 
-/// C#: `ServiceFrequency` — seconds between polls. `current_duration` grows by this much per
-/// counted poll.
+/// Seconds between polls. `current_duration` grows by this much per counted poll.
 ///
-/// F2.1 Q1 — stays a tick count rather than wall-clock time or VLC's `time`: at `rate` 1 it
+/// F2.1 Q1: a tick count rather than wall-clock time or VLC's `time`: at `rate` 1 it
 /// matched VLC exactly in the manual test (227 s vs 228 s, 67 s vs 67 s).
 const SERVICE_FREQUENCY: f64 = 1.0;
-/// C#: `TotalDurationQueueCapacity` — how many length estimates the median is taken from.
+/// How many length estimates the median is taken from.
 const TOTAL_DURATION_QUEUE_CAPACITY: usize = 7;
 /// B2(b): once a scrobble is saved, its watched time is written again this often, so a crash,
 /// a killed process or a Windows logoff loses at most this many seconds.
@@ -44,39 +52,41 @@ pub struct EngineSettings {
 /// What the service should do after a step.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
-    /// Write a new scrobble (C#: `AddScrobbleAsync`).
+    /// Write a new scrobble.
     Insert(Scrobble),
-    /// Store how long the scrobble was watched (C#: `UpdateScrobbleAsync`).
+    /// Store how long the scrobble was watched.
     UpdateDuration { id: String, seconds: f64 },
-    /// New status for the UI (C#: `SetStatus`).
+    /// New status for the UI.
     Status(StatusUpdate),
 }
 
-/// C#: `Models/Api/Status` without the start-up warnings (those belong to `crate::status`).
+/// The engine's part of the status: everything but the start-up warnings, which belong to
+/// `crate::status`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatusUpdate {
     pub message: String,
     pub current_scrobble: Option<ScrobbleModel>,
     pub scrobble_duration: f64,
-    /// `None` while the length of the file is unknown (F2.1 Q9; C# showed 0).
+    /// `None` while the length of the file is unknown (F2.1 Q9).
     pub total_duration: Option<f64>,
-    /// The current scrobble has a row in the database (not in C#; the tray shows a ✓, F3).
+    /// The current scrobble has a row in the database (the tray shows a ✓).
     pub current_scrobble_saved: bool,
 }
 
-/// Engine state — the private fields of the C# service, plus what the fixes need.
+/// Engine state: the current scrobble and what is needed to count and save it.
 #[derive(Debug, Default)]
 pub struct Engine {
-    /// C#: `_currentScrobble`
+    /// The scrobble being counted; `None` when nothing is loaded in VLC.
     current: Option<Scrobble>,
-    /// C#: `_currentDuration` — counted seconds of the current scrobble.
+    /// Counted seconds of the current scrobble.
     current_duration: f64,
-    /// C#: `_lastPosition`
+    /// Position (0.0–1.0) at the last counted poll, or where the scrobble started. A smaller one
+    /// now means a seek back.
     last_position: f64,
-    /// C#: `_currentScrobbleSaved`
+    /// The current scrobble has been inserted into the database.
     saved: bool,
-    /// C#: `_totalDurationQueue` — recent estimates of the file length in seconds. Since F2.1
-    /// only a fallback for when VLC does not report `length`.
+    /// Recent estimates of the file length in seconds — only a fallback for when VLC does not
+    /// report `length`.
     total_duration_queue: VecDeque<f64>,
     /// F2.1 Q2: the file length VLC reported (`length` > 0), if it did.
     vlc_length: Option<f64>,
@@ -94,7 +104,7 @@ impl Engine {
         Self::default()
     }
 
-    /// One poll of VLC (C#: one pass of the loop in `ExecuteAsync`).
+    /// Takes in one poll of VLC and returns what to do about it.
     pub fn step(
         &mut self,
         poll: VlcPoll,
@@ -111,22 +121,21 @@ impl Engine {
                 // `vlc::models::parse_status` never builds this, but the type allows it.
                 None => self.nothing_playing(&mut effects),
             },
-            // C#: `continue` after a 401 — no reset, the current scrobble stays.
+            // No reset: a wrong password says nothing about playback, so the scrobble stays.
             VlcPoll::Unauthorized => {
                 self.set_status("Can't connect to VLC: incorrect password", &mut effects);
             }
-            // Not in C# (there a timeout was an unhandled `TaskCanceledException` that stopped
-            // the loop). A busy VLC must not cost an unsaved scrobble its progress, so — like a
-            // 401 — only the status changes and this poll is not counted.
+            // A busy VLC must not cost an unsaved scrobble its progress, so — like a 401 —
+            // only the status changes and this poll is not counted.
             VlcPoll::TimedOut => {
                 self.set_status("VLC is not responding", &mut effects);
             }
-            // C#: `catch (HttpRequestException)`.
+            // VLC was closed, which ends the play.
             VlcPoll::Unreachable => {
                 self.reset(&mut effects);
                 self.set_status("VLC is disabled", &mut effects);
             }
-            // C#: `catch (JsonException)`. The service logs the reason as a warning.
+            // We no longer know what is playing. The service logs the reason as a warning.
             VlcPoll::Malformed(_) => {
                 self.reset(&mut effects);
                 self.set_status("Could not deserialize VLC status as video", &mut effects);
@@ -143,17 +152,17 @@ impl Engine {
         effects
     }
 
-    /// In C# a missing `information` was a `JsonException`: the same reset, but this is a
-    /// normal situation (VLC open, nothing loaded), so it gets its own message and no warning.
+    /// VLC is open, but nothing is loaded. The same reset as for an unreadable answer, but this
+    /// is a normal situation, so it gets its own message and no warning.
     ///
-    /// F2.1 Q12 — stays: Stop in VLC (which also ends up here) ends an unsaved play, and its
+    /// F2.1 Q12: Stop in VLC (which also ends up here) ends an unsaved play, and its
     /// progress is gone. Stop is a deliberate "I'm done", unlike a pause.
     fn nothing_playing(&mut self, effects: &mut Vec<Effect>) {
         self.reset(effects);
         self.set_status("Nothing is playing in VLC", effects);
     }
 
-    // C#: AnalyzeVlcStatus
+    /// A poll with a file loaded: new scrobble, pause, seek back or one more counted second.
     fn analyze(
         &mut self,
         status: &VlcStatus,
@@ -162,9 +171,9 @@ impl Engine {
         settings: &EngineSettings,
         effects: &mut Vec<Effect>,
     ) {
-        // B5 fix (C# compared the file name only): the identity of a scrobble is the file name
-        // *and* VLC's playlist item. Every track of an audio CD has the same "file name" (`H:\`),
-        // but its own `currentplid`; looping or seeking keeps the `currentplid`.
+        // B5 fix: the identity of a scrobble is the file name *and* VLC's playlist item. Every
+        // track of an audio CD has the same "file name" (`H:\`), but its own `currentplid`;
+        // looping or seeking keeps the `currentplid`.
         // Decided first and acted on after the `match`: `set_new_scrobble` needs `&mut self`,
         // which is not allowed while `&self.current` is still borrowed by the `match`.
         let new_scrobble_message = match &self.current {
@@ -187,8 +196,8 @@ impl Engine {
         self.try_calculate_total_duration(status.position);
         self.refresh_unsaved(&meta);
 
-        // F2.1 Q8: `stopped` does not count either (C# counted it like `playing`).
-        // F2.1 Q4 — stays: `last_position` is not updated here, so a seek back during the pause
+        // F2.1 Q8: `stopped` does not count either.
+        // F2.1 Q4: `last_position` is not updated here, so a seek back during the pause
         // is still taken back once playback resumes. (A seek forward adds one odd length
         // estimate, which does not matter once VLC reports `length`.)
         if status.state != PlaybackState::Playing {
@@ -203,7 +212,7 @@ impl Engine {
             return;
         }
 
-        // C# showed "VLC is paused" here too (its `TotalDuration == 0`).
+        // Without the length there is no threshold to compare with, so nothing is counted yet.
         let Some(total_duration) = self.total_duration() else {
             self.set_status("Measuring the file length", effects);
             return;
@@ -213,7 +222,7 @@ impl Engine {
         // F2.1 Q6: after the save, a seek back is a new play only if the rest of the file from
         // the new position can still reach the threshold (at 0.7: back into the first 30 %,
         // e.g. a loop). A smaller seek back keeps the scrobble and counting goes on; the stored
-        // time is capped at the file length anyway. C# started a new scrobble on any seek back.
+        // time is capped at the file length anyway.
         if moved_back
             && self.saved
             && 1.0 - status.position >= settings.percentage_required_to_scrobble
@@ -225,8 +234,7 @@ impl Engine {
 
         if moved_back && !self.saved {
             // Seek back before the save: take back the skipped part. This poll is not counted
-            // on top, but the result never drops below one poll. F2.1 Q5: the same result as
-            // C#'s `max(current - skipped - 1, 0)` followed by `+ 1`, written plainly.
+            // on top, but the result never drops below one poll (F2.1 Q5).
             let skipped = (self.last_position - status.position) * total_duration;
             self.current_duration = (self.current_duration - skipped).max(SERVICE_FREQUENCY);
         } else {
@@ -248,8 +256,8 @@ impl Engine {
         {
             if let Some(scrobble) = self.current.as_mut() {
                 // `refresh_unsaved` above already set `video_duration` from `total_duration`.
-                // F2.1 Q7: `in_repeat` = VLC's "repeat one" at the moment of the save (C# took
-                // it when the play started, so turning repeat on mid-play did not count).
+                // F2.1 Q7: `in_repeat` = VLC's "repeat one" at the moment of the save, not
+                // at the start of the play, so turning repeat on mid-play counts too.
                 scrobble.in_repeat = status.repeat;
                 effects.push(Effect::Insert(scrobble.clone()));
                 self.saved = true;
@@ -287,8 +295,8 @@ impl Engine {
         }
     }
 
-    /// B2(b) — not in C#. Every `DURATION_CHECKPOINT_SECS` after the insert, store the watched
-    /// time with the same value a flush would write.
+    /// B2(b): every `DURATION_CHECKPOINT_SECS` after the insert, store the watched time with the
+    /// same value a flush would write.
     fn try_checkpoint(&mut self, now: DateTime<Utc>, effects: &mut Vec<Effect>) {
         let Some(last_checkpoint) = self.last_checkpoint else {
             return;
@@ -299,8 +307,8 @@ impl Engine {
         }
     }
 
-    // C#: TryCalculateTotalDuration — one length estimate from how far the position moved
-    // in one poll: moved 1/90 of the file in 1 s → the file is 90 s long.
+    /// Adds one length estimate from how far the position moved in one poll: moved
+    /// 1/90 of the file in 1 s → the file is 90 s long.
     fn try_calculate_total_duration(&mut self, position: f64) {
         let position_change = position - self.last_position;
         if position_change == 0.0 {
@@ -319,7 +327,7 @@ impl Engine {
     }
 
     /// The length of the current file in seconds, `None` while unknown.
-    /// F2.1 Q2: VLC's `length` when it reports one; otherwise (streams) the C# estimate —
+    /// F2.1 Q2: VLC's `length` when it reports one; otherwise (streams) our estimate —
     /// the median of the queue (the upper middle for an even count), which ignores a single
     /// odd estimate, e.g. after a seek forward.
     fn total_duration(&self) -> Option<f64> {
@@ -333,19 +341,20 @@ impl Engine {
     }
 
     /// F2.1 Q3: VLC's `length` can be trusted from the first answer; the estimate only once
-    /// the queue is full (C# required that always, so files shorter than ~7 s never counted).
+    /// the queue is full. Requiring a full queue always would mean that files shorter than
+    /// ~7 s never count.
     fn length_is_reliable(&self) -> bool {
         self.vlc_length.is_some()
             || self.total_duration_queue.len() == TOTAL_DURATION_QUEUE_CAPACITY
     }
 
-    /// `video_duration` of the row: whole seconds, as C#'s `(int)TotalDuration`. VLC's
-    /// `length` is whole seconds already; the truncation matters only for the estimate.
+    /// `video_duration` of the row: whole seconds. VLC's `length` is whole seconds
+    /// already; the truncation matters only for the estimate.
     fn video_duration(&self) -> Option<f64> {
         self.total_duration().map(f64::trunc)
     }
 
-    // C#: SetNewScrobble
+    /// Flushes the current scrobble and starts a new one from this poll.
     fn set_new_scrobble(
         &mut self,
         status: &VlcStatus,
@@ -380,7 +389,7 @@ impl Engine {
         });
     }
 
-    // C#: ResetCurrentScrobble
+    /// Flushes and drops the current scrobble: nothing is playing any more.
     fn reset(&mut self, effects: &mut Vec<Effect>) {
         self.try_save_current_scrobble_time(effects);
 
@@ -400,7 +409,7 @@ impl Engine {
     }
 
     /// The watched time to store. `min` guards against VLC freezing (the count keeps growing,
-    /// the file does not) — F2.1 Q9 keeps this C# cap.
+    /// the file does not) — F2.1 Q9.
     fn watched_seconds(&self) -> f64 {
         match self.total_duration() {
             Some(total_duration) => self.current_duration.min(total_duration),
@@ -416,7 +425,7 @@ impl Engine {
         }
     }
 
-    // C#: TrySaveCurrentScrobbleTime — only a saved scrobble has a row to update.
+    /// Stores the watched time. Only a saved scrobble has a row to update.
     fn try_save_current_scrobble_time(&mut self, effects: &mut Vec<Effect>) {
         if !self.saved {
             return;
@@ -434,7 +443,7 @@ impl Engine {
         });
     }
 
-    // C#: SetStatus — a snapshot of the current scrobble and both durations.
+    /// Reports a message with a snapshot of the current scrobble and both durations.
     fn set_status(&self, message: &str, effects: &mut Vec<Effect>) {
         effects.push(Effect::Status(StatusUpdate {
             message: message.to_string(),
@@ -447,8 +456,7 @@ impl Engine {
 }
 
 /// B5 fix: has VLC moved to another playlist item? When either id is unknown (an old VLC or an
-/// odd answer without `currentplid`) we cannot tell, so only the file name decides — the old
-/// behaviour.
+/// odd answer without `currentplid`) we cannot tell, so only the file name decides.
 fn plid_changed(current: Option<i64>, new: Option<i64>) -> bool {
     match (current, new) {
         (Some(current), Some(new)) => current != new,
@@ -673,8 +681,8 @@ mod tests {
 
     #[test]
     fn video_duration_is_the_length_from_vlc() {
-        // F2.1 Q2: an 82 s file; the estimate from positions k/82 is not exact (C# stored 80
-        // for such a file in the manual test), VLC's `length` is.
+        // F2.1 Q2: an 82 s file; the estimate from positions k/82 is not exact (it gave 80 for
+        // such a file in a manual test), VLC's `length` is.
         let mut run = Run::new();
         let effects = run.play(FILE, 82.0, 0, 60);
         let inserted = inserts(&effects);
@@ -724,7 +732,7 @@ mod tests {
 
     #[test]
     fn stopped_state_does_not_count() {
-        // F2.1 Q8: C# counted `stopped` like `playing`.
+        // F2.1 Q8: like `paused`, `stopped` adds nothing to the watched time.
         let mut run = Run::new();
         run.play(FILE, 64.0, 0, 10);
         let effects = run.tick(poll(FILE, None, 11.0 / 64.0, PlaybackState::Stopped));
@@ -803,7 +811,7 @@ mod tests {
     #[test]
     fn small_seek_back_after_save_keeps_the_scrobble() {
         // F2.1 Q6: from 50 % only 50 % is left — not enough for 70 %, so the same scrobble
-        // goes on counting (C# started a new one on any seek back).
+        // goes on counting.
         let mut run = Run::new();
         let effects = run.play(FILE, 64.0, 0, 50);
         let id = inserts(&effects)[0].id.clone();
@@ -931,7 +939,7 @@ mod tests {
 
     #[test]
     fn estimate_path_saves_after_seven_estimates() {
-        // Fallback path: the C# rules — the median as the length, 7 estimates required.
+        // Fallback path (no `length` from VLC): the median as the length, 7 estimates required.
         let mut run = Run::new();
         let effects = run.play_estimated(FILE, 64.0, 0, 45);
         let inserted = inserts(&effects);
@@ -1178,7 +1186,7 @@ mod tests {
     #[test]
     fn flush_is_capped_at_the_file_length() {
         // VLC frozen at the end of the file while still "playing": the count grows, the
-        // stored watched time stays at the length (C#: Math.Min; F2.1 Q9 keeps it).
+        // stored watched time stays at the length (F2.1 Q9).
         let mut run = Run::new();
         run.play(FILE, 64.0, 0, 50);
         for _ in 0..30 {

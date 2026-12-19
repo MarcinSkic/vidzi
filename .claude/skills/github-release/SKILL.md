@@ -1,6 +1,6 @@
 ---
 name: github-release
-description: "Create a GitHub release for Vidzi (the app in this repo, formerly VLC Tracker / vlc-scrobbler). TRIGGER when: user asks to create a release, publish a version, cut a release, 'zrób release', 'utwórz release', 'wydaj wersję'."
+description: "Create a GitHub release for Vidzi (the app in this repo, successor of VLC Tracker). TRIGGER when: user asks to create a release, publish a version, cut a release, 'zrób release', 'utwórz release', 'wydaj wersję'."
 ---
 
 # GitHub Release Workflow
@@ -16,8 +16,8 @@ Read `.claude/skills/github-release/changelog-example.md` for the CHANGELOG form
 
 All commands run from the repo root (`REPO_ROOT=$(git rev-parse --show-toplevel)`) unless noted.
 Make sure you are on `main` with a clean working tree (apart from what this release changes); if
-not, stop and ask. The first Tauri release also comes from `main`, after `refactor/tauri` is
-merged (plan, F5).
+not, stop and ask. This holds for the first release too: it is made after `refactor/tauri` is
+merged into `main`.
 
 ## 1. Determine the previous version
 
@@ -27,10 +27,9 @@ git tag --sort=-version:refname | head -1
 
 A tag → that is `{PREV_VERSION}`, and the log in step 2 starts at it.
 
-**No tag = the first Tauri release.** The previous release is the last one of the C# version,
-marked only by its commit. Read its version from that commit, not from the working tree (the
-`.csproj` is deleted in F5, and `src-tauri/Cargo.toml` holds a development version that was never
-released):
+**No tag = the first release of Vidzi.** The previous release is the last one of the C# version
+(VLC Tracker), marked only by its commit. Read its version from that commit: the `.csproj` exists
+only in git history, and `src-tauri/Cargo.toml` holds a development version that was never released.
 
 ```bash
 PREV_COMMIT=$(git log --grep='^build: release' -1 --format=%H)
@@ -54,20 +53,19 @@ Compute each bump from `{PREV_VERSION}` and ask with 3 options, recommendation f
 "(Recommended)" and a one-line reason in each description. Save the answer as `{VERSION}` in the
 form `vX.Y.Z` and `{NUMERIC_VERSION}` = `X.Y.Z`.
 
-First Tauri release: recommend `v1.0.0` (the rewrite is the boundary, plan D10); the decision is
-the user's.
+First release of Vidzi: do not ask, the version is `v1.0.0` (decided by the user on 2026-12-19).
 
 ## 4. Ask for changelog description
 
 Ask the user for the release description as raw Markdown. Save as `{CHANGELOG_BODY}`.
 
-First Tauri release: `{CHANGELOG_BODY}` must also contain this (D12; show it to the user):
+First release of Vidzi: `{CHANGELOG_BODY}` must also contain this (show it to the user):
 
 ```markdown
 ## Upgrading from VLC Tracker
 
-**Uninstall the old version first** (Windows Settings → Apps → VlcTracker), then install Vidzi.
-With both running, every play is counted twice. Vidzi does not read the old database or settings.
+Vidzi has its own database and settings and does not read the old ones. You can uninstall the old
+version in Windows Settings → Apps → VlcTracker.
 ```
 
 Later releases: remind the user that choosing "Uninstall before installing" in the installer drops
@@ -103,7 +101,7 @@ If `CHANGELOG.md` does not exist, create it. Otherwise confirm its first `## v` 
 ```
 
 Omit the Full Changelog line when `{PREV_VERSION}` has no tag on GitHub (the compare link would be
-dead) — so always in the first Tauri release.
+dead) — so always in the first release of Vidzi.
 
 ## 7. Commit and push — ask first
 

@@ -1,4 +1,4 @@
-//! The part of VLC's `/requests/status.json` the scrobbler reads (`Models/Vlc/*.cs`).
+//! The part of VLC's `/requests/status.json` the scrobbler reads.
 //! Every other field of the response is ignored.
 
 use serde::Deserialize;
@@ -6,24 +6,24 @@ use serde::Deserialize;
 /// One answer of `status.json`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct VlcStatus {
-    /// Playback position as a fraction of the file, 0.0–1.0. Missing → 0, as in C#.
+    /// Playback position as a fraction of the file, 0.0–1.0. Missing → 0.
     #[serde(default)]
     pub position: f64,
     /// Length of the file in whole seconds; 0 when unknown (nothing playing, streams).
-    /// Not used by C# (it estimated the length); the engine prefers it since F2.1 (Q2).
+    /// The engine prefers it to its own estimate (F2.1 Q2).
     #[serde(default)]
     pub length: f64,
-    /// VLC's "repeat one" toggle. Missing → false, as in C#.
+    /// VLC's "repeat one" toggle. Missing → false.
     #[serde(default)]
     pub repeat: bool,
     pub state: PlaybackState,
     /// Id of the playlist item being played (`-1` when nothing is). Changes on every track
-    /// change, stays on loop and seek — part of the scrobble identity (B5 fix). Not in C#;
-    /// optional because older VLC versions or odd answers may lack it.
+    /// change, stays on loop and seek — part of the scrobble identity (B5 fix).
+    /// Optional because older VLC versions or odd answers may lack it.
     #[serde(default, rename = "currentplid")]
     pub current_plid: Option<i64>,
     /// `None` when VLC is open but nothing is loaded — VLC then leaves the key out.
-    /// C# treated that as a deserialization error; here it is `VlcPoll::NothingPlaying`.
+    /// That is a normal situation, not a broken answer: it becomes `VlcPoll::NothingPlaying`.
     pub information: Option<VlcInformation>,
 }
 
@@ -39,12 +39,12 @@ pub struct VlcCategory {
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct VlcMeta {
-    /// Required, like `required string FileName` in C#: without it the answer is `Malformed`.
+    /// Required (a scrobble is nothing without it): when missing, the answer is `Malformed`.
     pub filename: String,
     pub title: Option<String>,
 }
 
-/// `state` of `status.json` (B4 — a raw string with a TODO in C#).
+/// `state` of `status.json` as an enum, so the engine cannot misspell a state (B4).
 /// `from = "String"`: serde first reads a plain string, then converts it with the
 /// `From<String>` below, so an unknown value is not an error but `Stopped` (+ a log line).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -73,7 +73,8 @@ impl From<String> for PlaybackState {
 }
 
 /// The outcome of one poll of VLC — what the scrobbler engine reacts to.
-/// Each variant matches a branch of `ScrobblerBackgroundService.ExecuteAsync` in C#.
+/// They are separate variants because the engine treats them differently: some end the current
+/// scrobble, others only change the status message.
 #[derive(Debug, Clone, PartialEq)]
 pub enum VlcPoll {
     /// A file is loaded (`information` present).
@@ -240,7 +241,7 @@ mod tests {
             parse_status(body.as_bytes()),
             VlcPoll::Malformed(_)
         ));
-        // `state` is required, as in C#
+        // `state` is required: without it we cannot tell whether to count
         assert!(matches!(
             parse_status(br#"{"position":0.1}"#),
             VlcPoll::Malformed(_)
