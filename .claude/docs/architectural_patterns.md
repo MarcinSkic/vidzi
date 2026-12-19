@@ -6,7 +6,7 @@ Rust paths are relative to `src-tauri/src/`, frontend paths start with `src/`. T
 
 ## Process shape and start-up — `lib.rs`
 
-One process: a Tauri app with a tray icon, one window (hidden until asked for) and one background task that polls VLC. They share the SQLite connection (`Mutex<Connection>`) and the live status (`StatusState`), both managed as Tauri state.
+One process: a Tauri app with a tray icon, one window (hidden until asked for) and the scrobbler: a loop fed by background tasks that poll the players. They share the SQLite connection (`Mutex<Connection>`) and the live status (`StatusState`), both managed as Tauri state.
 
 `run()` registers the single-instance plugin **first**, so a second launch shows the window of the running app and exits before anything else starts (B1). `setup` then calls `init`, whose order matters:
 
@@ -22,28 +22,44 @@ An error from `init` goes to `report_startup_failure` (log, stderr, `startup-err
 
 **Closing.** The window's X only hides it. "Quit" raises `ExitRequested`; `on_exit_requested` holds the exit, tells the scrobbler to stop and waits up to `EXIT_FLUSH_TIMEOUT` (3 s) for its last write (see the write queue below), then exits again. `ScrobblerHandle::stop` works only once, which lets that second request through. A Windows logoff gives only `RunEvent::Exit`, with no time to flush — the checkpoints below cover it, but writes still waiting in the queue are lost.
 
+## What a player says — `player.rs`
+
+Each player has an adapter (`vlc/`, `mpv/`) whose `poll` never fails: every outcome is a `PlayerPoll`. The engine knows only this type.
+
+| `PlayerPoll` | VLC | mpv | Engine reaction |
+|---|---|---|---|
+| `Snapshot` | a file is loaded (`information` present) | a file is loaded | `analyze`, see below |
+| `NothingPlaying` | no `information` (empty, Stop, end of file) | `idle-active` | reset |
+| `Unreachable` | no connection: closed or its web interface off | the pipe is gone, or a new connection fails as well | reset |
+| `Malformed` | invalid JSON, a missing required field, HTTP status other than 2xx/401 | invalid JSON, a line over 16 MiB, no `pause` or `idle-active` | reset, reason logged as a warning |
+| `Unauthorized` | 401 | never | only the status message changes |
+| `TimedOut` | connected, but no answer within 5 s | no answer within 1 s, or the pipe is busy | only the status message changes, so a busy player costs no progress |
+| `Loading` | never | a file is being opened, or a stream waits for data | like `TimedOut`, with its own message |
+
+**Reset** stores the watched time of a saved scrobble and drops the current one; unsaved progress is lost (Q12).
+
+`PlayerSnapshot` has the identity (`item_id`, `key`), `file_name`, `title`, the raw `address`, `live`, the position (0–1), the length (`None` = unknown; an adapter must never give 0), the state (`Playing`, `Paused`, `Stopped`) and `repeat` (of one file).
+
 ## Polling VLC — `vlc/`
 
-`VlcClient::poll` GETs `http://localhost:{vlcPort}/requests/status.json` with Basic auth (empty user, `vlcPassword`). It never fails; every outcome is a `VlcPoll`:
+`VlcClient::poll` GETs `http://localhost:{vlcPort}/requests/status.json` with Basic auth (empty user, `vlcPassword`). The 1 s connect timeout is deliberate: Windows takes about 2 s to refuse a closed port, and a connect timeout counts as `Unreachable`. An unknown `state` becomes `Stopped` with a log warning. `key` is the file name; `live` is always `None`.
 
-| `VlcPoll` | When | Engine reaction |
-|---|---|---|
-| `Status` | a file is loaded (`information` present) | `analyze`, see below |
-| `NothingPlaying` | VLC answers without `information` (empty, Stop, end of file) | reset |
-| `Unreachable` | no connection: VLC closed or its web interface off | reset |
-| `Malformed` | invalid JSON, a missing required field, HTTP status other than 2xx/401 | reset, reason logged as a warning |
-| `Unauthorized` | 401 | only the status message changes |
-| `TimedOut` | connected, but no answer within 5 s | only the status message changes, so a busy VLC costs no progress |
-
-**Reset** stores the watched time of a saved scrobble and drops the current one; unsaved progress is lost (Q12). The 1 s connect timeout is deliberate: Windows takes about 2 s to refuse a closed port, and a connect timeout counts as `Unreachable`.
-
-`PlaybackState` is `Playing`, `Paused` or `Stopped`; an unknown value becomes `Stopped` with a log warning.
-
-**The address of the file** (#19) is not in `status.json`, only its name. The client takes it from `playlist.json`, a tree of folders (`children`) and items (`uri`), where it looks for the item whose `id` (a number written as text) equals `currentplid`, and puts the raw `uri` in `VlcStatus.location`. `LocationCache` (`vlc/location.rs`) decides when to ask:
+**The address of the file** (#19) is not in `status.json`, only its name. The client takes it from `playlist.json`, a tree of folders (`children`) and items (`uri`), where it looks for the item whose `id` (a number written as text) equals `currentplid`, and puts the raw `uri` in `address`. `LocationCache` (`vlc/location.rs`) decides when to ask:
 
 - once per playlist item: again only when `currentplid` or the file name changes. The known address is given with every poll of that item;
-- each request has 1 s, because counting waits for it. After 3 failed attempts (also when the item or its `uri` is missing) the client gives up on that item with one warning. A failure never changes the `VlcPoll`, so the scrobble still counts, just without a location. VLC may need more than 1 s to list a very large playlist: the item then has no location, and up to about 3 s of watching may go uncounted;
+- each request has 1 s, because counting waits for it. After 3 failed attempts (also when the item or its `uri` is missing) the client gives up on that item with one warning. A failure never changes the `PlayerPoll`, so the scrobble still counts, just without a location. VLC may need more than 1 s to list a very large playlist: the item then has no location, and up to about 3 s of watching may go uncounted;
 - `Unreachable` and `NothingPlaying` clear the cache, because VLC numbers its items from the start again after a restart.
+
+## Polling mpv — `mpv/`
+
+mpv has no pipe by default, and `input-ipc-server` is one name for all windows. The script `mpv/vidzi-ipc.lua` therefore gives each window its own pipe, `vidzi-mpv-<pid>`, unless the user has set that option; such a window is not tracked. Users copy the script themselves ([mpv/README.md](../../mpv/README.md)).
+
+`MpvClient` keeps one connection per window. A poll writes all `get_property` commands at once (one JSON per line) and reads until each `request_id` is answered, skipping events. The pipe is taken out of the client for that time and put back only after the last answer, so after a timeout, an error or an interrupted poll it is closed and late answers cannot mix with new ones. A connection that turns out to be lost is opened once more within the same poll and time limit, so only a window that is really gone gives `Unreachable`.
+
+- **Changing the file:** for a moment `playlist` already points to the new item while `path` is still the old one. `time-pos` is missing then, and that gives `Loading` before an identity is made of the two. `key` is `path`, `item_id` the `id` of the current `playlist` entry.
+- **No `duration`** although `time-pos` is there: internet radio, or a file just being opened. `ItemMemory` (`mpv/item.rs`) believes it only for an item that never had a length, from the second poll in a row; otherwise `Loading`. The snapshot then has position 0, so the engine shows "Measuring the file length" and counts nothing.
+- **`file_name`** is `filename` for files and `media-title` for streams.
+- **yt-dlp data** (`user-data/mpv/ytdl/…`, up to 700 KB of JSON as text) is read once per stream item, when there is a snapshot: yt-dlp has finished by then. It gives the page address, `live`, and for a broadcast the name without the date that yt-dlp adds to the title. "No such property" is final; a timeout is retried up to 3 attempts and does not change the poll.
 
 ## Where a file comes from — `media_source.rs`
 
@@ -63,46 +79,58 @@ An error from `init` goes to `report_startup_failure` (log, stderr, `startup-err
 
 The heart of the app and the most delicate code. `Engine::step(poll, now, settings)` is **pure**: no I/O, no clock, just state in and `Vec<Effect>` out. Its tests play whole files poll by poll. Change it deliberately, together with a test.
 
-**Identity** (B5) = file name + VLC's playlist item id (`currentplid`). The file name alone is not enough: every track of an audio CD reports the same one (`H:\`). The id survives looping and seeking. If either id is missing, the file name decides.
+**Identity** (B5) = playlist item id + `key` (the file name in VLC, `path` in mpv). The file name alone is not enough: every track of an audio CD in VLC reports the same one (`H:\`). The id survives looping and seeking. If either id is missing, the key decides. `file_name` is not part of it, because the name of a stream may come late or change.
 
-**Length of the file.** VLC's `length` when it is above 0. Otherwise (streams) an estimate: each poll gives `1 s / position change`, and the length is the **median** of the last 7 (`TOTAL_DURATION_QUEUE_CAPACITY`), which ignores a single jump. `length_is_reliable` allows saving at once with VLC's length, but only with a full queue for the estimate.
+**Length of the file.** The one the player reports. Otherwise (streams) an estimate: each poll gives `1 s / position change`, and the length is the **median** of the last 7 (`TOTAL_DURATION_QUEUE_CAPACITY`), which ignores a single jump. `length_is_reliable` allows saving at once with a reported length, but only with a full queue for the estimate.
 
 **Each poll with a file** (`analyze`), in order:
 
 1. No current scrobble, or another identity → `set_new_scrobble` (first stores the watched time of the previous one). Done.
-2. Update the length; while unsaved, also `video_duration`, the title (VLC may send it a poll or two late) and the location with its source. A missing title or location does not wipe a known one. The location is not part of the identity.
-3. Not `Playing` → nothing is counted. The watched time of a saved scrobble is written once if it changed (Q10). `last_position` is kept on purpose, so a seek back during a pause is still seen after it (Q4).
+2. While unsaved, update `file_name`, the title (VLC may send it a poll or two late), the location with its source, and `live`; a missing value does not wipe a known one. Then the length, and while unsaved `video_duration`.
+3. Not `Playing` → nothing is counted. The watched time of a saved scrobble is written once if it changed (Q10). `last_position` is kept on purpose, so a seek back during a pause is still seen after it (Q4). A live broadcast ends here, see below.
 4. Length unknown → status "Measuring the file length".
 5. Position moved **back**:
    - saved, and the rest of the file can still reach the threshold (`1 − position ≥ percentageRequiredToScrobble`; at 0.7, back into the first 30 %, e.g. a loop) → a new scrobble (Q6);
    - saved, smaller seek → the same scrobble, counting goes on;
    - not saved → the skipped part is subtracted, down to 1 s at least.
 6. Otherwise the watched time grows by 1 s. It counts polls, not wall-clock time (Q1).
-7. Not saved, length reliable and `watched / length > percentageRequiredToScrobble` → `Effect::Insert`. **A row exists only from this moment** (or later, if the database fails — see the write queue). `in_repeat` is VLC's "repeat one" at this moment (Q7).
+7. Not saved, length reliable and `watched / length > percentageRequiredToScrobble` → `Effect::Insert`. **A row exists only from this moment** (or later, if the database fails — see the write queue). `in_repeat` is the player's "repeat one" at this moment (Q7).
 
-**Two kinds of writes per scrobble.** `Effect::Insert` has no `scrobble_duration`. `Effect::UpdateDuration` gives it later: every 20 s (`DURATION_CHECKPOINT_SECS`, B2b), when playback pauses, when the scrobble ends, and at shutdown (`Engine::shutdown`, B2a). The value is capped at the file length in case VLC freezes. A crash or logoff therefore loses about 20 s at most, as long as the database accepts writes.
+**Live broadcasts** (`live` = true, known only for mpv). Their length is only how much can be rewound, so `count_live` replaces steps 4–7: each `Playing` poll adds 1 s whatever the position, and the insert comes at `liveMinutesRequiredToScrobble`. There is no length (`video_duration` is NULL), so no cap on the watched time and no new scrobble after a seek back. The value in the scrobble decides: if `live` becomes known before the save, the counted seconds stay and the length is dropped; after the save it no longer changes.
+
+**Two kinds of writes per scrobble.** `Effect::Insert` has no `scrobble_duration`. `Effect::UpdateDuration` gives it later: every 20 s (`DURATION_CHECKPOINT_SECS`, B2b), when playback pauses, when the scrobble ends, and at shutdown (`Engine::shutdown`, B2a). The value is capped at the file length in case the player freezes. A crash or logoff therefore loses about 20 s at most, as long as the database accepts writes.
 
 `played_at` is the start of the play, or NULL when `saveDate` is off.
 
-## Effects and the service loop — `scrobbler/service.rs`
+## Sources and the loop — `scrobbler/sources.rs`, `tracker.rs`, `service.rs`
 
-`run` ticks once a second, polls VLC, feeds the engine and executes its effects: first the writes, then the status, so the status already shows how the save went. `tokio::select!` races the wait *and* the request against the stop signal, so quitting never waits for a slow VLC. After a stall, missed ticks are skipped (`MissedTickBehavior::Delay`), because the engine takes one poll as one second.
+**Polling tasks** (`sources::start`): one for VLC, one per mpv window, one that lists the pipes every second and starts a task for each new window, and one that checks for mpv without our script. A slow or closed player therefore delays nobody else. Each poller ticks once a second and skips missed ticks (`MissedTickBehavior::Delay`), because the engine takes one poll as one second.
+
+They report through one **unbounded** channel: an answer is a counted second, so it must not get lost while the loop waits for a locked database. Each carries the time it came, and the engine gets that as `now`.
+
+**The life of a window:** its task ends with the first `Unreachable`, which also removes its engine. If the pipe is still listed, it is tried again after 10 s; a busy one every second. Refused access (e.g. mpv run as administrator) is logged once and not retried while the pipe exists.
+
+**`Tracker`** knows neither Tauri nor the clock. It has an `Engine` per source, the one `WriteQueue`, and the last status of each source. `shown` picks one by activity, then by the latest change of activity: playing > paused > a problem (wrong password, unreadable answer) > nothing loaded > closed. `TimedOut` and `Loading` keep the place of their source, so the window does not flip to another one and back; new files do not count as a new start either.
+
+**The loop** (`service::run`) takes one event at a time: the tracker handles it, the waiting writes are saved, then the status is shown, so it already reflects how the save went. VLC reports also while closed, so there is always a next round to retry the writes.
 
 | Effect | Action |
 |---|---|
 | `Insert` | `WriteQueue::push_insert` |
 | `UpdateDuration` | `WriteQueue::push_duration` |
-| `Status` | `StatusState::apply`, with the queue |
+| `Status` | kept as the last status of its source |
+
+**Stopping:** `Tracker::finish` closes the channel (a polling task ends when it next tries to send), handles the events still in it and flushes every engine; then `save_before_exit`. Nobody waits for a poll in progress.
 
 ## The write queue — `scrobbler/write_queue.rs`
 
-The **only** way scrobbles of the engine reach the database: the engine decides *what* to save, `WriteQueue` makes sure it gets saved, the service decides *when* to try. The engine does not know about failures; its "saved" means "handed over". The queue lives in memory, knows neither Tauri nor the clock, and is flushed in the same loop round in which something was added, so normally it is empty.
+The **only** way scrobbles of the engines reach the database: the engine decides *what* to save, `WriteQueue` makes sure it gets saved, the service decides *when* to try. The engine does not know about failures; its "saved" means "handed over". The queue lives in memory, knows neither Tauri nor the clock, and is flushed in the same loop round in which something was added, so normally it is empty.
 
 - **Order:** `flush` carries writes out oldest first and removes each only after success. The first temporary error (locked, I/O, disk full, read-only…) stops it, so a watched time never overtakes its insert.
 - **One write per scrobble:** a newer watched time is merged into the write already waiting for that id.
 - **Repeating is safe:** `db::scrobbles::insert_or_set_duration` only sets the watched time when the row is already there. The service relies on it: the blocking thread flushes a copy of the queue, and if that copy never comes back, the original is tried again.
 - **Hopeless writes are dropped** and logged as an error with their full data: a constraint violation, or a watched time of a scrobble without a row (`AppError::ScrobbleNotFound`). Otherwise they would block the queue for good. After a dropped insert, later watched times of that scrobble are dropped and logged too, and the ✓ is shown until the play ends (nothing is waiting any more).
-- **Retry:** after a failure the next attempt waits `SAVE_RETRY_DELAY` (30 s); new writes only join the queue. Later rounds retry whatever VLC is doing. A locked database fails after `BUSY_TIMEOUT` (1 s, `db/mod.rs`), because polling waits for the writes.
+- **Retry:** after a failure the next attempt waits `SAVE_RETRY_DELAY` (30 s); new writes only join the queue. Later rounds retry whatever the players are doing. A locked database fails after `BUSY_TIMEOUT` (1 s, `db/mod.rs`), because the loop waits for the writes.
 - **Log levels:** waiting is a warning, a definitive loss is an error, and both carry what is needed to restore the scrobble by hand (`PendingWrite::describe`: JSON with the column names). Each failed attempt logs one line with the reason and the number of waiting scrobbles; the data ("Waiting to be saved: …") follows only for writes that are new or whose watched time changed since they were last logged (`not_yet_logged`), so a long failure does not rotate the useful logs away. Errors are the dropped writes and what is left at exit.
 - **After a success:** "Scrobbled: …" in the log and one `scrobbles-changed`.
 - **At exit:** `save_before_exit` makes one last attempt, ignoring the delay, with its own limit (`FINAL_SAVE_TIMEOUT`, 1.5 s) to stay within `EXIT_FLUSH_TIMEOUT`. What is still waiting goes to the log as errors with full data, also when it was already logged as a warning: "Not saved before exit" when the attempt failed, "May not have been saved before exit" when it ran out of time, because the blocking thread may still finish the write — look for the id in the database before restoring such a row. There is no copy on disk: a crash or logoff while the database is failing loses the queue.
@@ -111,11 +139,13 @@ The CSV import does not use the queue: it is one transaction, and the user sees 
 
 ## Status, events and tray — `status.rs`, `tray.rs`
 
-`StatusState` (an `Arc<Mutex<LiveStatus>>`, the `Status` plus the start-up warnings) holds the message, the current scrobble, watched and total time, whether it is saved, and `warnings`. It is saved (✓) only when the engine says so **and** its insert is not waiting in the write queue; a waiting watched time keeps the ✓. `warnings` are the unknown keys in `settings.json`, fixed at start-up, plus one about scrobbles waiting for the database while there are any; `LiveStatus` keeps the two apart and rebuilds the list on every update. Every change goes through `StatusState::change`: edit, release the lock, emit the event, refresh the tooltip.
+`StatusState` (an `Arc<Mutex<LiveStatus>>`, the `Status` plus the start-up warnings) holds the message, the current scrobble, watched and total time, whether it is saved, and `warnings`. It is saved (✓) only when the engine says so **and** its insert is not waiting in the write queue; a waiting watched time keeps the ✓. `warnings` are the unknown keys in `settings.json`, fixed at start-up, plus one about scrobbles waiting for the database and one about mpv without our script, while they apply; `LiveStatus` keeps the fixed ones apart and rebuilds the list on every update. `StatusState::apply` runs every loop round, but only a status that differs from the last one is emitted and refreshes the tooltip, after the lock is released.
+
+**mpv without our script** (`mpv/script_check.rs`): every 30 s, when no `vidzi-mpv-*` pipe exists, `tasklist` is asked for `mpv.exe`. The warning goes away with the first pipe, without waiting for the next check. One tracked window is enough for no warning, even if another lacks the script.
 
 | Event | Payload | Sent |
 |---|---|---|
-| `status-changed` | the whole `Status` | after every poll |
+| `status-changed` | the whole `Status` | when it has changed |
 | `scrobbles-changed` | none | after an insert, a watched-time update or a CSV import that added rows |
 
 The tray has a "Show window" / "Quit" menu and a tooltip: product name and message, progress with ✓ once saved, title or file name. Windows allows 127 UTF-16 units, so `tooltip_text` cuts the end. The tray lives on the main thread: `refresh_tooltip` queues the work with `run_on_main_thread` instead of waiting, and reads the status there, so the newest one wins.
@@ -140,16 +170,16 @@ One table, `scrobbles`, with indexes on `file_name` and `played_at`:
 | Column | Meaning |
 |---|---|
 | `id` | lowercase UUID; v4 for new rows, converted rows keep their old GUID |
-| `file_name`, `title` | from VLC's `meta` or the CSV; `title` may be NULL |
+| `file_name`, `title` | from the player or the CSV; `title` may be NULL. For a stream in mpv `file_name` is its title |
 | `played_at` | when the play started; NULL for imports without a date and with `saveDate` off |
 | `created_at` | live: the same start time; CSV: the time of the import; converted rows keep the value of the old database |
-| `video_duration` | length of the file in seconds |
+| `video_duration` | length of the file in seconds; NULL when unknown and for live broadcasts |
 | `scrobble_duration` | seconds actually watched; NULL for imports and until the first update |
 | `in_repeat` | 0 or 1 |
 | `source` | `file`, `stream` or `disc`; NULL when unknown (see `media_source.rs` above) |
 | `location` | full path or URL; NULL when the player or the CSV did not give one |
-| `live` | 0 or 1; NULL when the player does not say, so always for VLC and the CSV |
-| `player` | `vlc` or `mpv` (planned, #21); NULL for the CSV |
+| `live` | 0 or 1, from yt-dlp through mpv; otherwise NULL, so always for files, VLC and the CSV |
+| `player` | `vlc` or `mpv`; NULL for the CSV |
 
 The last four came with v2 of the schema and are NULL in all rows from before it.
 

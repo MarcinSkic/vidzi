@@ -3,105 +3,95 @@
 
 use serde::Deserialize;
 
+use crate::player::{PlaybackState, PlayerPoll, PlayerSnapshot};
+
 /// One answer of `status.json`.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct VlcStatus {
+#[derive(Debug, Deserialize)]
+struct VlcStatus {
     /// Playback position as a fraction of the file, 0.0–1.0. Missing → 0.
     #[serde(default)]
-    pub position: f64,
+    position: f64,
     /// Length of the file in whole seconds; 0 when unknown (nothing playing, streams).
     /// The engine prefers it to its own estimate (F2.1 Q2).
     #[serde(default)]
-    pub length: f64,
+    length: f64,
     /// VLC's "repeat one" toggle. Missing → false.
     #[serde(default)]
-    pub repeat: bool,
-    pub state: PlaybackState,
+    repeat: bool,
+    /// Required: without it we cannot tell whether to count.
+    state: String,
     /// Id of the playlist item being played (`-1` when nothing is). Changes on every track
     /// change, stays on loop and seek — part of the scrobble identity (B5 fix).
     /// Optional because older VLC versions or odd answers may lack it.
     #[serde(default, rename = "currentplid")]
-    pub current_plid: Option<i64>,
+    current_plid: Option<i64>,
     /// `None` when VLC is open but nothing is loaded — VLC then leaves the key out.
-    /// That is a normal situation, not a broken answer: it becomes `VlcPoll::NothingPlaying`.
-    pub information: Option<VlcInformation>,
-    /// The address of the file as VLC gives it (`uri`). Not part of `status.json`: the client
-    /// adds it from `playlist.json`. `None` when it is not known (yet).
-    #[serde(skip)]
-    pub location: Option<String>,
+    /// That is a normal situation, not a broken answer: it becomes `PlayerPoll::NothingPlaying`.
+    information: Option<VlcInformation>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct VlcInformation {
-    pub category: VlcCategory,
+#[derive(Debug, Deserialize)]
+struct VlcInformation {
+    category: VlcCategory,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct VlcCategory {
-    pub meta: VlcMeta,
+#[derive(Debug, Deserialize)]
+struct VlcCategory {
+    meta: VlcMeta,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct VlcMeta {
+#[derive(Debug, Deserialize)]
+struct VlcMeta {
     /// Required (a scrobble is nothing without it): when missing, the answer is `Malformed`.
-    pub filename: String,
-    pub title: Option<String>,
+    filename: String,
+    title: Option<String>,
 }
 
-/// `state` of `status.json` as an enum, so the engine cannot misspell a state (B4).
-/// `from = "String"`: serde first reads a plain string, then converts it with the
-/// `From<String>` below, so an unknown value is not an error but `Stopped` (+ a log line).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(from = "String")]
-pub enum PlaybackState {
-    Playing,
-    Paused,
-    Stopped,
+impl VlcStatus {
+    fn into_poll(self) -> PlayerPoll {
+        let state = playback_state(&self.state);
+        let Some(information) = self.information else {
+            return PlayerPoll::NothingPlaying;
+        };
+        let meta = information.category.meta;
+        PlayerPoll::Snapshot(PlayerSnapshot {
+            item_id: self.current_plid,
+            // In VLC the file name is part of the identity (B5).
+            key: meta.filename.clone(),
+            file_name: meta.filename,
+            title: meta.title,
+            // Not part of `status.json`: the client adds it from `playlist.json`.
+            address: None,
+            // VLC does not say whether a stream is live.
+            live: None,
+            position: self.position,
+            length: (self.length > 0.0).then_some(self.length),
+            state,
+            repeat: self.repeat,
+        })
+    }
 }
 
-impl From<String> for PlaybackState {
-    fn from(value: String) -> Self {
-        match value.as_str() {
-            "playing" => Self::Playing,
-            "paused" => Self::Paused,
-            "stopped" => Self::Stopped,
-            // Since F2.1 (Q8) `Stopped` pauses counting, so an unknown state from a newer VLC
-            // (e.g. "opening", "buffering") stops counting until VLC reports `playing` again —
-            // a deliberate safe default; the warning below tells us when it happens.
-            _ => {
-                log::warn!("Unknown VLC playback state \"{value}\", treated as stopped");
-                Self::Stopped
-            }
+fn playback_state(value: &str) -> PlaybackState {
+    match value {
+        "playing" => PlaybackState::Playing,
+        "paused" => PlaybackState::Paused,
+        "stopped" => PlaybackState::Stopped,
+        // Since F2.1 (Q8) `Stopped` pauses counting, so an unknown state from a newer VLC
+        // (e.g. "opening", "buffering") stops counting until VLC reports `playing` again —
+        // a deliberate safe default; the warning below tells us when it happens.
+        _ => {
+            log::warn!("Unknown VLC playback state \"{value}\", treated as stopped");
+            PlaybackState::Stopped
         }
     }
 }
 
-/// The outcome of one poll of VLC — what the scrobbler engine reacts to.
-/// They are separate variants because the engine treats them differently: some end the current
-/// scrobble, others only change the status message.
-#[derive(Debug, Clone, PartialEq)]
-pub enum VlcPoll {
-    /// A file is loaded (`information` present).
-    Status(VlcStatus),
-    /// VLC answered, but nothing is loaded (no `information`).
-    NothingPlaying,
-    /// HTTP 401 — wrong `vlcPassword`.
-    Unauthorized,
-    /// No connection: VLC closed or its web interface off.
-    Unreachable,
-    /// Connected, but VLC did not answer in time (busy seeking or opening a file).
-    TimedOut,
-    /// An answer we cannot use: invalid JSON, a missing required field, or an HTTP status other
-    /// than 2xx/401. The text says what was wrong (for the log).
-    Malformed(String),
-}
-
-/// Turns the body of a successful `status.json` answer into a [`VlcPoll`].
-pub fn parse_status(body: &[u8]) -> VlcPoll {
+/// Turns the body of a successful `status.json` answer into a [`PlayerPoll`].
+pub fn parse_status(body: &[u8]) -> PlayerPoll {
     match serde_json::from_slice::<VlcStatus>(body) {
-        Ok(status) if status.information.is_none() => VlcPoll::NothingPlaying,
-        Ok(status) => VlcPoll::Status(status),
-        Err(error) => VlcPoll::Malformed(format!("invalid status.json: {error}")),
+        Ok(status) => status.into_poll(),
+        Err(error) => PlayerPoll::Malformed(format!("invalid status.json: {error}")),
     }
 }
 
@@ -232,17 +222,16 @@ mod tests {
 
     #[test]
     fn playing_answer_is_parsed() {
-        let VlcPoll::Status(status) = parse_status(PLAYING.as_bytes()) else {
-            panic!("expected Status");
+        let PlayerPoll::Snapshot(snapshot) = parse_status(PLAYING.as_bytes()) else {
+            panic!("expected Snapshot");
         };
-        assert_eq!(status.position, 0.13631);
-        assert!(status.repeat);
-        assert_eq!(status.state, PlaybackState::Playing);
-        let meta = status.information.unwrap().category.meta;
-        assert_eq!(meta.filename, "0377. Witch Hat Atelier OP1.mkv");
-        assert_eq!(meta.title.as_deref(), Some("Witch Hat Atelier OP1"));
-        assert_eq!(status.current_plid, Some(4));
-        assert_eq!(status.length, 90.0);
+        assert_eq!(snapshot.position, 0.13631);
+        assert!(snapshot.repeat);
+        assert_eq!(snapshot.state, PlaybackState::Playing);
+        assert_eq!(snapshot.file_name, "0377. Witch Hat Atelier OP1.mkv");
+        assert_eq!(snapshot.title.as_deref(), Some("Witch Hat Atelier OP1"));
+        assert_eq!(snapshot.item_id, Some(4));
+        assert_eq!(snapshot.length, Some(90.0));
     }
 
     #[test]
@@ -260,46 +249,44 @@ mod tests {
                 }
             }
         }"#;
-        let VlcPoll::Status(status) = parse_status(body.as_bytes()) else {
-            panic!("expected Status");
+        let PlayerPoll::Snapshot(snapshot) = parse_status(body.as_bytes()) else {
+            panic!("expected Snapshot");
         };
-        assert_eq!(status.current_plid, Some(37));
-        assert_eq!(status.length, 254.0);
-        let meta = status.information.unwrap().category.meta;
-        assert_eq!(meta.filename, r"H:\");
-        assert_eq!(meta.title.as_deref(), Some("Track 3"));
+        assert_eq!(snapshot.item_id, Some(37));
+        assert_eq!(snapshot.length, Some(254.0));
+        assert_eq!(snapshot.file_name, r"H:\");
+        assert_eq!(snapshot.title.as_deref(), Some("Track 3"));
     }
 
     #[test]
     fn missing_information_means_nothing_playing() {
-        assert_eq!(parse_status(NOTHING.as_bytes()), VlcPoll::NothingPlaying);
+        assert_eq!(parse_status(NOTHING.as_bytes()), PlayerPoll::NothingPlaying);
     }
 
     #[test]
     fn meta_without_title_is_fine() {
         let body = r#"{"state":"paused","position":0.5,
             "information":{"category":{"meta":{"filename":"H:\\"}}}}"#;
-        let VlcPoll::Status(status) = parse_status(body.as_bytes()) else {
-            panic!("expected Status");
+        let PlayerPoll::Snapshot(snapshot) = parse_status(body.as_bytes()) else {
+            panic!("expected Snapshot");
         };
-        assert_eq!(status.state, PlaybackState::Paused);
-        // `repeat`, `currentplid` and `length` missing → false / None / 0
-        assert_eq!(status.length, 0.0);
-        assert_eq!(status.current_plid, None);
-        assert!(!status.repeat);
-        let meta = status.information.unwrap().category.meta;
-        assert_eq!(meta.filename, r"H:\");
-        assert_eq!(meta.title, None);
+        assert_eq!(snapshot.state, PlaybackState::Paused);
+        // `repeat`, `currentplid` and `length` missing → false / None / None
+        assert_eq!(snapshot.length, None);
+        assert_eq!(snapshot.item_id, None);
+        assert!(!snapshot.repeat);
+        assert_eq!(snapshot.file_name, r"H:\");
+        assert_eq!(snapshot.title, None);
     }
 
     #[test]
     fn unknown_state_becomes_stopped() {
         let body = r#"{"state":"buffering","position":0.1,
             "information":{"category":{"meta":{"filename":"a.mkv"}}}}"#;
-        let VlcPoll::Status(status) = parse_status(body.as_bytes()) else {
-            panic!("expected Status");
+        let PlayerPoll::Snapshot(snapshot) = parse_status(body.as_bytes()) else {
+            panic!("expected Snapshot");
         };
-        assert_eq!(status.state, PlaybackState::Stopped);
+        assert_eq!(snapshot.state, PlaybackState::Stopped);
     }
 
     #[test]
@@ -307,18 +294,18 @@ mod tests {
         // not JSON
         assert!(matches!(
             parse_status(b"<html>Error</html>"),
-            VlcPoll::Malformed(_)
+            PlayerPoll::Malformed(_)
         ));
         // `information` without the required `filename`
         let body = r#"{"state":"playing","information":{"category":{"meta":{"title":"x"}}}}"#;
         assert!(matches!(
             parse_status(body.as_bytes()),
-            VlcPoll::Malformed(_)
+            PlayerPoll::Malformed(_)
         ));
         // `state` is required: without it we cannot tell whether to count
         assert!(matches!(
             parse_status(br#"{"position":0.1}"#),
-            VlcPoll::Malformed(_)
+            PlayerPoll::Malformed(_)
         ));
     }
 }

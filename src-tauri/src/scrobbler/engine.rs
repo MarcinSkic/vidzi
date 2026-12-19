@@ -1,28 +1,34 @@
-//! The scrobbling state machine: decides from VLC's answers what counts as a play.
+//! The scrobbling state machine: decides from a player's answers what counts as a play.
 //!
-//! **Pure:** no I/O and no system clock. [`Engine::step`] gets one VLC poll and the current time
-//! and returns what should happen (`Vec<Effect>`); `scrobbler::service` performs the effects
-//! (database, status). That split is what makes the logic testable without VLC or a database.
+//! **Pure:** no I/O and no system clock. [`Engine::step`] gets one poll of a player and the current
+//! time and returns what should happen (`Vec<Effect>`); `scrobbler::service` performs the effects
+//! (database, status). That split is what makes the logic testable without a player or a
+//! database. The rules are the same for every player; one engine follows one player.
 //!
 //! The rules (B…, Q… and F2.1 are the labels of these decisions in the migration plan):
-//! - **Identity:** one scrobble = one VLC playlist item + file name (B5). A change of either
-//!   starts a new scrobble. The title is refreshed until the save, as VLC may send it late (Q11).
-//!   So is the location (#19), which is not part of the identity.
+//! - **Identity:** one scrobble = one playlist item + its `key` (B5), which in VLC is the file
+//!   name. A change of either starts a new scrobble. The title is refreshed until the save, as
+//!   VLC may send it late (Q11). So are the file name, the location (#19) and `live`, which are
+//!   not part of the identity: the name of a stream may change while it plays.
 //! - **Watched time:** every poll in the `playing` state adds one second — a count of polls, not
 //!   a clock (Q1). `paused` and `stopped` do not count (Q8).
-//! - **File length:** VLC's `length`; only when VLC does not report it (streams), the median of
-//!   estimates from how fast the position moves (Q2, Q3). Unknown length is `None`, not 0 (Q9).
+//! - **File length:** the player's `length`; only when it does not report one (streams), the median
+//!   of estimates from how fast the position moves (Q2, Q3). Unknown length is `None`, not 0 (Q9).
 //! - **Save:** one insert, once the watched share of the file exceeds the threshold from the
-//!   settings; with an estimated length only after 7 estimates (Q3). `in_repeat` is VLC's
-//!   "repeat one" at that moment (Q7).
+//!   settings; with an estimated length only after 7 estimates (Q3). `in_repeat` is the
+//!   player's "repeat one" at that moment (Q7).
+//! - **Live broadcast** (`live` = true, known only for mpv): has no length, only the watched time
+//!   counts. One insert after a fixed time from the settings; the position is ignored, so a seek
+//!   back changes nothing. The rest is the same as for files.
 //! - **Seek back:** before the save it takes the skipped part back (Q5), also when the seek
 //!   happened during a pause (Q4). After the save it starts a new scrobble only if the rest of
 //!   the file can still reach the threshold, e.g. a loop (Q6).
 //! - **After the save** the watched time is written again every `DURATION_CHECKPOINT_SECS` (B2b),
 //!   once on a pause (Q10), and when the scrobble or the app ends (B2a). It never exceeds the
 //!   file length.
-//! - **No usable answer:** VLC closed, an unreadable answer or nothing loaded (Stop, Q12) ends
-//!   the current scrobble; a wrong password or a timeout keeps it and only changes the status.
+//! - **No usable answer:** the player closed, an unreadable answer or nothing loaded (Stop, Q12)
+//!   ends the current scrobble; a wrong password, a timeout or a file still loading keeps it and
+//!   only changes the status.
 
 use std::collections::VecDeque;
 
@@ -31,7 +37,7 @@ use uuid::Uuid;
 
 use crate::db::scrobbles::{Scrobble, ScrobbleModel};
 use crate::media_source::{self, Player};
-use crate::vlc::models::{PlaybackState, VlcMeta, VlcPoll, VlcStatus};
+use crate::player::{PlaybackState, PlayerPoll, PlayerSnapshot};
 
 /// Seconds between polls. `current_duration` grows by this much per counted poll.
 ///
@@ -48,6 +54,8 @@ pub const DURATION_CHECKPOINT_SECS: i64 = 20;
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineSettings {
     pub percentage_required_to_scrobble: f64,
+    /// For live broadcasts, instead of the percentage.
+    pub live_minutes_required_to_scrobble: f64,
     pub save_date: bool,
 }
 
@@ -69,7 +77,7 @@ pub struct StatusUpdate {
     pub message: String,
     pub current_scrobble: Option<ScrobbleModel>,
     pub scrobble_duration: f64,
-    /// `None` while the length of the file is unknown (F2.1 Q9).
+    /// `None` while the length of the file is unknown (F2.1 Q9), and for a live broadcast.
     pub total_duration: Option<f64>,
     /// The insert of the current scrobble was issued. Whether it already has a row is known only
     /// to the write queue, so `crate::status` checks that before showing a ✓.
@@ -77,9 +85,12 @@ pub struct StatusUpdate {
 }
 
 /// Engine state: the current scrobble and what is needed to count and save it.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Engine {
-    /// The scrobble being counted; `None` when nothing is loaded in VLC.
+    /// Named in the messages and stored with every scrobble. Known from the start, because there
+    /// are messages also when the player does not answer.
+    player: Player,
+    /// The scrobble being counted; `None` when nothing is loaded in the player.
     current: Option<Scrobble>,
     /// Counted seconds of the current scrobble.
     current_duration: f64,
@@ -89,62 +100,77 @@ pub struct Engine {
     /// The insert of the current scrobble was issued ([`Effect::Insert`]). From here on the write
     /// queue answers for it, also when the database fails.
     saved: bool,
-    /// Recent estimates of the file length in seconds — only a fallback for when VLC does not
-    /// report `length`.
+    /// Recent estimates of the file length in seconds — only a fallback for when the player
+    /// does not report `length`.
     total_duration_queue: VecDeque<f64>,
-    /// F2.1 Q2: the file length VLC reported (`length` > 0), if it did.
-    vlc_length: Option<f64>,
+    /// F2.1 Q2: the file length the player reported, if it did.
+    reported_length: Option<f64>,
     /// B2(b): when the watched time was last written (the insert counts). `None` until saved.
     last_checkpoint: Option<DateTime<Utc>>,
     /// F2.1 Q10: the watched time last written to the database, to skip writing it again.
     last_written_duration: Option<f64>,
-    /// B5 fix: VLC's playlist item id (`currentplid`) of the current scrobble. Kept only here,
-    /// not in the database.
-    current_plid: Option<i64>,
+    /// B5 fix: the playlist item id of the current scrobble. Kept only here, not in the database.
+    current_item_id: Option<i64>,
+    /// The `key` of the current scrobble. Like the id, kept only here.
+    current_key: String,
 }
 
 impl Engine {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(player: Player) -> Self {
+        Self {
+            player,
+            current: None,
+            current_duration: 0.0,
+            last_position: 0.0,
+            saved: false,
+            total_duration_queue: VecDeque::new(),
+            reported_length: None,
+            last_checkpoint: None,
+            last_written_duration: None,
+            current_item_id: None,
+            current_key: String::new(),
+        }
     }
 
-    /// Takes in one poll of VLC and returns what to do about it.
+    /// Takes in one poll of the player and returns what to do about it.
     pub fn step(
         &mut self,
-        poll: VlcPoll,
+        poll: PlayerPoll,
         now: DateTime<Utc>,
         settings: &EngineSettings,
     ) -> Vec<Effect> {
         let mut effects = Vec::new();
+        let player = self.player.display_name();
         match poll {
-            VlcPoll::Status(status) => match status.information.clone() {
-                Some(information) => {
-                    let meta = information.category.meta;
-                    self.analyze(&status, meta, now, settings, &mut effects);
-                }
-                // `vlc::models::parse_status` never builds this, but the type allows it.
-                None => self.nothing_playing(&mut effects),
-            },
+            PlayerPoll::Snapshot(snapshot) => {
+                self.analyze(&snapshot, now, settings, &mut effects);
+            }
             // No reset: a wrong password says nothing about playback, so the scrobble stays.
-            VlcPoll::Unauthorized => {
-                self.set_status("Can't connect to VLC: incorrect password", &mut effects);
+            PlayerPoll::Unauthorized => {
+                let message = format!("Can't connect to {player}: incorrect password");
+                self.set_status(&message, &mut effects);
             }
-            // A busy VLC must not cost an unsaved scrobble its progress, so — like a 401 —
+            // A busy player must not cost an unsaved scrobble its progress, so — like a 401 —
             // only the status changes and this poll is not counted.
-            VlcPoll::TimedOut => {
-                self.set_status("VLC is not responding", &mut effects);
+            PlayerPoll::TimedOut => {
+                self.set_status(&format!("{player} is not responding"), &mut effects);
             }
-            // VLC was closed, which ends the play.
-            VlcPoll::Unreachable => {
+            // The same, as it also happens for a moment in the middle of a play.
+            PlayerPoll::Loading => {
+                self.set_status(&format!("{player} is loading a file"), &mut effects);
+            }
+            // The player was closed, which ends the play.
+            PlayerPoll::Unreachable => {
                 self.reset(&mut effects);
-                self.set_status("VLC is disabled", &mut effects);
+                self.set_status(&format!("{player} is disabled"), &mut effects);
             }
             // We no longer know what is playing. The service logs the reason as a warning.
-            VlcPoll::Malformed(_) => {
+            PlayerPoll::Malformed(_) => {
                 self.reset(&mut effects);
-                self.set_status("Could not deserialize VLC status as video", &mut effects);
+                let message = format!("Could not deserialize {player} status as video");
+                self.set_status(&message, &mut effects);
             }
-            VlcPoll::NothingPlaying => self.nothing_playing(&mut effects),
+            PlayerPoll::NothingPlaying => self.nothing_playing(&mut effects),
         }
         effects
     }
@@ -156,63 +182,66 @@ impl Engine {
         effects
     }
 
-    /// VLC is open, but nothing is loaded. The same reset as for an unreadable answer, but this
-    /// is a normal situation, so it gets its own message and no warning.
+    /// The player is open, but nothing is loaded. The same reset as for an unreadable answer, but
+    /// this is a normal situation, so it gets its own message and no warning.
     ///
     /// F2.1 Q12: Stop in VLC (which also ends up here) ends an unsaved play, and its
     /// progress is gone. Stop is a deliberate "I'm done", unlike a pause.
     fn nothing_playing(&mut self, effects: &mut Vec<Effect>) {
         self.reset(effects);
-        self.set_status("Nothing is playing in VLC", effects);
+        let message = format!("Nothing is playing in {}", self.player.display_name());
+        self.set_status(&message, effects);
     }
 
     /// A poll with a file loaded: new scrobble, pause, seek back or one more counted second.
     fn analyze(
         &mut self,
-        status: &VlcStatus,
-        meta: VlcMeta,
+        snapshot: &PlayerSnapshot,
         now: DateTime<Utc>,
         settings: &EngineSettings,
         effects: &mut Vec<Effect>,
     ) {
-        // B5 fix: the identity of a scrobble is the file name *and* VLC's playlist item. Every
-        // track of an audio CD has the same "file name" (`H:\`), but its own `currentplid`;
-        // looping or seeking keeps the `currentplid`.
-        // Decided first and acted on after the `match`: `set_new_scrobble` needs `&mut self`,
-        // which is not allowed while `&self.current` is still borrowed by the `match`.
-        let new_scrobble_message = match &self.current {
-            None => Some("New Scrobble: opened VLC"),
-            Some(scrobble)
-                if scrobble.file_name != meta.filename
-                    || plid_changed(self.current_plid, status.current_plid) =>
-            {
-                Some("New Scrobble: changed file")
-            }
-            Some(_) => None,
+        let player = self.player.display_name();
+        // B5 fix: the identity of a scrobble is the key *and* the playlist item. In VLC the key
+        // is the file name, which every track of an audio CD shares (`H:\`), but each has its own
+        // item id; looping or seeking keeps the id.
+        let new_scrobble_message = if self.current.is_none() {
+            Some(format!("New Scrobble: opened {player}"))
+        } else if self.current_key != snapshot.key
+            || item_id_changed(self.current_item_id, snapshot.item_id)
+        {
+            Some("New Scrobble: changed file".to_string())
+        } else {
+            None
         };
         if let Some(message) = new_scrobble_message {
-            self.set_new_scrobble(status, meta, now, settings, effects);
-            self.set_status(message, effects);
+            self.set_new_scrobble(snapshot, now, settings, effects);
+            self.set_status(&message, effects);
             return;
         }
 
-        self.remember_vlc_length(status);
-        self.try_calculate_total_duration(status.position);
-        self.refresh_unsaved(status, &meta);
+        // First, because it may tell that this is a broadcast, which has no length.
+        self.refresh_unsaved(snapshot);
+        self.measure_length(snapshot);
 
         // F2.1 Q8: `stopped` does not count either.
         // F2.1 Q4: `last_position` is not updated here, so a seek back during the pause
         // is still taken back once playback resumes. (A seek forward adds one odd length
-        // estimate, which does not matter once VLC reports `length`.)
-        if status.state != PlaybackState::Playing {
+        // estimate, which does not matter once the player reports `length`.)
+        if snapshot.state != PlaybackState::Playing {
             // F2.1 Q10: a crash during a long pause must not lose the time before it.
             self.flush_if_changed(effects);
-            let message = if status.state == PlaybackState::Paused {
-                "VLC is paused"
+            let message = if snapshot.state == PlaybackState::Paused {
+                format!("{player} is paused")
             } else {
-                "VLC is stopped"
+                format!("{player} is stopped")
             };
-            self.set_status(message, effects);
+            self.set_status(&message, effects);
+            return;
+        }
+
+        if self.is_live() {
+            self.count_live(snapshot, now, settings, effects);
             return;
         }
 
@@ -222,16 +251,16 @@ impl Engine {
             return;
         };
 
-        let moved_back = self.last_position > status.position;
+        let moved_back = self.last_position > snapshot.position;
         // F2.1 Q6: after the save, a seek back is a new play only if the rest of the file from
         // the new position can still reach the threshold (at 0.7: back into the first 30 %,
         // e.g. a loop). A smaller seek back keeps the scrobble and counting goes on; the stored
         // time is capped at the file length anyway.
         if moved_back
             && self.saved
-            && 1.0 - status.position >= settings.percentage_required_to_scrobble
+            && 1.0 - snapshot.position >= settings.percentage_required_to_scrobble
         {
-            self.set_new_scrobble(status, meta, now, settings, effects);
+            self.set_new_scrobble(snapshot, now, settings, effects);
             self.set_status("New Scrobble: moved back scrobbled file", effects);
             return;
         }
@@ -239,12 +268,12 @@ impl Engine {
         if moved_back && !self.saved {
             // Seek back before the save: take back the skipped part. This poll is not counted
             // on top, but the result never drops below one poll (F2.1 Q5).
-            let skipped = (self.last_position - status.position) * total_duration;
+            let skipped = (self.last_position - snapshot.position) * total_duration;
             self.current_duration = (self.current_duration - skipped).max(SERVICE_FREQUENCY);
         } else {
             self.current_duration += SERVICE_FREQUENCY;
         }
-        self.last_position = status.position;
+        self.last_position = snapshot.position;
         self.set_status(
             &format!(
                 "Scrobble progress: {}s/{}s",
@@ -254,15 +283,46 @@ impl Engine {
             effects,
         );
 
-        if !self.saved
-            && self.length_is_reliable()
-            && self.current_duration / total_duration > settings.percentage_required_to_scrobble
-        {
+        let is_enough = self.length_is_reliable()
+            && self.current_duration / total_duration > settings.percentage_required_to_scrobble;
+        self.save_or_checkpoint(is_enough, snapshot, now, effects);
+    }
+
+    /// One more second of a live broadcast. Its position and length only say how much of it can
+    /// be rewound at the moment, so neither matters.
+    fn count_live(
+        &mut self,
+        snapshot: &PlayerSnapshot,
+        now: DateTime<Utc>,
+        settings: &EngineSettings,
+        effects: &mut Vec<Effect>,
+    ) {
+        self.current_duration += SERVICE_FREQUENCY;
+        // Not used while live; kept up to date in case the next answer says it is not.
+        self.last_position = snapshot.position;
+        let required = settings.live_minutes_required_to_scrobble * 60.0;
+        self.set_status(
+            &format!("Scrobble progress: {}s/{required}s", self.current_duration),
+            effects,
+        );
+        let is_enough = self.current_duration >= required;
+        self.save_or_checkpoint(is_enough, snapshot, now, effects);
+    }
+
+    /// `is_enough` = watched long enough to count.
+    fn save_or_checkpoint(
+        &mut self,
+        is_enough: bool,
+        snapshot: &PlayerSnapshot,
+        now: DateTime<Utc>,
+        effects: &mut Vec<Effect>,
+    ) {
+        if is_enough && !self.saved {
             if let Some(scrobble) = self.current.as_mut() {
-                // `refresh_unsaved` above already set `video_duration` from `total_duration`.
-                // F2.1 Q7: `in_repeat` = VLC's "repeat one" at the moment of the save, not
-                // at the start of the play, so turning repeat on mid-play counts too.
-                scrobble.in_repeat = status.repeat;
+                // `measure_length` has already set `video_duration` from `total_duration`.
+                // F2.1 Q7: `in_repeat` = the player's "repeat one" at the moment of the save,
+                // not at the start of the play, so turning repeat on mid-play counts too.
+                scrobble.in_repeat = snapshot.repeat;
                 effects.push(Effect::Insert(scrobble.clone()));
                 self.saved = true;
                 self.last_checkpoint = Some(now);
@@ -272,32 +332,61 @@ impl Engine {
         }
     }
 
-    /// F2.1 Q2: keep the length VLC reports. 0 (unknown, e.g. a stream) does not wipe a length
-    /// we already have.
-    fn remember_vlc_length(&mut self, status: &VlcStatus) {
-        if status.length > 0.0 {
-            self.vlc_length = Some(status.length);
+    /// What the row says: refreshed until the save, then as written. So if a stream turns out to be
+    /// live (or not live any more) before the save, the other rules apply from that poll on and
+    /// the counted seconds stay; after the save nothing changes.
+    fn is_live(&self) -> bool {
+        match &self.current {
+            Some(scrobble) => scrobble.live == Some(true),
+            None => false,
         }
     }
 
-    /// Until the insert, the scrobble follows what VLC reports; after it, the row stays as
+    /// Updates what is known about the length of the file, and `video_duration` until the save.
+    fn measure_length(&mut self, snapshot: &PlayerSnapshot) {
+        if self.is_live() {
+            // Also what was remembered before it was known to be live.
+            self.reported_length = None;
+            self.total_duration_queue.clear();
+        } else {
+            self.remember_length(snapshot);
+            self.try_calculate_total_duration(snapshot.position);
+        }
+        let video_duration = self.video_duration();
+        if !self.saved
+            && let Some(scrobble) = self.current.as_mut()
+        {
+            // F2.1 Q9: `None` until the length is known.
+            scrobble.video_duration = video_duration;
+        }
+    }
+
+    /// F2.1 Q2: keep the length the player reports. An unknown one (e.g. a stream) does not wipe
+    /// a length we already have.
+    fn remember_length(&mut self, snapshot: &PlayerSnapshot) {
+        if snapshot.length.is_some() {
+            self.reported_length = snapshot.length;
+        }
+    }
+
+    /// Until the insert, the scrobble follows what the player reports; after it, the row stays as
     /// written (no extra database update for these fields).
-    fn refresh_unsaved(&mut self, status: &VlcStatus, meta: &VlcMeta) {
+    fn refresh_unsaved(&mut self, snapshot: &PlayerSnapshot) {
         if self.saved {
             return;
         }
-        let video_duration = self.video_duration();
         let Some(scrobble) = self.current.as_mut() else {
             return;
         };
-        // F2.1 Q9: `None` until the length is known.
-        scrobble.video_duration = video_duration;
+        // Still the same play (the identity was checked before), but a stream may get its proper
+        // name only after it has started.
+        scrobble.file_name = snapshot.file_name.clone();
         // Q11: VLC may send the title a poll or two after the file name. A missing title does
         // not wipe one we already have.
-        if let Some(title) = &meta.title {
+        if let Some(title) = &snapshot.title {
             scrobble.title = Some(title.clone());
         }
-        take_location(scrobble, status);
+        take_location(scrobble, snapshot);
     }
 
     /// B2(b): every `DURATION_CHECKPOINT_SECS` after the insert, store the watched time with the
@@ -332,11 +421,11 @@ impl Engine {
     }
 
     /// The length of the current file in seconds, `None` while unknown.
-    /// F2.1 Q2: VLC's `length` when it reports one; otherwise (streams) our estimate —
+    /// F2.1 Q2: the player's `length` when it reports one; otherwise (streams) our estimate —
     /// the median of the queue (the upper middle for an even count), which ignores a single
     /// odd estimate, e.g. after a seek forward.
     fn total_duration(&self) -> Option<f64> {
-        if let Some(length) = self.vlc_length {
+        if let Some(length) = self.reported_length {
             return Some(length);
         }
         let mut sorted: Vec<f64> = self.total_duration_queue.iter().copied().collect();
@@ -345,16 +434,16 @@ impl Engine {
         sorted.get(sorted.len() / 2).copied()
     }
 
-    /// F2.1 Q3: VLC's `length` can be trusted from the first answer; the estimate only once
+    /// F2.1 Q3: the player's `length` can be trusted from the first answer; the estimate only once
     /// the queue is full. Requiring a full queue always would mean that files shorter than
     /// ~7 s never count.
     fn length_is_reliable(&self) -> bool {
-        self.vlc_length.is_some()
+        self.reported_length.is_some()
             || self.total_duration_queue.len() == TOTAL_DURATION_QUEUE_CAPACITY
     }
 
     /// `video_duration` of the row: whole seconds. VLC's `length` is whole seconds
-    /// already; the truncation matters only for the estimate.
+    /// already; the truncation matters for the estimate and for a player that reports fractions.
     fn video_duration(&self) -> Option<f64> {
         self.total_duration().map(f64::trunc)
     }
@@ -362,8 +451,7 @@ impl Engine {
     /// Flushes the current scrobble and starts a new one from this poll.
     fn set_new_scrobble(
         &mut self,
-        status: &VlcStatus,
-        meta: VlcMeta,
+        snapshot: &PlayerSnapshot,
         now: DateTime<Utc>,
         settings: &EngineSettings,
         effects: &mut Vec<Effect>,
@@ -372,33 +460,33 @@ impl Engine {
         self.try_save_current_scrobble_time(effects);
 
         self.total_duration_queue.clear();
-        self.vlc_length = None;
-        self.remember_vlc_length(status);
+        self.reported_length = None;
         self.current_duration = 0.0;
-        self.last_position = status.position;
+        self.last_position = snapshot.position;
         self.saved = false;
         self.last_checkpoint = None;
         self.last_written_duration = None;
-        self.current_plid = status.current_plid;
+        self.current_item_id = snapshot.item_id;
+        self.current_key = snapshot.key.clone();
 
         // Built by hand rather than with `Scrobble::new`, which reads the system clock.
         let mut scrobble = Scrobble {
             id: Uuid::new_v4().to_string(),
-            file_name: meta.filename,
-            title: meta.title,
-            in_repeat: status.repeat,
-            video_duration: self.video_duration(),
+            file_name: snapshot.file_name.clone(),
+            title: snapshot.title.clone(),
+            in_repeat: snapshot.repeat,
+            video_duration: None,
             scrobble_duration: None,
             played_at: settings.save_date.then_some(now),
             created_at: now,
             source: None,
             location: None,
-            // VLC does not say whether a stream is live.
             live: None,
-            player: Some(Player::Vlc),
+            player: Some(self.player),
         };
-        take_location(&mut scrobble, status);
+        take_location(&mut scrobble, snapshot);
         self.current = Some(scrobble);
+        self.measure_length(snapshot);
     }
 
     /// Flushes and drops the current scrobble: nothing is playing any more.
@@ -411,17 +499,18 @@ impl Engine {
 
         self.current = None;
         self.total_duration_queue.clear();
-        self.vlc_length = None;
+        self.reported_length = None;
         self.current_duration = 0.0;
         self.last_position = 0.0;
         self.saved = false;
         self.last_checkpoint = None;
         self.last_written_duration = None;
-        self.current_plid = None;
+        self.current_item_id = None;
+        self.current_key.clear();
     }
 
-    /// The watched time to store. `min` guards against VLC freezing (the count keeps growing,
-    /// the file does not) — F2.1 Q9.
+    /// The watched time to store. `min` guards against the player freezing (the count keeps
+    /// growing, the file does not) — F2.1 Q9. A broadcast has no length, so no limit.
     fn watched_seconds(&self) -> f64 {
         match self.total_duration() {
             Some(total_duration) => self.current_duration.min(total_duration),
@@ -467,10 +556,13 @@ impl Engine {
     }
 }
 
-/// Sets where the file comes from. The address may come a few polls late or not at all, so a
-/// missing one does not wipe one we already have.
-fn take_location(scrobble: &mut Scrobble, status: &VlcStatus) {
-    let address = status.location.as_deref().unwrap_or("");
+/// Sets where the file comes from and whether it is live. Both may come a few polls late or not at
+/// all, so a missing one does not wipe one we already have.
+fn take_location(scrobble: &mut Scrobble, snapshot: &PlayerSnapshot) {
+    if snapshot.live.is_some() {
+        scrobble.live = snapshot.live;
+    }
+    let address = snapshot.address.as_deref().unwrap_or("");
     let (location, source) = media_source::recognise(address);
     if location.is_some() {
         scrobble.location = location;
@@ -478,9 +570,9 @@ fn take_location(scrobble: &mut Scrobble, status: &VlcStatus) {
     }
 }
 
-/// B5 fix: has VLC moved to another playlist item? When either id is unknown (an old VLC or an
-/// odd answer without `currentplid`) we cannot tell, so only the file name decides.
-fn plid_changed(current: Option<i64>, new: Option<i64>) -> bool {
+/// B5 fix: has the player moved to another playlist item? When either id is unknown (an old VLC
+/// or an odd answer without `currentplid`) we cannot tell, so only the key decides.
+fn item_id_changed(current: Option<i64>, new: Option<i64>) -> bool {
     match (current, new) {
         (Some(current), Some(new)) => current != new,
         _ => false,
@@ -491,7 +583,6 @@ fn plid_changed(current: Option<i64>, new: Option<i64>) -> bool {
 mod tests {
     use super::*;
     use crate::media_source::SourceKind;
-    use crate::vlc::models::{VlcCategory, VlcInformation};
     use chrono::TimeZone;
 
     const FILE: &str = "0377. Witch Hat Atelier OP1.mkv";
@@ -500,21 +591,22 @@ mod tests {
     /// Length VLC reports in the helpers that do not set one. A power of two: positions k/64
     /// are exact in f64, so the arithmetic in the assertions is exact too.
     const LEN: f64 = 64.0;
-    /// `length` when VLC reports none — the engine falls back to the median estimate.
+    /// `length` when the player reports none — the engine falls back to the median estimate.
     const UNKNOWN: f64 = 0.0;
 
     fn settings() -> EngineSettings {
         EngineSettings {
             percentage_required_to_scrobble: 0.7,
+            live_minutes_required_to_scrobble: 1.0,
             save_date: true,
         }
     }
 
-    fn poll(file: &str, title: Option<&str>, position: f64, state: PlaybackState) -> VlcPoll {
+    fn poll(file: &str, title: Option<&str>, position: f64, state: PlaybackState) -> PlayerPoll {
         poll_full(Some(PLID), file, title, position, LEN, state, false)
     }
 
-    fn poll_repeat(file: &str, position: f64, repeat: bool) -> VlcPoll {
+    fn poll_repeat(file: &str, position: f64, repeat: bool) -> PlayerPoll {
         poll_full(
             Some(PLID),
             file,
@@ -527,7 +619,7 @@ mod tests {
     }
 
     /// A playing poll with an explicit playlist item id (B5 tests).
-    fn poll_plid(plid: Option<i64>, file: &str, title: Option<&str>, position: f64) -> VlcPoll {
+    fn poll_plid(plid: Option<i64>, file: &str, title: Option<&str>, position: f64) -> PlayerPoll {
         poll_full(
             plid,
             file,
@@ -540,7 +632,7 @@ mod tests {
     }
 
     /// A playing poll with an explicit `length` (0 = unknown).
-    fn poll_length(file: &str, position: f64, length: f64) -> VlcPoll {
+    fn poll_length(file: &str, position: f64, length: f64) -> PlayerPoll {
         poll_full(
             Some(PLID),
             file,
@@ -560,29 +652,42 @@ mod tests {
         length: f64,
         state: PlaybackState,
         repeat: bool,
-    ) -> VlcPoll {
-        VlcPoll::Status(VlcStatus {
+    ) -> PlayerPoll {
+        PlayerPoll::Snapshot(PlayerSnapshot {
+            item_id: plid,
+            // As in VLC, where the file name is the key.
+            key: file.to_string(),
+            file_name: file.to_string(),
+            title: title.map(str::to_string),
+            address: None,
+            live: None,
             position,
-            length,
-            repeat,
+            length: (length > UNKNOWN).then_some(length),
             state,
-            current_plid: plid,
-            information: Some(VlcInformation {
-                category: VlcCategory {
-                    meta: VlcMeta {
-                        filename: file.to_string(),
-                        title: title.map(str::to_string),
-                    },
-                },
-            }),
-            location: None,
+            repeat,
         })
     }
 
     /// The same poll with the address of the file.
-    fn at_location(mut poll: VlcPoll, address: Option<&str>) -> VlcPoll {
-        if let VlcPoll::Status(status) = &mut poll {
-            status.location = address.map(str::to_string);
+    fn at_location(mut poll: PlayerPoll, address: Option<&str>) -> PlayerPoll {
+        if let PlayerPoll::Snapshot(snapshot) = &mut poll {
+            snapshot.address = address.map(str::to_string);
+        }
+        poll
+    }
+
+    /// The same poll with a key other than the file name, as in mpv.
+    fn with_key(mut poll: PlayerPoll, key: &str) -> PlayerPoll {
+        if let PlayerPoll::Snapshot(snapshot) = &mut poll {
+            snapshot.key = key.to_string();
+        }
+        poll
+    }
+
+    /// The same poll from a player that says whether the stream is live.
+    fn with_live(mut poll: PlayerPoll, live: Option<bool>) -> PlayerPoll {
+        if let PlayerPoll::Snapshot(snapshot) = &mut poll {
+            snapshot.live = live;
         }
         poll
     }
@@ -596,14 +701,18 @@ mod tests {
 
     impl Run {
         fn new() -> Self {
+            Self::with_player(Player::Vlc)
+        }
+
+        fn with_player(player: Player) -> Self {
             Self {
-                engine: Engine::new(),
+                engine: Engine::new(player),
                 now: Utc.with_ymd_and_hms(2026, 12, 15, 18, 0, 0).unwrap(),
                 settings: settings(),
             }
         }
 
-        fn tick(&mut self, poll: VlcPoll) -> Vec<Effect> {
+        fn tick(&mut self, poll: PlayerPoll) -> Vec<Effect> {
             let effects = self.engine.step(poll, self.now, &self.settings);
             self.now += TimeDelta::seconds(1);
             effects
@@ -871,7 +980,7 @@ mod tests {
         let effects = run.play(FILE, 64.0, 0, 50);
         let id = inserts(&effects)[0].id.clone();
 
-        let closed = run.tick(VlcPoll::Unreachable);
+        let closed = run.tick(PlayerPoll::Unreachable);
         assert_eq!(updates(&closed), vec![(id, 50.0)]);
         let status = last_status(&closed);
         assert_eq!(status.message, "VLC is disabled");
@@ -880,7 +989,7 @@ mod tests {
         assert_eq!(status.total_duration, None);
 
         // nothing left to flush the second time
-        assert!(updates(&run.tick(VlcPoll::Unreachable)).is_empty());
+        assert!(updates(&run.tick(PlayerPoll::Unreachable)).is_empty());
 
         let reopened = run.tick(poll(FILE, None, 0.0, PlaybackState::Playing));
         assert_eq!(last_status(&reopened).message, "New Scrobble: opened VLC");
@@ -892,7 +1001,7 @@ mod tests {
         let effects = run.play(FILE, 64.0, 0, 50);
         let id = inserts(&effects)[0].id.clone();
 
-        let bad = run.tick(VlcPoll::Malformed("invalid".to_string()));
+        let bad = run.tick(PlayerPoll::Malformed("invalid".to_string()));
         assert_eq!(updates(&bad), vec![(id, 50.0)]);
         let status = last_status(&bad);
         assert_eq!(status.message, "Could not deserialize VLC status as video");
@@ -906,7 +1015,7 @@ mod tests {
         let effects = run.play(FILE, 64.0, 0, 50);
         let id = inserts(&effects)[0].id.clone();
 
-        let empty = run.tick(VlcPoll::NothingPlaying);
+        let empty = run.tick(PlayerPoll::NothingPlaying);
         assert_eq!(updates(&empty), vec![(id, 50.0)]);
         let status = last_status(&empty);
         assert_eq!(status.message, "Nothing is playing in VLC");
@@ -922,7 +1031,7 @@ mod tests {
         let effects = run.play(FILE, 64.0, 0, 10);
         let id = last_status(&effects).current_scrobble.unwrap().id;
 
-        let denied = run.tick(VlcPoll::Unauthorized);
+        let denied = run.tick(PlayerPoll::Unauthorized);
         assert!(updates(&denied).is_empty());
         let status = last_status(&denied);
         assert_eq!(status.message, "Can't connect to VLC: incorrect password");
@@ -943,7 +1052,7 @@ mod tests {
         let effects = run.play(FILE, 64.0, 0, 20);
         let id = last_status(&effects).current_scrobble.unwrap().id;
 
-        let slow = run.tick(VlcPoll::TimedOut);
+        let slow = run.tick(PlayerPoll::TimedOut);
         assert!(updates(&slow).is_empty());
         assert!(inserts(&slow).is_empty());
         let status = last_status(&slow);
@@ -956,6 +1065,62 @@ mod tests {
         assert!(status.message.starts_with("Scrobble progress"));
         assert_eq!(status.current_scrobble.unwrap().id, id);
         assert_eq!(status.scrobble_duration, 21.0);
+    }
+
+    #[test]
+    fn loading_keeps_progress_and_does_not_count() {
+        let mut run = Run::with_player(Player::Mpv);
+        let effects = run.play(FILE, 64.0, 0, 20);
+        let id = last_status(&effects).current_scrobble.unwrap().id;
+
+        for _ in 0..5 {
+            let loading = run.tick(PlayerPoll::Loading);
+            assert!(updates(&loading).is_empty());
+            assert!(inserts(&loading).is_empty());
+            let status = last_status(&loading);
+            assert_eq!(status.message, "mpv is loading a file");
+            assert_eq!(status.current_scrobble.unwrap().id, id);
+            assert_eq!(status.scrobble_duration, 20.0);
+        }
+
+        let resumed = run.play(FILE, 64.0, 21, 21);
+        let status = last_status(&resumed);
+        assert_eq!(status.current_scrobble.unwrap().id, id);
+        assert_eq!(status.scrobble_duration, 21.0);
+    }
+
+    #[test]
+    fn messages_name_the_player() {
+        let mut run = Run::with_player(Player::Mpv);
+        let in_state = |state| poll(FILE, None, 0.0, state);
+        let malformed = PlayerPoll::Malformed("invalid".to_string());
+        let steps = [
+            (in_state(PlaybackState::Playing), "New Scrobble: opened mpv"),
+            (in_state(PlaybackState::Paused), "mpv is paused"),
+            (in_state(PlaybackState::Stopped), "mpv is stopped"),
+            (PlayerPoll::TimedOut, "mpv is not responding"),
+            (PlayerPoll::Loading, "mpv is loading a file"),
+            (
+                PlayerPoll::Unauthorized,
+                "Can't connect to mpv: incorrect password",
+            ),
+            (PlayerPoll::NothingPlaying, "Nothing is playing in mpv"),
+            (PlayerPoll::Unreachable, "mpv is disabled"),
+            (malformed, "Could not deserialize mpv status as video"),
+        ];
+        for (poll, message) in steps {
+            assert_eq!(last_status(&run.tick(poll)).message, message);
+        }
+    }
+
+    #[test]
+    fn saved_scrobble_has_the_player_of_the_engine() {
+        for player in [Player::Vlc, Player::Mpv] {
+            let mut run = Run::with_player(player);
+            let inserted = inserts(&run.play(FILE, 64.0, 0, 45));
+            assert_eq!(inserted.len(), 1);
+            assert_eq!(inserted[0].player, Some(player));
+        }
     }
 
     #[test]
@@ -986,7 +1151,7 @@ mod tests {
         // counts after 3 s (3/4 > 0.7) and is saved exactly once.
         let mut run = Run::new();
         let mut effects = run.play("jingle.mp3", 4.0, 0, 4);
-        effects.extend(run.tick(VlcPoll::NothingPlaying));
+        effects.extend(run.tick(PlayerPoll::NothingPlaying));
         let inserted = inserts(&effects);
         assert_eq!(inserted.len(), 1);
         assert_eq!(inserted[0].video_duration, Some(4.0));
@@ -999,7 +1164,7 @@ mod tests {
         // estimates per play, the save needs 7.
         let mut run = Run::new();
         let mut effects = run.play_estimated("jingle.mp3", 4.0, 0, 4);
-        effects.extend(run.tick(VlcPoll::NothingPlaying));
+        effects.extend(run.tick(PlayerPoll::NothingPlaying));
         assert!(inserts(&effects).is_empty());
         assert!(updates(&effects).is_empty());
     }
@@ -1193,6 +1358,262 @@ mod tests {
         assert_eq!(current.id, inserted[0].id);
         assert_eq!(current.location.as_deref(), Some(r"F:\Films\a b.mkv"));
         assert_eq!(current.source, Some(SourceKind::File));
+    }
+
+    #[test]
+    fn live_arriving_late_is_taken_until_the_save() {
+        let mut run = Run::with_player(Player::Mpv);
+        let first = run.tick(poll_length(FILE, 0.0, LEN));
+        assert_eq!(last_status(&first).current_scrobble.unwrap().live, None);
+
+        let mut effects = Vec::new();
+        for second in 1..=45 {
+            // known from second 3 to 19; its later absence must not wipe it
+            let live = (3..20).contains(&second).then_some(false);
+            let poll = poll_length(FILE, f64::from(second) / 64.0, LEN);
+            effects.extend(run.tick(with_live(poll, live)));
+        }
+        let inserted = inserts(&effects);
+        assert_eq!(inserted.len(), 1);
+        assert_eq!(inserted[0].live, Some(false));
+
+        // after the save it stays as written, and another value is not a new scrobble
+        let poll = poll_length(FILE, 46.0 / 64.0, LEN);
+        let later = run.tick(with_live(poll, Some(true)));
+        let current = last_status(&later).current_scrobble.unwrap();
+        assert_eq!(current.id, inserted[0].id);
+        assert_eq!(current.live, Some(false));
+    }
+
+    #[test]
+    fn file_name_changing_mid_play_is_taken_until_the_save() {
+        let mut run = Run::with_player(Player::Mpv);
+        // a stream: the key is its address, the name comes late and then changes
+        let mut tick = |name: &str, second: u32| {
+            let poll = poll_length(name, f64::from(second) / 64.0, LEN);
+            run.tick(with_key(poll, "https://example.com/watch?v=1"))
+        };
+        let first = tick("watch?v=1", 0);
+        let id = last_status(&first).current_scrobble.unwrap().id;
+
+        let mut effects = Vec::new();
+        for second in 1..=45 {
+            let name = if second < 5 { "watch?v=1" } else { "Song" };
+            effects.extend(tick(name, second));
+        }
+        let inserted = inserts(&effects);
+        assert_eq!(inserted.len(), 1);
+        assert_eq!(inserted[0].id, id);
+        assert_eq!(inserted[0].file_name, "Song");
+
+        // after the save the name stays as written, and the play goes on
+        let status = last_status(&tick("Another song", 46));
+        assert_eq!(status.scrobble_duration, 46.0);
+        let current = status.current_scrobble.unwrap();
+        assert_eq!(current.id, id);
+        assert_eq!(current.file_name, "Song");
+    }
+
+    /// Plays a live broadcast from second `from` to `to` (inclusive). What mpv reports as the
+    /// length is how much can be rewound; it grows, and we stay close to its end.
+    fn play_live(run: &mut Run, from: u32, to: u32) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        for second in from..=to {
+            let length = f64::from(100 + second);
+            let poll = poll_length("Radio", (length - 5.0) / length, length);
+            effects.extend(run.tick(with_live(poll, Some(true))));
+        }
+        effects
+    }
+
+    #[test]
+    fn live_counts_after_the_time_from_the_settings() {
+        // the settings of the tests: 1 minute
+        let mut run = Run::with_player(Player::Mpv);
+        let before = play_live(&mut run, 0, 59);
+        assert!(inserts(&before).is_empty());
+        let status = last_status(&before);
+        assert_eq!(status.message, "Scrobble progress: 59s/60s");
+        assert_eq!(status.total_duration, None);
+        assert!(!status.current_scrobble_saved);
+
+        let saved = inserts(&play_live(&mut run, 60, 60));
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].live, Some(true));
+        assert_eq!(saved[0].video_duration, None);
+    }
+
+    #[test]
+    fn live_watched_for_long_is_one_scrobble_without_a_limit_of_time() {
+        let mut run = Run::with_player(Player::Mpv);
+        let mut effects = play_live(&mut run, 0, 3000);
+        effects.extend(run.tick(PlayerPoll::Unreachable));
+        let inserted = inserts(&effects);
+        assert_eq!(inserted.len(), 1);
+        let updates = updates(&effects);
+        // checkpoints every 20 s, and one at the end
+        assert_eq!(updates[0], (inserted[0].id.clone(), 80.0));
+        assert_eq!(updates.last().unwrap().1, 3000.0);
+    }
+
+    #[test]
+    fn live_time_is_not_capped_by_a_short_length() {
+        let mut run = Run::with_player(Player::Mpv);
+        for second in 0..=100 {
+            let poll = poll_length("Radio", f64::from(second % 2) / 2.0, 10.0);
+            run.tick(with_live(poll, Some(true)));
+        }
+        assert_eq!(updates(&run.engine.shutdown())[0].1, 100.0);
+    }
+
+    #[test]
+    fn live_seek_back_changes_nothing() {
+        let mut run = Run::with_player(Player::Mpv);
+        let tick_at = |run: &mut Run, position| {
+            let poll = poll_length("Radio", position, 36_000.0);
+            run.tick(with_live(poll, Some(true)))
+        };
+        let id = last_status(&tick_at(&mut run, 0.9))
+            .current_scrobble
+            .unwrap();
+        // an hour back before the save, then to the very start after it
+        for (position, polls) in [(0.9, 30), (0.8, 30), (0.0, 30)] {
+            for _ in 0..polls {
+                let status = last_status(&tick_at(&mut run, position));
+                assert_eq!(status.current_scrobble.unwrap().id, id.id);
+            }
+        }
+        assert_eq!(updates(&run.engine.shutdown())[0].1, 90.0);
+    }
+
+    #[test]
+    fn live_pause_does_not_count_and_flushes() {
+        let mut run = Run::with_player(Player::Mpv);
+        let pause = || {
+            let poll = poll("Radio", None, 0.9, PlaybackState::Paused);
+            with_live(poll, Some(true))
+        };
+        play_live(&mut run, 0, 30);
+        let paused = run.tick(pause());
+        assert_eq!(last_status(&paused).scrobble_duration, 30.0);
+        assert!(updates(&paused).is_empty(), "not saved yet");
+
+        let saved = inserts(&play_live(&mut run, 31, 65));
+        assert_eq!(saved.len(), 1);
+        assert_eq!(updates(&run.tick(pause())), [(saved[0].id.clone(), 65.0)]);
+        assert!(updates(&run.tick(pause())).is_empty());
+    }
+
+    #[test]
+    fn live_without_a_length_is_not_measured() {
+        let mut run = Run::with_player(Player::Mpv);
+        let mut effects = Vec::new();
+        for _ in 0..=60 {
+            let poll = poll_length("Radio", 0.0, UNKNOWN);
+            effects.extend(run.tick(with_live(poll, Some(true))));
+        }
+        assert_eq!(inserts(&effects).len(), 1);
+        for effect in effects {
+            if let Effect::Status(status) = effect {
+                assert_ne!(status.message, "Measuring the file length");
+            }
+        }
+    }
+
+    #[test]
+    fn live_title_change_keeps_the_scrobble() {
+        let mut run = Run::with_player(Player::Mpv);
+        let mut effects = Vec::new();
+        for second in 0..=90 {
+            let name = if second < 30 { "Radio" } else { "Radio: news" };
+            let poll = with_key(poll_length(name, 0.9, 100.0), "https://example.com/live");
+            effects.extend(run.tick(with_live(poll, Some(true))));
+        }
+        let inserted = inserts(&effects);
+        assert_eq!(inserted.len(), 1);
+        assert_eq!(inserted[0].file_name, "Radio: news");
+        assert_eq!(last_status(&effects).scrobble_duration, 90.0);
+    }
+
+    #[test]
+    fn live_known_late_keeps_the_seconds_and_drops_the_length() {
+        let mut run = Run::with_player(Player::Mpv);
+        // a file of 1000 s as far as we know
+        let before = run.play("Radio", 1000.0, 500, 520);
+        let status = last_status(&before);
+        assert_eq!(status.total_duration, Some(1000.0));
+        assert_eq!(status.current_scrobble.unwrap().video_duration, Some(1000));
+
+        let mut effects = play_live(&mut run, 21, 21);
+        let status = last_status(&effects);
+        assert_eq!(status.message, "Scrobble progress: 21s/60s");
+        assert_eq!(status.total_duration, None);
+        // a missing answer does not make it a file again
+        let poll = poll_length("Radio", 0.1, 1000.0);
+        effects.extend(run.tick(with_live(poll, None)));
+        assert_eq!(last_status(&effects).scrobble_duration, 22.0);
+
+        effects.extend(play_live(&mut run, 23, 60));
+        let inserted = inserts(&effects);
+        assert_eq!(inserted.len(), 1);
+        assert_eq!(inserted[0].video_duration, None);
+    }
+
+    #[test]
+    fn live_no_more_before_the_save_is_a_file_again() {
+        let mut run = Run::with_player(Player::Mpv);
+        play_live(&mut run, 0, 20);
+        let poll = poll_length("Radio", 0.99, 100.0);
+        let effects = run.tick(with_live(poll, Some(false)));
+        let status = last_status(&effects);
+        assert_eq!(status.total_duration, Some(100.0));
+        assert_eq!(status.scrobble_duration, 21.0);
+    }
+
+    #[test]
+    fn live_shutdown_stores_only_a_saved_scrobble() {
+        let mut run = Run::with_player(Player::Mpv);
+        play_live(&mut run, 0, 59);
+        assert!(run.engine.shutdown().is_empty());
+        let saved = inserts(&play_live(&mut run, 60, 70));
+        assert_eq!(
+            updates(&run.engine.shutdown()),
+            [(saved[0].id.clone(), 70.0)]
+        );
+    }
+
+    #[test]
+    fn stream_that_is_not_live_follows_the_rules_for_files() {
+        // longer than the minute a broadcast needs, but under 70 % of the length
+        let mut run = Run::with_player(Player::Mpv);
+        let mut effects = Vec::new();
+        for second in 0..=180 {
+            let poll = poll_length(FILE, f64::from(second) / 256.0, 256.0);
+            effects.extend(run.tick(with_live(poll, Some(false))));
+            if second == 179 {
+                assert!(inserts(&effects).is_empty());
+            }
+        }
+        let inserted = inserts(&effects);
+        assert_eq!(inserted.len(), 1);
+        assert_eq!(inserted[0].video_duration, Some(256.0));
+    }
+
+    #[test]
+    fn another_key_with_the_same_id_is_a_new_scrobble() {
+        let mut run = Run::with_player(Player::Mpv);
+        let mut status_after = |key| {
+            let poll = poll_length(FILE, 0.0, LEN);
+            last_status(&run.tick(with_key(poll, key)))
+        };
+        // the same file name, but in another folder
+        let first = status_after(r"F:\a\1.mkv");
+        let second = status_after(r"F:\b\1.mkv");
+        assert_eq!(second.message, "New Scrobble: changed file");
+        assert_ne!(
+            second.current_scrobble.unwrap().id,
+            first.current_scrobble.unwrap().id
+        );
     }
 
     #[test]
