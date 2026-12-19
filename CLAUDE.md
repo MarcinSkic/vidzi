@@ -42,8 +42,9 @@ vidzi/
 │   └── src/
 │       ├── main.rs → lib.rs         ← Builder, start-up order, exit, logging
 │       ├── scrobbler/               ← engine.rs (pure state machine), write_queue.rs (saving, retries), service.rs (loop + effects)
-│       ├── vlc/                     ← client.rs (HTTP), models.rs (status.json, VlcPoll)
+│       ├── vlc/                     ← client.rs (HTTP), models.rs (status.json, playlist.json, VlcPoll), location.rs (when to ask for the file's address)
 │       ├── db/                      ← schema + migrations, queries, filters, paging, CSV import
+│       ├── media_source.rs          ← address → location + source (file/stream/disc); Player
 │       ├── commands.rs              ← everything the window can invoke
 │       ├── status.rs, tray.rs       ← live status → event + tooltip
 │       ├── settings.rs, paths.rs    ← settings.json, data directories

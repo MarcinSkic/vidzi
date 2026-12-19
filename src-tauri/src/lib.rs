@@ -1,6 +1,7 @@
 mod commands;
 pub mod db;
 pub mod error;
+pub mod media_source;
 pub mod paths;
 pub mod scrobbler;
 pub mod settings;

@@ -7,6 +7,7 @@ use uuid::Uuid;
 use super::filters::{Filters, WhereClause, build_where};
 use super::paging::{PageRequest, PageResult, Sort, SortDirection};
 use crate::error::AppError;
+use crate::media_source::{Player, SourceKind};
 use crate::time::{format_utc, parse_utc};
 
 /// One row of the `scrobbles` table.
@@ -26,10 +27,19 @@ pub struct Scrobble {
     /// When this record was created: the start of playback for a play (the row itself is written
     /// later, once the threshold is passed), the time of the import for a CSV row.
     pub created_at: DateTime<Utc>,
+    /// What kind of place the file was played from; `None` when unknown.
+    pub source: Option<SourceKind>,
+    /// The full path or URL; `None` when the player or the CSV did not give one.
+    pub location: Option<String>,
+    /// A live broadcast; `None` when the player does not say (VLC never does).
+    pub live: Option<bool>,
+    /// `None` for CSV imports and rows from before this column.
+    pub player: Option<Player>,
 }
 
 impl Scrobble {
-    /// A new row with a fresh id and `created_at` = now.
+    /// A new row with a fresh id and `created_at` = now. The caller sets the source fields,
+    /// if it knows them.
     pub fn new(
         file_name: String,
         title: Option<String>,
@@ -46,6 +56,10 @@ impl Scrobble {
             scrobble_duration: None,
             played_at,
             created_at: Utc::now(),
+            source: None,
+            location: None,
+            live: None,
+            player: None,
         }
     }
 }
@@ -64,6 +78,10 @@ pub struct ScrobbleModel {
     pub scrobble_duration: Option<i64>,
     pub played_at: Option<String>,
     pub created_at: String,
+    pub source: Option<SourceKind>,
+    pub location: Option<String>,
+    pub live: Option<bool>,
+    pub player: Option<Player>,
 }
 
 /// Database row → what the UI gets. Implementing `From` gives us `ScrobbleModel::from(row)` and
@@ -80,6 +98,10 @@ impl From<Scrobble> for ScrobbleModel {
             scrobble_duration: scrobble.scrobble_duration.map(|seconds| seconds as i64),
             played_at: scrobble.played_at.map(format_utc),
             created_at: format_utc(scrobble.created_at),
+            source: scrobble.source,
+            location: scrobble.location,
+            live: scrobble.live,
+            player: scrobble.player,
         }
     }
 }
@@ -106,8 +128,9 @@ pub struct TotalTime {
 
 pub fn insert(conn: &Connection, scrobble: &Scrobble) -> Result<(), AppError> {
     conn.execute(
-        "INSERT INTO scrobbles (id, file_name, title, played_at, created_at, video_duration, scrobble_duration, in_repeat)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO scrobbles (id, file_name, title, played_at, created_at, video_duration, scrobble_duration, in_repeat,
+                                source, location, live, player)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             scrobble.id,
             scrobble.file_name,
@@ -117,6 +140,10 @@ pub fn insert(conn: &Connection, scrobble: &Scrobble) -> Result<(), AppError> {
             scrobble.video_duration,
             scrobble.scrobble_duration,
             scrobble.in_repeat,
+            scrobble.source,
+            scrobble.location,
+            scrobble.live,
+            scrobble.player,
         ],
     )?;
     Ok(())
@@ -128,8 +155,9 @@ pub fn insert(conn: &Connection, scrobble: &Scrobble) -> Result<(), AppError> {
 pub fn insert_or_set_duration(conn: &Connection, scrobble: &Scrobble) -> Result<(), AppError> {
     // `excluded` is SQLite's name for the row that could not be inserted.
     conn.execute(
-        "INSERT INTO scrobbles (id, file_name, title, played_at, created_at, video_duration, scrobble_duration, in_repeat)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        "INSERT INTO scrobbles (id, file_name, title, played_at, created_at, video_duration, scrobble_duration, in_repeat,
+                                source, location, live, player)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT (id) DO UPDATE
          SET scrobble_duration = COALESCE(excluded.scrobble_duration, scrobble_duration)",
         params![
@@ -141,6 +169,10 @@ pub fn insert_or_set_duration(conn: &Connection, scrobble: &Scrobble) -> Result<
             scrobble.video_duration,
             scrobble.scrobble_duration,
             scrobble.in_repeat,
+            scrobble.source,
+            scrobble.location,
+            scrobble.live,
+            scrobble.player,
         ],
     )?;
     Ok(())
@@ -226,7 +258,8 @@ pub const DEFAULT_FILES_SORT: FilesSort = Sort {
 };
 
 /// Column list read by [`read_scrobble`].
-const SCROBBLE_SELECT: &str = "SELECT id, file_name, title, in_repeat, video_duration, scrobble_duration, played_at, created_at
+const SCROBBLE_SELECT: &str = "SELECT id, file_name, title, in_repeat, video_duration, scrobble_duration, played_at, created_at,
+            source, location, live, player
      FROM scrobbles";
 
 /// AVG skips NULLs, so `CASE … END` without ELSE leaves zero durations out of the average.
@@ -387,8 +420,7 @@ pub fn total_time(conn: &Connection, filters: &Filters) -> Result<TotalTime, App
     Ok(total)
 }
 
-/// Maps a row of `SELECT id, file_name, title, in_repeat, video_duration, scrobble_duration,
-/// played_at, created_at` to a [`Scrobble`].
+/// Maps a row of [`SCROBBLE_SELECT`] to a [`Scrobble`]; the numbers are its columns, from 0.
 fn read_scrobble(row: &Row) -> rusqlite::Result<Scrobble> {
     let played_at: Option<String> = row.get(6)?;
     let created_at: String = row.get(7)?;
@@ -403,6 +435,10 @@ fn read_scrobble(row: &Row) -> rusqlite::Result<Scrobble> {
             .map(|text| parse_time_column(6, &text))
             .transpose()?,
         created_at: parse_time_column(7, &created_at)?,
+        source: row.get(8)?,
+        location: row.get(9)?,
+        live: row.get(10)?,
+        player: row.get(11)?,
     })
 }
 
@@ -632,8 +668,9 @@ mod tests {
     fn model_has_formatted_times_and_truncated_durations() {
         let conn = open_in_memory();
         conn.execute_batch(
-            "INSERT INTO scrobbles VALUES ('0a1b2c3d-0000-0000-0000-000000000001', 'a.mkv', 'A',
-                '2026-12-01T12:15:01.000Z', '2026-12-01T12:16:00.000Z', 91.7, 90.9, 1);",
+            r"INSERT INTO scrobbles VALUES ('0a1b2c3d-0000-0000-0000-000000000001', 'a.mkv', 'A',
+                '2026-12-01T12:15:01.000Z', '2026-12-01T12:16:00.000Z', 91.7, 90.9, 1,
+                'file', 'F:\Films\a.mkv', 0, 'mpv');",
         )
         .unwrap();
         let rows = list(&conn, &Filters::default()).unwrap();
@@ -649,8 +686,34 @@ mod tests {
                 scrobble_duration: Some(90),
                 played_at: Some("2026-12-01T12:15:01.000Z".into()),
                 created_at: "2026-12-01T12:16:00.000Z".into(),
+                source: Some(SourceKind::File),
+                location: Some(r"F:\Films\a.mkv".into()),
+                live: Some(false),
+                player: Some(Player::Mpv),
             }]
         );
+    }
+
+    /// Both inserts write the source columns, and the window gets them as written.
+    #[test]
+    fn source_columns_survive_both_inserts() {
+        for insert_row in [insert, insert_or_set_duration] {
+            let conn = open_in_memory();
+            let mut scrobble = Scrobble::new("a.mp4".into(), None, false, None, None);
+            scrobble.source = Some(SourceKind::Stream);
+            scrobble.location = Some("http://example.com/a.mp4".into());
+            scrobble.live = Some(true);
+            scrobble.player = Some(Player::Vlc);
+            insert_row(&conn, &scrobble).unwrap();
+
+            let rows = list(&conn, &Filters::default()).unwrap();
+            assert_eq!(rows, vec![ScrobbleModel::from(scrobble)]);
+            let json = serde_json::to_value(&rows[0]).unwrap();
+            assert_eq!(json["source"], "stream");
+            assert_eq!(json["location"], "http://example.com/a.mp4");
+            assert_eq!(json["live"], true);
+            assert_eq!(json["player"], "vlc");
+        }
     }
 
     #[test]
@@ -680,6 +743,7 @@ mod tests {
         let mut expected = ScrobbleModel::from(scrobble.clone());
 
         scrobble.file_name = "other.mkv".to_string();
+        scrobble.location = Some(r"F:\other.mkv".to_string());
         scrobble.scrobble_duration = Some(63.0);
         insert_or_set_duration(&conn, &scrobble).unwrap();
         expected.scrobble_duration = Some(63);
@@ -714,8 +778,12 @@ mod tests {
                 "fileName",
                 "id",
                 "inRepeat",
+                "live",
+                "location",
                 "playedAt",
+                "player",
                 "scrobbleDuration",
+                "source",
                 "title",
                 "videoDuration"
             ]

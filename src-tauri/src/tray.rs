@@ -170,6 +170,10 @@ mod tests {
             scrobble_duration: None,
             played_at: None,
             created_at: "2026-12-01T12:16:00.000Z".into(),
+            source: None,
+            location: None,
+            live: None,
+            player: None,
         }
     }
 

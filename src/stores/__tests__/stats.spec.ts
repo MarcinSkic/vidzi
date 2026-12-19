@@ -29,6 +29,10 @@ const scrobble = {
   scrobbleDuration: 80,
   playedAt: '2026-12-01T12:15:01.192Z',
   createdAt: '2026-12-01T12:15:01.192Z',
+  source: null,
+  location: null,
+  live: null,
+  player: null,
 }
 
 function historyPage(fileName: string, total = 250): ScrobblesPage {

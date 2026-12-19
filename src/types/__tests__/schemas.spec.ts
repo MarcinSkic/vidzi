@@ -12,6 +12,10 @@ const scrobble = {
   scrobbleDuration: 1200,
   playedAt: '2026-12-01T12:15:01.192Z',
   createdAt: '2026-12-01T12:15:01.192Z',
+  source: 'file',
+  location: 'F:\\Series\\Episode 01.mkv',
+  live: false,
+  player: 'vlc',
 }
 
 describe('statusSchema', () => {
@@ -71,6 +75,37 @@ describe('scrobblesPageSchema', () => {
       total: 4321,
     }).total).toBe(4321)
     expect(scrobblesPageSchema.safeParse({ items: [], total: 0 }).success).toBe(true)
+  })
+
+  it('accepts a scrobble of unknown origin', () => {
+    const unknown = {
+      ...scrobble,
+      source: null,
+      location: null,
+      live: null,
+      player: null,
+    }
+    expect(scrobblesPageSchema.safeParse({
+      items: [unknown],
+      total: 1,
+    }).success).toBe(true)
+  })
+
+  it.each([
+    { source: 'usb' },
+    { player: 'winamp' },
+    { live: 1 },
+    { location: undefined },
+  ])('rejects a wrong origin: %o', (wrong) => {
+    expect(scrobblesPageSchema.safeParse({
+      items: [
+        {
+          ...scrobble,
+          ...wrong,
+        },
+      ],
+      total: 1,
+    }).success).toBe(false)
   })
 
   it('rejects dates that are not UTC RFC 3339 with Z', () => {

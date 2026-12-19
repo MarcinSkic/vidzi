@@ -39,6 +39,26 @@ An error from `init` goes to `report_startup_failure` (log, stderr, `startup-err
 
 `PlaybackState` is `Playing`, `Paused` or `Stopped`; an unknown value becomes `Stopped` with a log warning.
 
+**The address of the file** (#19) is not in `status.json`, only its name. The client takes it from `playlist.json`, a tree of folders (`children`) and items (`uri`), where it looks for the item whose `id` (a number written as text) equals `currentplid`, and puts the raw `uri` in `VlcStatus.location`. `LocationCache` (`vlc/location.rs`) decides when to ask:
+
+- once per playlist item: again only when `currentplid` or the file name changes. The known address is given with every poll of that item;
+- each request has 1 s, because counting waits for it. After 3 failed attempts (also when the item or its `uri` is missing) the client gives up on that item with one warning. A failure never changes the `VlcPoll`, so the scrobble still counts, just without a location. VLC may need more than 1 s to list a very large playlist: the item then has no location, and up to about 3 s of watching may go uncounted;
+- `Unreachable` and `NothingPlaying` clear the cache, because VLC numbers its items from the start again after a restart.
+
+## Where a file comes from — `media_source.rs`
+
+`recognise` turns a raw address into `location` and `source`. The engine and the CSV import both use it, so it is the only place that cleans addresses. Only the beginning of the address decides; the disk is never checked and the file extension does not matter.
+
+| Address | `source` | `location` |
+|---|---|---|
+| a drive (`F:\…`, `F:/…`) | `file` | with backslashes only, otherwise unchanged (nothing is decoded) |
+| `\\server\…` | `file` | unchanged |
+| `file:` | `file` | the Windows path, decoded (`file:///F:/a%20b.mkv` → `F:\a b.mkv`); an address that is not one is kept; a login is removed in both cases |
+| `http(s)`, `rtsp`, `rtmp`, `mms`, `udp`, `rtp` | `stream`, also for an ordinary file | without the login, otherwise unchanged (for `udp` and `rtp` the part before `@` is not a login and stays) |
+| `cdda`, `dvd`, `bluray` | `disc` | unchanged |
+| anything else | NULL | without the login, otherwise unchanged |
+| blank | NULL | NULL |
+
 ## The scrobbling engine — `scrobbler/engine.rs`
 
 The heart of the app and the most delicate code. `Engine::step(poll, now, settings)` is **pure**: no I/O, no clock, just state in and `Vec<Effect>` out. Its tests play whole files poll by poll. Change it deliberately, together with a test.
@@ -50,7 +70,7 @@ The heart of the app and the most delicate code. `Engine::step(poll, now, settin
 **Each poll with a file** (`analyze`), in order:
 
 1. No current scrobble, or another identity → `set_new_scrobble` (first stores the watched time of the previous one). Done.
-2. Update the length; while unsaved, also `video_duration` and the title (VLC may send it a poll or two late).
+2. Update the length; while unsaved, also `video_duration`, the title (VLC may send it a poll or two late) and the location with its source. A missing title or location does not wipe a known one. The location is not part of the identity.
 3. Not `Playing` → nothing is counted. The watched time of a saved scrobble is written once if it changed (Q10). `last_position` is kept on purpose, so a seek back during a pause is still seen after it (Q4).
 4. Length unknown → status "Measuring the file length".
 5. Position moved **back**:
@@ -126,6 +146,12 @@ One table, `scrobbles`, with indexes on `file_name` and `played_at`:
 | `video_duration` | length of the file in seconds |
 | `scrobble_duration` | seconds actually watched; NULL for imports and until the first update |
 | `in_repeat` | 0 or 1 |
+| `source` | `file`, `stream` or `disc`; NULL when unknown (see `media_source.rs` above) |
+| `location` | full path or URL; NULL when the player or the CSV did not give one |
+| `live` | 0 or 1; NULL when the player does not say, so always for VLC and the CSV |
+| `player` | `vlc` or `mpv` (planned, #21); NULL for the CSV |
+
+The last four came with v2 of the schema and are NULL in all rows from before it.
 
 - **Times** are UTC RFC 3339 text with milliseconds and `Z`, written only by `time::format_utc`. The width is fixed, so text order is time order — range filters and sorting rely on it.
 - **Migrations:** `MIGRATION_STEPS`, run by `rusqlite_migration`, which counts them in `PRAGMA user_version`. Only ever append an `M::up`.
@@ -143,7 +169,7 @@ One table, `scrobbles`, with indexes on `file_name` and `played_at`:
 
 ## CSV import — `db/csv_import.rs`
 
-Header `FileName,Count,Title,VideoDuration,Date`; only `FileName` is required, but without `Count` nothing is added. Each row becomes `Count` scrobbles without a watched time. `Date` is RFC 3339 with an offset, or local time / a bare date, converted to UTC in the computer's time zone. Everything is parsed first and inserted in one transaction: all or nothing.
+Header `FileName,Count,Title,VideoDuration,Date,Location`; only `FileName` is required, but without `Count` nothing is added. Each row becomes `Count` scrobbles without a watched time. `Date` is RFC 3339 with an offset, or local time / a bare date, converted to UTC in the computer's time zone. `Location` is a path or a URL; `source` comes from it (`media_source::recognise`), and an empty cell leaves both NULL. Everything is parsed first and inserted in one transaction: all or nothing.
 
 ## Settings, logging, autostart — `settings.rs`, `paths.rs`
 
@@ -166,7 +192,7 @@ Header `FileName,Count,Title,VideoDuration,Date`; only `FileName` is required, b
 
 Ordinary debt with a known direction. Don't cite it as precedent. UI wishes and bigger plans are in GitHub issues ([issues.md](issues.md)).
 
-- Tracks of an audio CD are told apart, but all stored with the drive as `file_name` (`H:\`); planned: storing the location and editing scrobbles.
+- Tracks of an audio CD are told apart, but all stored with the drive as `file_name` (`H:\`). Their `location` does not help: VLC gives every track the same address (`cdda:///H:\`), so only the title tells the rows apart. Planned: editing scrobbles.
 - The progress message prints raw floats (`62.9999999999`), in the window and in the tooltip.
 - The window opens at 800×600 with no minimum size, and a long title makes the table scroll sideways (the title column is not truncated).
 - A start-up failure shows no dialog, only `startup-error.txt` and the log.

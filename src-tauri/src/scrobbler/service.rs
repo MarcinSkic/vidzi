@@ -72,7 +72,7 @@ pub fn start(
     settings: &Settings,
     status: StatusState,
 ) -> Result<ScrobblerHandle, AppError> {
-    let client = VlcClient::new(settings.vlc_port, settings.vlc_password.clone())?;
+    let mut client = VlcClient::new(settings.vlc_port, settings.vlc_password.clone())?;
     let engine_settings = EngineSettings {
         percentage_required_to_scrobble: settings.percentage_required_to_scrobble,
         save_date: settings.save_date,
@@ -85,7 +85,7 @@ pub fn start(
     // (a cheap handle to the same app).
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        run(&app, &client, &engine_settings, &status, cancel_rx).await;
+        run(&app, &mut client, &engine_settings, &status, cancel_rx).await;
         // Nobody listening (exit gave up waiting) is fine.
         let _ = done_tx.send(());
     });
@@ -111,7 +111,7 @@ struct SaveState {
 
 async fn run(
     app: &AppHandle,
-    client: &VlcClient,
+    client: &mut VlcClient,
     settings: &EngineSettings,
     status: &StatusState,
     mut cancel: oneshot::Receiver<()>,
@@ -148,7 +148,7 @@ async fn run(
     log::info!("Scrobbler stopped");
 }
 
-async fn next_poll(interval: &mut tokio::time::Interval, client: &VlcClient) -> VlcPoll {
+async fn next_poll(interval: &mut tokio::time::Interval, client: &mut VlcClient) -> VlcPoll {
     interval.tick().await;
     client.poll().await
 }
@@ -322,6 +322,7 @@ mod tests {
                     },
                 },
             }),
+            location: None,
         })
     }
 

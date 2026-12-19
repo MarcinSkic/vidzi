@@ -1,5 +1,5 @@
-//! The part of VLC's `/requests/status.json` the scrobbler reads.
-//! Every other field of the response is ignored.
+//! The parts of VLC's `/requests/status.json` and `/requests/playlist.json` the scrobbler reads.
+//! Every other field of the responses is ignored.
 
 use serde::Deserialize;
 
@@ -25,6 +25,10 @@ pub struct VlcStatus {
     /// `None` when VLC is open but nothing is loaded — VLC then leaves the key out.
     /// That is a normal situation, not a broken answer: it becomes `VlcPoll::NothingPlaying`.
     pub information: Option<VlcInformation>,
+    /// The address of the file as VLC gives it (`uri`). Not part of `status.json`: the client
+    /// adds it from `playlist.json`. `None` when it is not known (yet).
+    #[serde(skip)]
+    pub location: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -101,9 +105,79 @@ pub fn parse_status(body: &[u8]) -> VlcPoll {
     }
 }
 
+/// One node of the tree in `playlist.json`: a folder with `children` or an item with a `uri`.
+#[derive(Debug, Deserialize)]
+struct PlaylistNode {
+    /// The same number as `currentplid` in `status.json`, but written as text.
+    #[serde(default)]
+    id: String,
+    uri: Option<String>,
+    #[serde(default)]
+    children: Vec<PlaylistNode>,
+}
+
+impl PlaylistNode {
+    /// Looks for the item here and in all folders below.
+    fn find(&self, id: &str) -> Option<&PlaylistNode> {
+        if self.id == id {
+            return Some(self);
+        }
+        self.children.iter().find_map(|child| child.find(id))
+    }
+}
+
+/// Finds the address of playlist item `plid` in the body of a `playlist.json` answer. The error
+/// is the reason, for the log.
+pub fn find_uri(body: &[u8], plid: i64) -> Result<String, String> {
+    let root: PlaylistNode =
+        serde_json::from_slice(body).map_err(|error| format!("invalid playlist.json: {error}"))?;
+    let item = root
+        .find(&plid.to_string())
+        .ok_or("the item is not in playlist.json")?;
+    match &item.uri {
+        Some(uri) if !uri.trim().is_empty() => Ok(uri.clone()),
+        _ => Err("the item has no address in playlist.json".to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shape VLC 3.0.24 gives, with made-up names.
+    const PLAYLIST: &str = r#"{
+        "ro": "rw", "type": "node", "name": "", "id": "0",
+        "children": [{
+            "ro": "ro", "type": "node", "name": "Playlist", "id": "1",
+            "children": [{
+                "ro": "rw", "type": "node", "name": "Season 1", "id": "3",
+                "children": [{
+                    "ro": "rw", "type": "leaf", "name": "b.mkv", "id": "5", "duration": 60,
+                    "uri": "file:///F:/Films/Season%201/b.mkv", "current": "current"
+                }]
+            }, {
+                "ro": "rw", "type": "leaf", "name": "a.mkv", "id": "4", "duration": -1,
+                "uri": "http://example.com/a.mkv"
+            }, {
+                "ro": "rw", "type": "leaf", "name": "no address", "id": "6", "duration": -1
+            }]
+        }]
+    }"#;
+
+    #[test]
+    fn address_is_found_also_in_a_folder() {
+        let find = |plid| find_uri(PLAYLIST.as_bytes(), plid);
+        assert_eq!(find(4).unwrap(), "http://example.com/a.mkv");
+        assert_eq!(find(5).unwrap(), "file:///F:/Films/Season%201/b.mkv");
+    }
+
+    #[test]
+    fn missing_item_missing_address_and_bad_json_are_errors() {
+        assert!(find_uri(PLAYLIST.as_bytes(), 7).is_err());
+        assert!(find_uri(PLAYLIST.as_bytes(), 6).is_err());
+        assert!(find_uri(b"<html>Error</html>", 4).is_err());
+        assert!(find_uri(br#"{"id": "4", "uri": ""}"#, 4).is_err());
+    }
 
     /// A real-shaped answer of VLC 3.0 while playing (trimmed: stats, equalizer, filters).
     /// `information.title` is a number and `category` has stream entries besides `meta`.
