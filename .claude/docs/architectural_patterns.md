@@ -20,7 +20,7 @@ One process: a Tauri app with a tray icon, one window (hidden until asked for) a
 
 An error from `init` goes to `report_startup_failure` (log, stderr, `startup-error.txt`) and the app exits with code 1.
 
-**Closing.** The window's X only hides it. "Quit" raises `ExitRequested`; `on_exit_requested` holds the exit, tells the scrobbler to stop and waits up to `EXIT_FLUSH_TIMEOUT` (3 s) for its last write, then exits again. `ScrobblerHandle::stop` works only once, which lets that second request through. A Windows logoff gives only `RunEvent::Exit`, with no time to flush — the checkpoints below cover it.
+**Closing.** The window's X only hides it. "Quit" raises `ExitRequested`; `on_exit_requested` holds the exit, tells the scrobbler to stop and waits up to `EXIT_FLUSH_TIMEOUT` (3 s) for its last write (see the write queue below), then exits again. `ScrobblerHandle::stop` works only once, which lets that second request through. A Windows logoff gives only `RunEvent::Exit`, with no time to flush — the checkpoints below cover it, but writes still waiting in the queue are lost.
 
 ## Polling VLC — `vlc/`
 
@@ -58,27 +58,40 @@ The heart of the app and the most delicate code. `Engine::step(poll, now, settin
    - saved, smaller seek → the same scrobble, counting goes on;
    - not saved → the skipped part is subtracted, down to 1 s at least.
 6. Otherwise the watched time grows by 1 s. It counts polls, not wall-clock time (Q1).
-7. Not saved, length reliable and `watched / length > percentageRequiredToScrobble` → `Effect::Insert`. **A row exists only from this moment.** `in_repeat` is VLC's "repeat one" at this moment (Q7).
+7. Not saved, length reliable and `watched / length > percentageRequiredToScrobble` → `Effect::Insert`. **A row exists only from this moment** (or later, if the database fails — see the write queue). `in_repeat` is VLC's "repeat one" at this moment (Q7).
 
-**Two kinds of writes per scrobble.** The insert has no `scrobble_duration`. `Effect::UpdateDuration` stores it later: every 20 s (`DURATION_CHECKPOINT_SECS`, B2b), when playback pauses, when the scrobble ends, and at shutdown (`Engine::shutdown`, B2a). The value is capped at the file length in case VLC freezes. A crash or logoff therefore loses about 20 s at most.
+**Two kinds of writes per scrobble.** `Effect::Insert` has no `scrobble_duration`. `Effect::UpdateDuration` gives it later: every 20 s (`DURATION_CHECKPOINT_SECS`, B2b), when playback pauses, when the scrobble ends, and at shutdown (`Engine::shutdown`, B2a). The value is capped at the file length in case VLC freezes. A crash or logoff therefore loses about 20 s at most, as long as the database accepts writes.
 
 `played_at` is the start of the play, or NULL when `saveDate` is off.
 
 ## Effects and the service loop — `scrobbler/service.rs`
 
-`run` ticks once a second, polls VLC, feeds the engine and executes its effects in order. `tokio::select!` races the wait *and* the request against the stop signal, so quitting never waits for a slow VLC. After a stall, missed ticks are skipped (`MissedTickBehavior::Delay`), because the engine takes one poll as one second.
+`run` ticks once a second, polls VLC, feeds the engine and executes its effects: first the writes, then the status, so the status already shows how the save went. `tokio::select!` races the wait *and* the request against the stop signal, so quitting never waits for a slow VLC. After a stall, missed ticks are skipped (`MissedTickBehavior::Delay`), because the engine takes one poll as one second.
 
 | Effect | Action |
 |---|---|
-| `Insert` | `db::scrobbles::insert`, then `scrobbles-changed` |
-| `UpdateDuration` | `db::scrobbles::update_scrobble_duration`, then `scrobbles-changed` |
-| `Status` | `StatusState::apply` |
+| `Insert` | `WriteQueue::push_insert` |
+| `UpdateDuration` | `WriteQueue::push_duration` |
+| `Status` | `StatusState::apply`, with the queue |
 
-A database error is logged and the loop goes on.
+## The write queue — `scrobbler/write_queue.rs`
+
+The **only** way scrobbles of the engine reach the database: the engine decides *what* to save, `WriteQueue` makes sure it gets saved, the service decides *when* to try. The engine does not know about failures; its "saved" means "handed over". The queue lives in memory, knows neither Tauri nor the clock, and is flushed in the same loop round in which something was added, so normally it is empty.
+
+- **Order:** `flush` carries writes out oldest first and removes each only after success. The first temporary error (locked, I/O, disk full, read-only…) stops it, so a watched time never overtakes its insert.
+- **One write per scrobble:** a newer watched time is merged into the write already waiting for that id.
+- **Repeating is safe:** `db::scrobbles::insert_or_set_duration` only sets the watched time when the row is already there. The service relies on it: the blocking thread flushes a copy of the queue, and if that copy never comes back, the original is tried again.
+- **Hopeless writes are dropped** and logged as an error with their full data: a constraint violation, or a watched time of a scrobble without a row (`AppError::ScrobbleNotFound`). Otherwise they would block the queue for good. After a dropped insert, later watched times of that scrobble are dropped and logged too, and the ✓ is shown until the play ends (nothing is waiting any more).
+- **Retry:** after a failure the next attempt waits `SAVE_RETRY_DELAY` (30 s); new writes only join the queue. Later rounds retry whatever VLC is doing. A locked database fails after `BUSY_TIMEOUT` (1 s, `db/mod.rs`), because polling waits for the writes.
+- **Log levels:** waiting is a warning, a definitive loss is an error, and both carry what is needed to restore the scrobble by hand (`PendingWrite::describe`: JSON with the column names). Each failed attempt logs one line with the reason and the number of waiting scrobbles; the data ("Waiting to be saved: …") follows only for writes that are new or whose watched time changed since they were last logged (`not_yet_logged`), so a long failure does not rotate the useful logs away. Errors are the dropped writes and what is left at exit.
+- **After a success:** "Scrobbled: …" in the log and one `scrobbles-changed`.
+- **At exit:** `save_before_exit` makes one last attempt, ignoring the delay, with its own limit (`FINAL_SAVE_TIMEOUT`, 1.5 s) to stay within `EXIT_FLUSH_TIMEOUT`. What is still waiting goes to the log as errors with full data, also when it was already logged as a warning: "Not saved before exit" when the attempt failed, "May not have been saved before exit" when it ran out of time, because the blocking thread may still finish the write — look for the id in the database before restoring such a row. There is no copy on disk: a crash or logoff while the database is failing loses the queue.
+
+The CSV import does not use the queue: it is one transaction, and the user sees its error at once.
 
 ## Status, events and tray — `status.rs`, `tray.rs`
 
-`StatusState` (an `Arc<Mutex<Status>>`) holds the message, the current scrobble, watched and total time, whether it is saved, and `warnings` (unknown keys in `settings.json`, fixed at start-up). Every change goes through `StatusState::change`: edit, release the lock, emit the event, refresh the tooltip.
+`StatusState` (an `Arc<Mutex<LiveStatus>>`, the `Status` plus the start-up warnings) holds the message, the current scrobble, watched and total time, whether it is saved, and `warnings`. It is saved (✓) only when the engine says so **and** its insert is not waiting in the write queue; a waiting watched time keeps the ✓. `warnings` are the unknown keys in `settings.json`, fixed at start-up, plus one about scrobbles waiting for the database while there are any; `LiveStatus` keeps the two apart and rebuilds the list on every update. Every change goes through `StatusState::change`: edit, release the lock, emit the event, refresh the tooltip.
 
 | Event | Payload | Sent |
 |---|---|---|
@@ -117,7 +130,8 @@ One table, `scrobbles`, with indexes on `file_name` and `played_at`:
 - **Times** are UTC RFC 3339 text with milliseconds and `Z`, written only by `time::format_utc`. The width is fixed, so text order is time order — range filters and sorting rely on it.
 - **Migrations:** `MIGRATION_STEPS`, run by `rusqlite_migration`, which counts them in `PRAGMA user_version`. Only ever append an `M::up`.
 - **Old databases are refused:** `ensure_not_legacy` recognises the EF schema of VLC Tracker and the early development (F1) schema and returns `AppError::LegacySchema`. It must run before the migrations, because the F1 schema also has `user_version = 1`. This detection is all the app knows about EF; nothing in the repo reads that format.
-- `open_read_only` (used by `examples/dump_stats.rs`) neither writes nor migrates.
+- **Locked by another program:** `open` sets `BUSY_TIMEOUT` (1 s), so the window and the CSV import also report a locked database after a second.
+- `open_read_only` (used by `examples/dump_stats.rs`) neither writes nor migrates. It keeps the default wait of 5 s, because nothing waits for it.
 
 ## Filters, paging and statistics — `db/filters.rs`, `db/paging.rs`
 
@@ -152,7 +166,6 @@ Header `FileName,Count,Title,VideoDuration,Date`; only `FileName` is required, b
 
 Ordinary debt with a known direction. Don't cite it as precedent. UI wishes and bigger plans are in GitHub issues ([issues.md](issues.md)).
 
-- If an insert fails, the engine still treats the scrobble as saved: the row is lost, and later `UPDATE`s match no row without an error.
 - Tracks of an audio CD are told apart, but all stored with the drive as `file_name` (`H:\`); planned: storing the location and editing scrobbles.
 - The progress message prints raw floats (`62.9999999999`), in the window and in the tooltip.
 - The window opens at 800×600 with no minimum size, and a long title makes the table scroll sideways (the title column is not truncated).

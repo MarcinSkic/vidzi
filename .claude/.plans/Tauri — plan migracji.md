@@ -834,7 +834,7 @@ W razie różnic z listą wyżej obowiązuje ta wersja.
   zmiana po wydaniu przenosi ustawienia i bazę domyślną. Zrobione w F4.
 - **Dalsze prace są od 2026-12-19 w issues na GitHubie** (zasady: `.claude/docs/issues.md`). Odesłania
   do §5 w tym planie i w `mpv — analiza.md` prowadzą teraz tam; pierwotny opis jest w historii gita.
-  - [#16](https://github.com/MarcinSkic/vidzi/issues/16) — nieudany zapis scrobbla przepada
+  - ~~[#16](https://github.com/MarcinSkic/vidzi/issues/16) — nieudany zapis scrobbla przepada~~ — zrobione, plan w [`Nieudany zapis — plan.md`](<Nieudany zapis — plan.md>)
   - [#17](https://github.com/MarcinSkic/vidzi/issues/17) — „Dopracowanie UI” (okno i tray)
   - [#18](https://github.com/MarcinSkic/vidzi/issues/18) — edycja scrobbli w oknie
   - [#19](https://github.com/MarcinSkic/vidzi/issues/19) — „Folder pliku”: `source` / `location` / `live` / `player`, uzupełnienie historii, miniaturki

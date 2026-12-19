@@ -122,11 +122,39 @@ pub fn insert(conn: &Connection, scrobble: &Scrobble) -> Result<(), AppError> {
     Ok(())
 }
 
-pub fn update_scrobble_duration(conn: &Connection, id: &str, seconds: f64) -> Result<(), AppError> {
+/// Inserts a scrobble; if its row is already there, only sets the watched time. For the write
+/// queue, which may repeat an insert that did reach the database: a plain [`insert`] would then
+/// fail on every retry. A missing watched time does not erase the stored one.
+pub fn insert_or_set_duration(conn: &Connection, scrobble: &Scrobble) -> Result<(), AppError> {
+    // `excluded` is SQLite's name for the row that could not be inserted.
     conn.execute(
+        "INSERT INTO scrobbles (id, file_name, title, played_at, created_at, video_duration, scrobble_duration, in_repeat)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT (id) DO UPDATE
+         SET scrobble_duration = COALESCE(excluded.scrobble_duration, scrobble_duration)",
+        params![
+            scrobble.id,
+            scrobble.file_name,
+            scrobble.title,
+            scrobble.played_at.map(format_utc),
+            format_utc(scrobble.created_at),
+            scrobble.video_duration,
+            scrobble.scrobble_duration,
+            scrobble.in_repeat,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn update_scrobble_duration(conn: &Connection, id: &str, seconds: f64) -> Result<(), AppError> {
+    let changed_rows = conn.execute(
         "UPDATE scrobbles SET scrobble_duration = ?1 WHERE id = ?2",
         params![seconds, id],
     )?;
+    // SQLite does not treat "no such row" as an error, but the watched time would be lost.
+    if changed_rows == 0 {
+        return Err(AppError::ScrobbleNotFound(id.to_string()));
+    }
     Ok(())
 }
 
@@ -629,10 +657,40 @@ mod tests {
     fn update_changes_only_the_duration() {
         let conn = fixture();
         update_scrobble_duration(&conn, "1", 42.5).unwrap();
+        // The same value again still finds its row, so it is not "no such scrobble".
+        update_scrobble_duration(&conn, "1", 42.5).unwrap();
         let rows = list(&conn, &regex("^a")).unwrap();
         let row = rows.iter().find(|row| row.id == "1").unwrap();
         assert_eq!(row.scrobble_duration, Some(42));
         assert_eq!(row.video_duration, Some(90));
+    }
+
+    #[test]
+    fn update_without_a_row_is_an_error() {
+        let conn = fixture();
+        let result = update_scrobble_duration(&conn, "missing", 42.5);
+        assert!(matches!(result, Err(AppError::ScrobbleNotFound(id)) if id == "missing"));
+    }
+
+    #[test]
+    fn insert_or_set_duration_changes_only_the_duration_of_an_existing_row() {
+        let conn = open_in_memory();
+        let mut scrobble = Scrobble::new("a.mkv".to_string(), None, false, Some(90.0), None);
+        insert_or_set_duration(&conn, &scrobble).unwrap();
+        let mut expected = ScrobbleModel::from(scrobble.clone());
+
+        scrobble.file_name = "other.mkv".to_string();
+        scrobble.scrobble_duration = Some(63.0);
+        insert_or_set_duration(&conn, &scrobble).unwrap();
+        expected.scrobble_duration = Some(63);
+        let rows = list(&conn, &Filters::default()).unwrap();
+        assert_eq!(rows, vec![expected.clone()]);
+
+        // without a watched time the stored one stays
+        scrobble.scrobble_duration = None;
+        insert_or_set_duration(&conn, &scrobble).unwrap();
+        let rows = list(&conn, &Filters::default()).unwrap();
+        assert_eq!(rows, vec![expected]);
     }
 
     #[test]

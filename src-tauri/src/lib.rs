@@ -123,7 +123,7 @@ fn on_exit_requested(app: &AppHandle, code: Option<i32>, api: &ExitRequestApi) {
     tauri::async_runtime::spawn(async move {
         match tokio::time::timeout(EXIT_FLUSH_TIMEOUT, done).await {
             // `Err` inside `Ok` = the task ended without reporting (it panicked) — also done.
-            Ok(_) => log::info!("Current scrobble flushed, exiting"),
+            Ok(_) => log::info!("Scrobbler finished, exiting"),
             Err(_) => log::warn!(
                 "Scrobbler did not stop within {} s, exiting anyway",
                 EXIT_FLUSH_TIMEOUT.as_secs()
