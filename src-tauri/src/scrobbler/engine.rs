@@ -60,7 +60,7 @@ pub enum Effect {
     Status(StatusUpdate),
 }
 
-/// The engine's part of the status: everything but the start-up warnings, which belong to
+/// The engine's part of the status: everything but the warnings, which belong to
 /// `crate::status`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatusUpdate {
@@ -69,7 +69,8 @@ pub struct StatusUpdate {
     pub scrobble_duration: f64,
     /// `None` while the length of the file is unknown (F2.1 Q9).
     pub total_duration: Option<f64>,
-    /// The current scrobble has a row in the database (the tray shows a ✓).
+    /// The insert of the current scrobble was issued. Whether it already has a row is known only
+    /// to the write queue, so `crate::status` checks that before showing a ✓.
     pub current_scrobble_saved: bool,
 }
 
@@ -83,7 +84,8 @@ pub struct Engine {
     /// Position (0.0–1.0) at the last counted poll, or where the scrobble started. A smaller one
     /// now means a seek back.
     last_position: f64,
-    /// The current scrobble has been inserted into the database.
+    /// The insert of the current scrobble was issued ([`Effect::Insert`]). From here on the write
+    /// queue answers for it, also when the database fails.
     saved: bool,
     /// Recent estimates of the file length in seconds — only a fallback for when VLC does not
     /// report `length`.
@@ -425,7 +427,7 @@ impl Engine {
         }
     }
 
-    /// Stores the watched time. Only a saved scrobble has a row to update.
+    /// Stores the watched time. Only a saved scrobble has a row (or a waiting insert) to update.
     fn try_save_current_scrobble_time(&mut self, effects: &mut Vec<Effect>) {
         if !self.saved {
             return;

@@ -41,7 +41,7 @@ vidzi/
 │   ├── examples/                    ← dump_stats
 │   └── src/
 │       ├── main.rs → lib.rs         ← Builder, start-up order, exit, logging
-│       ├── scrobbler/               ← engine.rs (pure state machine), service.rs (loop + effects)
+│       ├── scrobbler/               ← engine.rs (pure state machine), write_queue.rs (saving, retries), service.rs (loop + effects)
 │       ├── vlc/                     ← client.rs (HTTP), models.rs (status.json, VlcPoll)
 │       ├── db/                      ← schema + migrations, queries, filters, paging, CSV import
 │       ├── commands.rs              ← everything the window can invoke
@@ -96,6 +96,7 @@ Frontend conventions: [.claude/docs/frontend_conventions.md](.claude/docs/fronte
 - **The engine is pure:** `scrobbler/engine.rs` does no I/O and reads no clock; it gets a `VlcPoll` and `now`, and returns `Vec<Effect>`. `scrobbler/service.rs` carries the effects out. New scrobbling behaviour = engine change + engine test.
 - **Every statistics query goes through `build_where(&Filters)`** (`db/filters.rs`), so all of them honour the same filters. Lists shown in the window are paged and sorted by the database; sort columns are enums mapped to fixed SQL, never text from the frontend.
 - **Database work from async code goes through `db::with_db`** (a blocking thread with the one shared `Mutex<Connection>`). After writing scrobbles call `db::notify_scrobbles_changed`.
+- **The engine's scrobbles are saved only through `WriteQueue`** (`scrobbler/write_queue.rs`), which keeps failed writes and repeats them; never write them to the database directly.
 - **`Scrobble` is the table row, `ScrobbleModel` is what the UI gets** — convert with `From`, do not serialize the row.
 - **Errors:** one `AppError` (`thiserror`); commands return `Result<T, AppError>`, which reaches the frontend as its message text.
 - **Times** are `DateTime<Utc>` in Rust and `format_utc` text in the database and JSON. Local time exists only at the edges (CSV import, the window's date filters and display).

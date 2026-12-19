@@ -9,6 +9,7 @@ pub mod scrobbles;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use regex::Regex;
 use rusqlite::functions::FunctionFlags;
@@ -18,6 +19,12 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::error::AppError;
 use crate::settings::Settings;
+
+/// How long a statement waits for a database locked by another program before it fails.
+/// Short on purpose: polling VLC waits for the writes, so each second here is a second of
+/// playback not counted, and closing the app waits only `EXIT_FLUSH_TIMEOUT` (3 s) in total.
+/// A failed write is not lost, the write queue repeats it. (rusqlite's default is 5 s.)
+const BUSY_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Any error, as SQLite user functions report them.
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
@@ -90,6 +97,7 @@ pub fn db_path(settings: &Settings, default_file: &Path) -> PathBuf {
 /// and brings the schema up to date.
 pub fn open(path: &Path) -> Result<Connection, AppError> {
     let mut conn = Connection::open(path)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     register_functions(&conn)?;
     migrate(&mut conn)?;
     Ok(conn)
@@ -293,6 +301,16 @@ mod tests {
         assert_eq!(db_path(&settings, default_file), Path::new(r"D:\other.db"));
         settings.db_path = Some(PathBuf::new());
         assert_eq!(db_path(&settings, default_file), default_file);
+    }
+
+    #[test]
+    fn opened_database_waits_one_second_for_a_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open(&dir.path().join("t.db")).unwrap();
+        let milliseconds: i64 = conn
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap();
+        assert_eq!(milliseconds, 1000);
     }
 
     #[test]

@@ -43,6 +43,10 @@ pub enum AppError {
     #[error("schema migration failed: {0}")]
     Migration(#[from] rusqlite_migration::Error),
 
+    /// An update of a scrobble that has no row. Repeating it cannot help.
+    #[error("no scrobble with id {0} in the database")]
+    ScrobbleNotFound(String),
+
     /// The database of VLC Tracker (the old version, EF Core) or a dev database from F1. The app
     /// does not read those (D6).
     #[error(
