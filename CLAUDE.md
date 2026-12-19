@@ -4,7 +4,7 @@
 
 Vidzi is a personal, Last.fm-style "scrobbler" for VLC on Windows: a native desktop app (Rust + Tauri 2 + Vue) with a tray icon and a statistics window. It polls VLC's built-in HTTP interface once a second, decides when a file has been watched/listened to long enough to count, and stores each such play ("scrobble") in a local SQLite database. The tray tooltip and the window show the current scrobble; the window also has the history, per-file statistics, filters and CSV import.
 
-GitHub repo: `MarcinSkic/vidzi`. The predecessor, VLC Tracker (C#/.NET), exists only in git history. [`.claude/.plans/Tauri — plan migracji.md`](<.claude/.plans/Tauri — plan migracji.md>) is the decision record of the rewrite — D1–D12, B1–B6 and Q1–Q12 in code comments and docs refer to it — and its §5 lists the planned future work.
+GitHub repo: `MarcinSkic/vidzi`. The predecessor, VLC Tracker (C#/.NET), exists only in git history. [`.claude/.plans/Tauri — plan migracji.md`](<.claude/.plans/Tauri — plan migracji.md>) is the decision record of the rewrite — D1–D12, B1–B6 and Q1–Q12 in code comments and docs refer to it. Future work is in GitHub issues ([.claude/docs/issues.md](.claude/docs/issues.md)).
 
 ## Hard rules
 
@@ -109,7 +109,8 @@ Frontend conventions: [.claude/docs/frontend_conventions.md](.claude/docs/fronte
 | [.claude/docs/architectural_patterns.md](.claude/docs/architectural_patterns.md) | Touching the scrobbling logic, start-up, persistence, statistics, status or events |
 | [.claude/docs/frontend_conventions.md](.claude/docs/frontend_conventions.md) | Writing or reviewing Vue/TypeScript in `src/` |
 | [.claude/docs/build.md](.claude/docs/build.md) | Building the installer, versioning, autostart and uninstall behaviour, releasing |
-| [.claude/.plans/Tauri — plan migracji.md](<.claude/.plans/Tauri — plan migracji.md>) | Why something was decided; §5 for future work (mpv, UI polish, updater, editing scrobbles) |
+| [.claude/docs/issues.md](.claude/docs/issues.md) | Anything to be done later: proposing, creating, editing or closing a GitHub issue (only with the user's explicit permission) |
+| [.claude/.plans/Tauri — plan migracji.md](<.claude/.plans/Tauri — plan migracji.md>) | Why something was decided |
 
 ## Agents
 

@@ -150,7 +150,7 @@ Header `FileName,Count,Title,VideoDuration,Date`; only `FileName` is required, b
 
 ## Known debt
 
-Ordinary debt with a known direction. Don't cite it as precedent. UI wishes and bigger plans are in §5 of [the migration plan](<../.plans/Tauri — plan migracji.md>).
+Ordinary debt with a known direction. Don't cite it as precedent. UI wishes and bigger plans are in GitHub issues ([issues.md](issues.md)).
 
 - If an insert fails, the engine still treats the scrobble as saved: the row is lost, and later `UPDATE`s match no row without an error.
 - Tracks of an audio CD are told apart, but all stored with the drive as `file_name` (`H:\`); planned: storing the location and editing scrobbles.

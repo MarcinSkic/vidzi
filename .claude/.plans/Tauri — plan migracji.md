@@ -832,94 +832,13 @@ W razie różnic z listą wyżej obowiązuje ta wersja.
   `tauri.dev.conf.json` (`.dev`), `Cargo.toml` (nazwa pakietu → exe), teksty w trayu, CLAUDE.md
   i plan. **Musi być przed pierwszym wydaniem:** identyfikator wyznacza katalogi danych (D7) —
   zmiana po wydaniu przenosi ustawienia i bazę domyślną. Zrobione w F4.
-- **BŁĄD: nieudany zapis scrobbla przepada — do naprawy po merge'u** (znalezione w F5, 2026-12-19,
-  przez czytanie kodu; nieodtworzone na żywo). Gdy `Effect::Insert` się nie uda (np. dysk z bazą
-  na chwilę zniknie albo baza jest zablokowana), `service.rs` tylko loguje „Cannot save scrobble
-  of …”, a silnik (`engine.rs`) uznaje scrobble za zapisany. Wiersz nie powstaje, zapis nie jest
-  ponawiany, a późniejsze `UPDATE`-y czasu oglądania nie trafiają w żaden wiersz i nie zgłaszają
-  błędu.
-  - Do ustalenia: jak silnik ma się dowiedzieć o porażce (pozostając czysty, bez I/O), jak długo
-    i jak często ponawiać, co przy zmianie pliku i zamknięciu aplikacji, zanim zapis się uda, oraz
-    czy pokazać błąd w oknie / trayu. `UPDATE`, który zmienił 0 wierszy, powinien być błędem
-    w logu.
-  - Testy: nieudany zapis, potem udany — dokładnie jeden wiersz z właściwym czasem oglądania.
-- **Folder pliku w scrobblach — po merge'u.** Życzenie użytkownika 2026-12-15: oprócz nazwy pliku
-  przechowywać też jego **folder**. Kolejność (decyzja użytkownika):
-  1. **Edycja scrobbli w UI** (nowa funkcja po merge'u) — najpierw, bo użytkownik musi ręcznie
-     posprzątać część wpisów (m.in. 79 × `H:\` z §0.2).
-  2. **Nowe kolumny** = nowe `M::up` w `MIGRATIONS`. **Zmienione decyzją F2.5 (2026-12-16):**
-     zamiast samej `folder` — `source` (`file`/`stream`/`disc`, NULL dla historii), `location`
-     (pełna ścieżka albo URL; folder wyliczany z niej), `live`, `player` — szczegóły
-     [`mpv — analiza.md`](<mpv — analiza.md>) §8. Skąd ścieżka: VLC — `uri` z `playlist.json`
-     (potwierdzone w zrzutach B5: `file:///…`, `cdda://H:/`), mpv — `path`.
-  3. **Odtworzenie folderów dla istniejących scrobbli** — jednorazowy skrypt/program (np.
-     `examples/`), który szuka plików o danej nazwie w **obecnej lokalizacji** na dysku (wskazane
-     przez użytkownika katalogi) i uzupełnia `folder`. Zasady: najpierw tryb „na sucho” z raportem
-     (znaleziono / brak / kilka kandydatów), niejednoznaczne i nieznalezione zostają `NULL` (albo
-     do ręcznego rozstrzygnięcia w edycji z pkt 1); działa na kopii bazy, a na prawdziwej dopiero
-     po akceptacji raportu przez użytkownika. Uruchamiany **po** sprzątaniu z pkt 1.
-  4. **Miniaturki filmików na liście scrobbli — do analizy** (życzenie użytkownika 2026-12-16),
-     dopiero gdy jest `folder` (pkt 2–3), bo potrzebna jest pełna ścieżka do pliku. Do sprawdzenia:
-     skąd wziąć miniaturkę (cache miniatur Windows przez Shell API, klatka wyciągnięta np. przez
-     ffmpeg, okładka z metadanych / `artwork_url` z VLC dla audio); co, gdy plik już nie istnieje
-     albo leży na odłączonym dysku; gdzie i jak cache'ować wynik (katalog danych aplikacji,
-     a nie baza); jak podać obrazek do Vue (protokół `asset:` albo własna komenda) i czy ładować
-     leniwie tylko widoczne wiersze. Wynik analizy: rekomendacja + koszt (nowe zależności,
-     wydajność przy długiej liście) do decyzji użytkownika. Dla streamów z YouTube yt-dlp podaje
-     gotowy URL `thumbnail` (F2.5, §8 analizy).
-- **Dopracowanie UI — po merge'u.** Zbiorcza lista uwag użytkownika do okna (dopisywać tu
-  kolejne; poprawki błędów blokujących F3 robimy od razu, reszta czeka):
-  - **Dark mode** (2026-12-17): ciemny motyw okna — shadcn-vue ma gotowe zmienne CSS dla `.dark`;
-    do ustalenia przełącznik (systemowy motyw Windows przez `prefers-color-scheme` / Tauri `theme`
-    vs ręczny wybór zapamiętany w ustawieniach UI) i czy ikona traya też ma wariant ciemny.
-  - **Długie tytuły rozpychają tabelę** (2026-12-17, z testu ręcznego F3): przy długim tytule /
-    nazwie pliku tabela dostaje poziomy scroll. Tekst w kolumnie ma się przycinać (`truncate`
-    z `…`, stała/maksymalna szerokość kolumny, pełna nazwa w podpowiedzi `title` / tooltipie).
-  - **Filtry bez przycisku „Apply”** (2026-12-17, z testu ręcznego F3): filtry nakładają się same
-    po zmianie, z debounce (np. ~300–500 ms dla pola regex; data / checkbox od razu). Uwaga przy
-    wdrożeniu: niedokończony regex w trakcie pisania jest często niepoprawny — błąd pokazywać
-    inline przy polu (bez lawiny toastów), dane zostają z ostatniego poprawnego filtra (tak już
-    działa store po review F3).
-  - **Import CSV otwiera ostatnio użyty folder** (2026-12-17). **Sprawdzone w teście F3: samo
-    nie działa** — okno za każdym razem startuje w „Dokumentach” (pamięć ostatniego folderu przez
-    Windows nie zadziałała z `tauri-plugin-dialog`). Więc aplikacja pamięta sama: frontend
-    zapisuje folder ostatniego importu (preferencja UI — `localStorage` albo
-    `tauri-plugin-store`, por. D8) i przekazuje go jako `defaultPath` do `open()`.
-  - **Znacznik progu scrobbla na pasku postępu** (2026-12-17, z testu ręcznego F3): pionowa
-    linia na pasku postępu karty statusu w miejscu `percentageRequiredToScrobble` (np. 70%), żeby
-    było widać, od kiedy scrobble się zapisze. Próg trzeba dać frontendowi — np. pole w `Status`
-    albo osobna komenda z ustawieniami tylko do odczytu (Zod + Rust razem).
-  - **Zaokrąglanie liczb w postępie** (2026-12-18, z testu ręcznego F4): komunikat „Scrobble
-    progress” pokazuje próg jako `/62.9999999999` (błąd zmiennoprzecinkowy z `0.7 × długość`).
-    Tekst powstaje w jednym miejscu, `engine.rs` (`format!("Scrobble progress: {}s/{}s", …)`),
-    i trafia do karty statusu i tooltipa traya. Formatować obie liczby do pełnych sekund
-    (`72s/63s`); zmienia się tylko tekst, próg w silniku zostaje dokładny.
-  - **Za małe okno domyślne** (2026-12-18): „Show window” otwiera okno 800×600
-    (`app.windows` w `tauri.conf.json`), za małe na tabelę. Ustalić większy rozmiar domyślny
-    i minimalny; do rozważenia zapamiętywanie rozmiaru i położenia (oficjalny
-    `tauri-plugin-window-state`).
-  - **Dwuklik na ikonie w trayu otwiera okno** (2026-12-19, z testu ręcznego F5): tak działa
-    większość aplikacji. Ma robić to samo co „Show window” w menu traya (pokazać okno i dać mu
-    fokus, także gdy jest zminimalizowane); menu pod prawym przyciskiem zostaje.
-- **Automatyczne aktualizacje — po merge'u** (życzenie użytkownika 2026-12-18). Oficjalny
-  `tauri-plugin-updater`, nowe wersje z GitHub Releases (`MarcinSkic/vidzi`, repo publiczne).
-  - Do zrobienia: para kluczy podpisu aktualizacji (darmowa, wymagana przez plugin; to nie jest
-    certyfikat Windows) — klucz prywatny poza repo i z kopią zapasową, bo bez niego zainstalowane
-    wersje nie przyjmą aktualizacji; `bundle.createUpdaterArtifacts`; plik `latest.json`
-    i podpis jako artefakty wydania → skill `github-release` i `build.md`.
-  - Do decyzji: kiedy sprawdzać (start / co jakiś czas / ręcznie z traya) i czy pytać przed
-    instalacją. Przed restartem bieżący scrobble musi zostać zapisany (flush jak w B2a).
-  - Autostart: aktualizacja ma zostawić wybór użytkownika bez pytania — updater ma uruchamiać
-    instalator pasywnie (`/P`, bez ostatniej strony) i z `/UPDATE`; **sprawdzić przy wdrożeniu**.
-  - Pierwszą wersję z updaterem trzeba zainstalować ręcznie.
-- **Discord Rich Presence — „co oglądam” (po merge'u, „na kiedyś”).** Osobny plan:
-  [`Discord — plan.md`](<Discord — plan.md>) (2026-12-17). Zależy od folderu/`location` (punkt
-  wyżej): mapowanie folder → wpis AniList podany przez użytkownika, wysyłane tylko sprawdzone dane.
-- **mpv — wynik F2.5 (2026-12-16).** Analiza: [`mpv — analiza.md`](<mpv — analiza.md>).
-  Decyzje użytkownika: **wspieramy mpv po merge'u** (JSON IPC przez named pipe, polling co 1 s,
-  ten sam silnik z wejściem niezależnym od odtwarzacza); **transmisje na żywo** scrobblowane po
-  stałym czasie oglądania (wartość przy wdrożeniu), `video_duration` = NULL; **model danych**
-  `source`/`location`/`live`/`player` zamiast samej `folder` (punkt wyżej); **`file_name` streamu
-  = tytuł**. Do potwierdzenia przy planie wdrożenia: skrypt Lua (jeden pipe na okno) i czy
-  aplikacja ma go sama instalować. Szkic faz: §10 analizy.
+- **Dalsze prace są od 2026-12-19 w issues na GitHubie** (zasady: `.claude/docs/issues.md`). Odesłania
+  do §5 w tym planie i w `mpv — analiza.md` prowadzą teraz tam; pierwotny opis jest w historii gita.
+  - [#16](https://github.com/MarcinSkic/vidzi/issues/16) — nieudany zapis scrobbla przepada
+  - [#17](https://github.com/MarcinSkic/vidzi/issues/17) — „Dopracowanie UI” (okno i tray)
+  - [#18](https://github.com/MarcinSkic/vidzi/issues/18) — edycja scrobbli w oknie
+  - [#19](https://github.com/MarcinSkic/vidzi/issues/19) — „Folder pliku”: `source` / `location` / `live` / `player`, uzupełnienie historii, miniaturki
+  - [#20](https://github.com/MarcinSkic/vidzi/issues/20) — automatyczne aktualizacje
+  - [#21](https://github.com/MarcinSkic/vidzi/issues/21) — „mpv — wynik F2.5”: wdrożenie; analiza w [`mpv — analiza.md`](<mpv — analiza.md>)
+  - [#22](https://github.com/MarcinSkic/vidzi/issues/22) — Discord Rich Presence; plan w [`Discord — plan.md`](<Discord — plan.md>)
 - ~~Commit setupu Claude na `main`~~ — zrobione (`9f39d28`), `refactor/tauri` od tego commita.
