@@ -167,9 +167,9 @@ The CSV import does not use the queue: it is one transaction, and the user sees 
 **Untracked windows:** every 30 s `processes::check` runs `tasklist` once and counts `vlc.exe` and `mpv.exe`; `scrobbler/untracked.rs` compares that with what `Tracker` follows. Tracked VLC windows are those connected through the pipe, or one if HTTP answers.
 
 - *mpv is not tracked*: mpv runs and there is no `vidzi-mpv-*` pipe. Shown after the first check, gone with the first pipe.
-- *N windows are not tracked*: more than one process of a player and fewer tracked windows, in two checks in a row, because a window that is just opening or closing looks the same. Between the checks the number can only go down, e.g. to none when the missing window connects. Never together with the first one for mpv. A single VLC with HTTP off gives no warning, only the status message.
+- *N windows are not tracked*: more than one process of a player and fewer tracked windows, in two checks in a row, because a window that is just opening or closing looks the same. Between the checks the number can only go down, e.g. to none when the missing window connects. Never together with the first one for mpv, and not for mpv while a tracked window has a pipe from our script (any name but `vidzi-mpv-main`). A single VLC with HTTP off gives no warning, only the status message.
 
-A helper process counts as a window too: an mpv add-on that runs a second `mpv.exe` (e.g. thumbfast) gives a false warning.
+The exception for the script is there because a helper process counts as a window too: some mpv add-ons run a second `mpv.exe` (e.g. thumbfast). With only `vidzi-mpv-main` they still give a false warning; that and `tasklist` are to be decided in [#25](https://github.com/MarcinSkic/vidzi/issues/25).
 
 | Event | Payload | Sent |
 |---|---|---|

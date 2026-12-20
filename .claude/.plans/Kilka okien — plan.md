@@ -33,7 +33,7 @@ Kolejno, od 1 do 7. Gałąź `feat/multiple-windows`; plan trafi do `.claude/.pl
 ## Ograniczenia
 - Okna otwarte przed dograniem skryptu trzeba uruchomić ponownie. Do tego czasu, obok okna ze skryptem, nie są śledzone (pokaże to ostrzeżenie).
 - mpv ma jeden `input-ipc-server`. Kto używa go do innego narzędzia, nie doda naszej linii, a takie okno dalej nie jest śledzone.
-- Dodatki mpv, które uruchamiają w tle drugi `mpv.exe` (np. miniaturki thumbfast), mogą dać fałszywe ostrzeżenie o kilku oknach.
+- Dodatki mpv, które uruchamiają w tle drugi `mpv.exe` (np. miniaturki thumbfast), dają fałszywe ostrzeżenie o kilku oknach, ale tylko przy samej linii w `mpv.conf`. Gdy działa nasz skrypt mpv, tego ostrzeżenia nie ma. Dalsza decyzja, razem z `tasklist`: [#25](https://github.com/MarcinSkic/vidzi/issues/25).
 - Wersja deweloperska i zwykła używają tej samej nazwy pipe'a, więc naraz działa z nim tylko jedna.
 
 ## Sprawdzenie

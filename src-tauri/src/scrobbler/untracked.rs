@@ -29,6 +29,8 @@ const MPV_SKIPPED_ADVICE: &str = "To track several windows, copy vidzi-ipc.lua f
 pub struct TrackedWindows {
     pub vlc: usize,
     pub mpv: usize,
+    /// One of those of mpv has a pipe that only our script opens.
+    pub has_mpv_script: bool,
 }
 
 #[derive(Debug, Default)]
@@ -56,12 +58,18 @@ impl Untracked {
         // Without any pipe the other warning says it all.
         let mpv_processes = if has_mpv_pipe { processes.mpv } else { 0 };
         self.mpv.check(mpv_processes, tracked.mpv);
+        self.tracked_windows_are(tracked);
     }
 
     /// To be called whenever the number may have changed, so that a warning goes away at once.
     pub fn tracked_windows_are(&mut self, tracked: TrackedWindows) {
         self.vlc.tracked_windows_are(tracked.vlc);
         self.mpv.tracked_windows_are(tracked.mpv);
+        // The script works in every new window, so one more process is rather a helper of an add-on
+        // (thumbfast runs a second mpv.exe). Forgets the checks too, so they start afresh later.
+        if tracked.has_mpv_script {
+            self.mpv = SkippedWindows::default();
+        }
     }
 
     pub fn warnings(&self) -> Vec<String> {
@@ -141,7 +149,11 @@ mod tests {
     }
 
     fn tracked(vlc: usize, mpv: usize) -> TrackedWindows {
-        TrackedWindows { vlc, mpv }
+        TrackedWindows {
+            vlc,
+            mpv,
+            has_mpv_script: false,
+        }
     }
 
     /// After two checks with the same result.
@@ -208,6 +220,32 @@ mod tests {
         // another one is just opening at the next check
         untracked.check(processes(0, 3), tracked(0, 2));
         assert!(untracked.warnings().is_empty());
+    }
+
+    #[test]
+    fn extra_mpv_process_gives_no_warning_while_the_script_works() {
+        let script = TrackedWindows {
+            has_mpv_script: true,
+            ..tracked(1, 1)
+        };
+        // only for mpv
+        let warnings = after_two_checks(processes(2, 2), script).warnings();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].starts_with("1 VLC window is"));
+
+        // only the pipe from `mpv.conf`: the warning stays until a window with the script appears
+        let mut untracked = after_two_checks(processes(0, 2), tracked(0, 1));
+        assert!(untracked.warnings()[0].starts_with("1 mpv window is"));
+        untracked.tracked_windows_are(script);
+        assert!(untracked.warnings().is_empty());
+
+        // that window is gone: two checks are needed again
+        untracked.tracked_windows_are(tracked(0, 1));
+        assert!(untracked.warnings().is_empty());
+        untracked.check(processes(0, 2), tracked(0, 1));
+        assert!(untracked.warnings().is_empty());
+        untracked.check(processes(0, 2), tracked(0, 1));
+        assert_eq!(untracked.warnings().len(), 1);
     }
 
     #[test]

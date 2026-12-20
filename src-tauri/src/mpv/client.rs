@@ -271,7 +271,6 @@ mod tests {
     }
 
     struct FakeMpv {
-        name: String,
         script: Arc<Mutex<Script>>,
         task: JoinHandle<()>,
     }
@@ -279,7 +278,8 @@ mod tests {
     impl FakeMpv {
         /// Opens a real pipe with a unique name and connects a client to it.
         async fn start(properties: Properties) -> (Self, MpvClient) {
-            let name = format!("{PIPE_PREFIX}test-{}", uuid::Uuid::new_v4());
+            // Not `PIPE_PREFIX`: a running Vidzi would connect to it and take the place of our client.
+            let name = format!("vidzi-test-mpv-{}", uuid::Uuid::new_v4());
             let script = Arc::new(Mutex::new(Script {
                 properties,
                 ..Script::default()
@@ -288,7 +288,7 @@ mod tests {
             let task = spawn(serve(name.clone(), first, script.clone()));
             let mut client = MpvClient::connect(&name).await.unwrap();
             client.timeout = TEST_TIMEOUT;
-            (Self { name, script, task }, client)
+            (Self { script, task }, client)
         }
 
         fn set(&self, change: impl FnOnce(&mut Script)) {
@@ -630,11 +630,13 @@ mod tests {
     #[test]
     fn windows_are_listed_by_the_prefix() {
         block_on(async {
-            let (mpv, _client) = FakeMpv::start(local_file()).await;
+            // A running Vidzi may connect to this one, but here that changes nothing.
+            let window = format!("{PIPE_PREFIX}test-{}", uuid::Uuid::new_v4());
+            let _window_pipe = new_instance(&window);
             let other = format!("vidzi-other-{}", uuid::Uuid::new_v4());
             let _other_pipe = new_instance(&other);
             let windows = list_windows().unwrap();
-            assert!(windows.contains(&mpv.name));
+            assert!(windows.contains(&window));
             assert!(!windows.contains(&other));
         });
     }

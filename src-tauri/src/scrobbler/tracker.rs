@@ -11,6 +11,7 @@ use super::engine::{Effect, Engine, EngineSettings, StatusUpdate};
 use super::untracked::{TrackedWindows, Untracked};
 use super::write_queue::WriteQueue;
 use crate::media_source::Player;
+use crate::mpv::client::SHARED_PIPE;
 use crate::player::{PlaybackState, PlayerPoll};
 use crate::processes::PlayerProcesses;
 
@@ -147,7 +148,12 @@ impl Tracker {
                 // It answers for one of the windows, or for none.
                 SourceId::VlcWeb if source.activity == Activity::Closed => {}
                 SourceId::VlcWeb | SourceId::VlcWindow(_) => tracked.vlc += 1,
-                SourceId::Mpv(_) => tracked.mpv += 1,
+                SourceId::Mpv(ref pipe) => {
+                    tracked.mpv += 1;
+                    if pipe != SHARED_PIPE {
+                        tracked.has_mpv_script = true;
+                    }
+                }
             }
         }
         tracked
@@ -716,7 +722,29 @@ pub(super) mod tests {
         tracker.handle(web(2, playing("a.mkv", 1)));
         assert_eq!(count(&tracker), 2);
         tracker.handle(event(mpv("1"), 2, PlayerPoll::NothingPlaying));
-        assert_eq!(tracker.tracked_windows(), TrackedWindows { vlc: 2, mpv: 1 });
+        let tracked = tracker.tracked_windows();
+        assert_eq!((tracked.vlc, tracked.mpv), (2, 1));
+    }
+
+    #[test]
+    fn only_a_pipe_of_the_script_silences_the_warning_about_mpv() {
+        let mut tracker = Tracker::new(settings());
+        let with_helper = PlayerProcesses {
+            mpv: 2,
+            has_mpv_pipe: true,
+            ..PlayerProcesses::default()
+        };
+        tracker.handle(event(mpv(SHARED_PIPE), 0, PlayerPoll::NothingPlaying));
+        tracker.handle(Event::Processes(with_helper));
+        tracker.handle(Event::Processes(with_helper));
+        assert_eq!(tracker.warnings().len(), 1);
+
+        let script = mpv("vidzi-mpv-1234");
+        tracker.handle(event(script, 1, PlayerPoll::NothingPlaying));
+        assert!(tracker.warnings().is_empty());
+        tracker.handle(Event::Processes(with_helper));
+        tracker.handle(Event::Processes(with_helper));
+        assert!(tracker.warnings().is_empty());
     }
 
     #[test]

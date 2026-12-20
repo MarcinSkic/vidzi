@@ -18,18 +18,13 @@ Set up the Web interface as above, then:
 
 1. Copy `vidzi.lua` to `%APPDATA%\vlc\lua\intf`. Create the folders that do not exist.
 2. In VLC open Tools > Preferences and choose "All" under "Show settings".
-3. Go to Interface > Main interfaces and tick "Lua interpreter". Keep "Web" ticked.
-4. Go to Interface > Main interfaces > Lua and type `vidzi` in "Lua interface".
+3. Go to Interface > Main interfaces > Lua and type `vidzi` in "Lua interface".
+4. Go to Interface > Main interfaces. In the text field below the checkboxes type `http:luaintf`. If it already lists other interfaces, keep them and add `:luaintf` at the end.
 5. Save, then close all VLC windows and open them again. The script works only in windows opened after this.
 
-The names in the preferences may differ between versions of VLC. You can also make the same settings in the file `%APPDATA%\vlc\vlcrc`. Close VLC first, because it may overwrite the file. Find these two lines, remove the `#` at the beginning if there is one, and change them to:
+Do not tick "Lua interpreter" instead of typing. It writes `lua` in place of `luaintf`, and VLC then starts its own command line: a terminal opens next to every window and the script does not run.
 
-```
-extraintf=http:luaintf
-lua-intf=vidzi
-```
-
-If `extraintf` already lists other interfaces, keep them and add `:luaintf` at the end.
+The same settings in the file `%APPDATA%\vlc\vlcrc` (change it only while VLC is closed) are `extraintf=http:luaintf` and `lua-intf=vidzi`.
 
 While any window runs the script, Vidzi tracks only the windows that run it. A window opened before you added the script is therefore not tracked until you restart it.
 
