@@ -18,6 +18,15 @@ const scrobble = {
   player: 'vlc',
 }
 
+const otherScrobble = {
+  player: 'mpv',
+  name: 'Episode 02',
+  isPlaying: true,
+  scrobbleDuration: 12.5,
+  totalDuration: 1440.2,
+  saved: false,
+}
+
 describe('statusSchema', () => {
   it('accepts a status while scrobbling', () => {
     const status = {
@@ -26,6 +35,7 @@ describe('statusSchema', () => {
       scrobbleDuration: 72.5,
       totalDuration: 1440,
       currentScrobbleSaved: true,
+      otherScrobbles: [otherScrobble],
       warnings: ['Unknown key in settings.json: foo'],
     }
     expect(statusSchema.parse(status)).toEqual(status)
@@ -38,6 +48,7 @@ describe('statusSchema', () => {
       scrobbleDuration: null,
       totalDuration: null,
       currentScrobbleSaved: false,
+      otherScrobbles: [],
       warnings: [],
     }
     expect(statusSchema.safeParse(idle).success).toBe(true)
@@ -63,8 +74,48 @@ describe('statusSchema', () => {
       scrobbleDuration: '12',
       totalDuration: null,
       currentScrobbleSaved: false,
+      otherScrobbles: [],
       warnings: [],
     }).success).toBe(false)
+  })
+
+  it.each([
+    [
+      { totalDuration: null },
+      true,
+    ],
+    [
+      { player: null },
+      false,
+    ],
+    [
+      { player: 'winamp' },
+      false,
+    ],
+    [
+      { scrobbleDuration: null },
+      false,
+    ],
+    [
+      { saved: undefined },
+      false,
+    ],
+  ])('checks the other scrobbles: %o', (change, isValid) => {
+    const status = {
+      message: 'VLC is paused',
+      currentScrobble: scrobble,
+      scrobbleDuration: 72.5,
+      totalDuration: 1440,
+      currentScrobbleSaved: false,
+      otherScrobbles: [
+        {
+          ...otherScrobble,
+          ...change,
+        },
+      ],
+      warnings: [],
+    }
+    expect(statusSchema.safeParse(status).success).toBe(isValid)
   })
 })
 

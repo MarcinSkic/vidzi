@@ -5,6 +5,7 @@ pub mod media_source;
 pub mod mpv;
 pub mod paths;
 pub mod player;
+pub mod processes;
 pub mod scrobbler;
 pub mod settings;
 pub mod status;

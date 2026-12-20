@@ -1,19 +1,26 @@
-//! Everything the scrobbler knows at the moment: one engine per source (VLC, each mpv window),
+//! Everything the scrobbler knows at the moment: one engine per source (a player window),
 //! the writes they ask for, and which source the status shows. No Tauri, no clock and no players
 //! here: `scrobbler::sources` sends the events, `scrobbler::service` hands them over.
+
+use std::cmp::Reverse;
 
 use chrono::{DateTime, Utc};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::engine::{Effect, Engine, EngineSettings, StatusUpdate};
+use super::untracked::{TrackedWindows, Untracked};
 use super::write_queue::WriteQueue;
 use crate::media_source::Player;
 use crate::player::{PlaybackState, PlayerPoll};
+use crate::processes::PlayerProcesses;
 
 /// Something that is polled on its own and has its own engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceId {
-    Vlc,
+    /// VLC through its web interface, which answers for one window only.
+    VlcWeb,
+    /// One VLC window with our script, by the number of its connection.
+    VlcWindow(u64),
     /// One mpv window, by the name of its pipe.
     Mpv(String),
 }
@@ -21,7 +28,7 @@ pub enum SourceId {
 impl SourceId {
     fn player(&self) -> Player {
         match self {
-            SourceId::Vlc => Player::Vlc,
+            SourceId::VlcWeb | SourceId::VlcWindow(_) => Player::Vlc,
             SourceId::Mpv(_) => Player::Mpv,
         }
     }
@@ -37,10 +44,13 @@ pub enum Event {
         at: DateTime<Utc>,
         poll: PlayerPoll,
     },
-    /// Whether there is any mpv window with our script. Sent when that changes.
+    /// A VLC window with our script has connected. Its polls follow, and the last of them is
+    /// `Unreachable`.
+    VlcWindowConnected(u64),
+    /// Whether any mpv window has a pipe for us. Sent when that changes.
     MpvWindows { any: bool },
-    /// Whether mpv runs, but no window has our script. Sent after every check.
-    UntrackedMpv(bool),
+    /// How many players run. Sent after every check.
+    Processes(PlayerProcesses),
 }
 
 /// How much a source deserves to be shown, from the least. `derive(PartialOrd, Ord)` makes the
@@ -84,17 +94,26 @@ struct Source {
     status: Option<StatusUpdate>,
 }
 
+/// A source that plays or is paused, but is not the one shown.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OtherSource {
+    pub player: Player,
+    pub is_playing: bool,
+    /// Always with a scrobble.
+    pub status: StatusUpdate,
+}
+
 #[derive(Debug)]
 pub struct Tracker {
     settings: EngineSettings,
-    /// VLC (from its first poll on) and the open mpv windows.
+    /// The open windows. VLC's web interface is here also while VLC is closed, but never together
+    /// with a VLC window that has our script.
     sources: Vec<Source>,
     /// The writes of all engines.
     pub queue: WriteQueue,
     /// Counts the changes of activity, for [`Source::since`].
     changes: u64,
-    any_mpv_window: bool,
-    mpv_untracked: bool,
+    untracked: Untracked,
 }
 
 impl Tracker {
@@ -104,45 +123,87 @@ impl Tracker {
             sources: Vec::new(),
             queue: WriteQueue::new(),
             changes: 0,
-            any_mpv_window: false,
-            mpv_untracked: false,
+            untracked: Untracked::default(),
         }
     }
 
     pub fn handle(&mut self, event: Event) {
         match event {
             Event::Poll { source, at, poll } => self.handle_poll(source, at, poll),
-            Event::MpvWindows { any } => {
-                self.any_mpv_window = any;
-                // At once, not at the next check. When the last window closes the old result of
-                // the check must not come back either.
-                self.mpv_untracked = false;
-            }
-            // A check that started before the first window appeared may come after it.
-            Event::UntrackedMpv(untracked) => {
-                self.mpv_untracked = untracked && !self.any_mpv_window;
+            Event::VlcWindowConnected(number) => self.add_vlc_window(number),
+            Event::MpvWindows { any } => self.untracked.mpv_pipes_changed(any),
+            Event::Processes(processes) => {
+                self.untracked.check(processes, self.tracked_windows());
             }
         }
+        // Any event may have opened or closed a source.
+        self.untracked.tracked_windows_are(self.tracked_windows());
+    }
+
+    fn tracked_windows(&self) -> TrackedWindows {
+        let mut tracked = TrackedWindows::default();
+        for source in &self.sources {
+            match source.id {
+                // It answers for one of the windows, or for none.
+                SourceId::VlcWeb if source.activity == Activity::Closed => {}
+                SourceId::VlcWeb | SourceId::VlcWindow(_) => tracked.vlc += 1,
+                SourceId::Mpv(_) => tracked.mpv += 1,
+            }
+        }
+        tracked
+    }
+
+    /// A window with our script has the web interface too, so the web would count it twice, and it
+    /// does not say which window it answers for. Therefore the web does not count while any such
+    /// window is connected: its source ends here, as if VLC was closed, and `handle_poll` skips
+    /// its polls.
+    fn add_vlc_window(&mut self, number: u64) {
+        if let Some(index) = self.position_of(&SourceId::VlcWeb) {
+            let mut web = self.sources.remove(index);
+            // `shutdown` gives at most the watched time of a saved scrobble, never a status.
+            enqueue(&mut self.queue, web.engine.shutdown());
+        }
+        // Added before its first poll, so that the web stops counting at once, also when the
+        // window is silent.
+        self.add_source(SourceId::VlcWindow(number));
+    }
+
+    fn is_vlc_window_connected(&self) -> bool {
+        self.sources
+            .iter()
+            .any(|source| matches!(source.id, SourceId::VlcWindow(_)))
+    }
+
+    fn position_of(&self, id: &SourceId) -> Option<usize> {
+        self.sources.iter().position(|source| source.id == *id)
+    }
+
+    /// Returns the index of the new source.
+    fn add_source(&mut self, id: SourceId) -> usize {
+        self.changes += 1;
+        self.sources.push(Source {
+            engine: Engine::new(id.player()),
+            id,
+            activity: Activity::Closed,
+            since: self.changes,
+            status: None,
+        });
+        self.sources.len() - 1
     }
 
     fn handle_poll(&mut self, id: SourceId, at: DateTime<Utc>, poll: PlayerPoll) {
-        // A closed mpv window will not come back, unlike VLC, which is polled all the time.
-        let is_gone = id != SourceId::Vlc && poll == PlayerPoll::Unreachable;
-        let index = match self.sources.iter().position(|source| source.id == id) {
+        // See `add_vlc_window`.
+        if id == SourceId::VlcWeb && self.is_vlc_window_connected() {
+            return;
+        }
+        // A closed window will not come back, unlike the web interface, which is polled all the
+        // time.
+        let is_gone = id != SourceId::VlcWeb && poll == PlayerPoll::Unreachable;
+        let index = match self.position_of(&id) {
             Some(index) => index,
             // Closed before it said anything.
             None if is_gone => return,
-            None => {
-                self.changes += 1;
-                self.sources.push(Source {
-                    engine: Engine::new(id.player()),
-                    id,
-                    activity: Activity::Closed,
-                    since: self.changes,
-                    status: None,
-                });
-                self.sources.len() - 1
-            }
+            None => self.add_source(id),
         };
         let source = &mut self.sources[index];
 
@@ -169,18 +230,50 @@ impl Tracker {
 
     /// The status of the source to show: the one that started playing last; when none plays, the
     /// one paused last; then problems, open players and closed ones. `None` before the first
-    /// poll.
+    /// poll, and for a moment after the last VLC window has closed, until the web is polled.
     pub fn shown(&self) -> Option<&StatusUpdate> {
-        self.sources
-            .iter()
-            // Tuples compare by the first item, and by the second when the first is equal.
-            .max_by_key(|source| (source.activity, source.since))
-            .and_then(|source| source.status.as_ref())
+        let sources = self.most_important_first();
+        sources.first().and_then(|source| source.status.as_ref())
     }
 
-    /// mpv runs without our script.
-    pub fn mpv_untracked(&self) -> bool {
-        self.mpv_untracked
+    /// The scrobbles next to the one shown: first those that play, then those that are paused,
+    /// each group from the last one that changed. A source that only does not answer for a moment
+    /// keeps its activity, and so its place here.
+    pub fn others(&self) -> Vec<OtherSource> {
+        let mut others = Vec::new();
+        for source in self.most_important_first().into_iter().skip(1) {
+            if source.activity < Activity::Paused {
+                continue;
+            }
+            if let Some(status) = &source.status
+                && status.current_scrobble.is_some()
+            {
+                others.push(OtherSource {
+                    player: source.id.player(),
+                    is_playing: source.activity == Activity::Playing,
+                    status: status.clone(),
+                });
+            }
+        }
+        others
+    }
+
+    fn most_important_first(&self) -> Vec<&Source> {
+        let mut sources: Vec<&Source> = self
+            .sources
+            .iter()
+            // A VLC window that has just connected has nothing to show yet.
+            .filter(|source| source.status.is_some())
+            .collect();
+        // Tuples compare by the first item, and by the second when the first is equal. `Reverse`
+        // puts the greatest first.
+        sources.sort_by_key(|source| Reverse((source.activity, source.since)));
+        sources
+    }
+
+    /// About player windows that are not tracked.
+    pub fn warnings(&self) -> Vec<String> {
+        self.untracked.warnings()
     }
 
     /// The app is closing: takes in what still waits in the channel and stores the watched time
@@ -305,7 +398,7 @@ pub(super) mod tests {
     fn two_sources_give_two_independent_scrobbles() {
         let mut tracker = Tracker::new(settings());
         for second in 0..=50 {
-            tracker.handle(event(SourceId::Vlc, second, playing("a.mkv", second)));
+            tracker.handle(event(SourceId::VlcWeb, second, playing("a.mkv", second)));
             // mpv started 3 s later
             if second >= 3 {
                 let poll = playing("b.mkv", second - 3);
@@ -328,7 +421,7 @@ pub(super) mod tests {
     #[test]
     fn closed_window_stores_its_time_and_is_dropped() {
         let mut tracker = Tracker::new(settings());
-        tracker.handle(event(SourceId::Vlc, 0, PlayerPoll::Unreachable));
+        tracker.handle(event(SourceId::VlcWeb, 0, PlayerPoll::Unreachable));
         for second in 0..=50 {
             tracker.handle(event(mpv("1"), second, playing("a.mkv", second)));
         }
@@ -342,11 +435,142 @@ pub(super) mod tests {
         assert_eq!(tracker.sources.len(), 1);
     }
 
+    fn tracker_with_vlc_windows(numbers: &[u64]) -> Tracker {
+        let mut tracker = Tracker::new(settings());
+        for number in numbers {
+            tracker.handle(Event::VlcWindowConnected(*number));
+        }
+        tracker
+    }
+
+    fn web(second: u32, poll: PlayerPoll) -> Event {
+        event(SourceId::VlcWeb, second, poll)
+    }
+
+    fn window(number: u64, second: u32, poll: PlayerPoll) -> Event {
+        event(SourceId::VlcWindow(number), second, poll)
+    }
+
+    #[test]
+    fn vlc_window_seen_both_ways_gives_one_scrobble() {
+        let mut tracker = tracker_with_vlc_windows(&[1]);
+        for second in 0..=50 {
+            tracker.handle(web(second, playing("a.mkv", second)));
+            tracker.handle(window(1, second, playing("a.mkv", second)));
+        }
+        tracker.handle(window(1, 51, PlayerPoll::Unreachable));
+        let scrobbles = inserts(&tracker);
+        assert_eq!(scrobbles.len(), 1);
+        assert_eq!(scrobbles[0].player, Some(Player::Vlc));
+        assert_eq!(scrobbles[0].scrobble_duration, Some(50.0));
+    }
+
+    #[test]
+    fn web_does_not_count_from_the_connection_on() {
+        // before the first line from the window
+        let mut tracker = tracker_with_vlc_windows(&[1]);
+        tracker.handle(web(0, playing("a.mkv", 0)));
+        assert_eq!(tracker.sources.len(), 1);
+        assert!(tracker.shown().is_none());
+    }
+
+    #[test]
+    fn vlc_window_that_connects_after_the_save_ends_the_scrobble_of_the_web() {
+        let mut tracker = Tracker::new(settings());
+        for second in 0..=50 {
+            tracker.handle(web(second, playing("a.mkv", second)));
+        }
+        tracker.handle(Event::VlcWindowConnected(1));
+        assert_eq!(inserts(&tracker)[0].scrobble_duration, Some(50.0));
+
+        // the rest of the same play is too short for another scrobble
+        for second in 51..64 {
+            tracker.handle(web(second, playing("a.mkv", second)));
+            tracker.handle(window(1, second, playing("a.mkv", second)));
+        }
+        assert_eq!(inserts(&tracker).len(), 1);
+        assert_eq!(tracker.sources.len(), 1);
+    }
+
+    #[test]
+    fn vlc_window_that_connects_before_the_save_drops_the_progress_of_the_web() {
+        let mut tracker = Tracker::new(settings());
+        for second in 0..40 {
+            tracker.handle(web(second, playing("a.mkv", second)));
+        }
+        tracker.handle(Event::VlcWindowConnected(1));
+        // enough together with what the web counted, but not alone
+        for second in 40..64 {
+            tracker.handle(window(1, second, playing("a.mkv", second)));
+        }
+        assert!(inserts(&tracker).is_empty());
+    }
+
+    #[test]
+    fn closing_one_of_two_vlc_windows_does_not_bring_the_web_back() {
+        let mut tracker = tracker_with_vlc_windows(&[1, 2]);
+        for second in 0..=60 {
+            if second < 50 {
+                tracker.handle(window(1, second, playing("a.mkv", second)));
+            }
+            if second == 50 {
+                tracker.handle(window(1, second, PlayerPoll::Unreachable));
+            }
+            tracker.handle(window(2, second, playing("b.mkv", second)));
+            tracker.handle(web(second, playing("b.mkv", second)));
+        }
+        let scrobbles = inserts(&tracker);
+        assert_eq!(scrobbles.len(), 2);
+        assert_eq!(scrobbles[0].file_name, "a.mkv");
+        assert_eq!(scrobbles[0].scrobble_duration, Some(49.0));
+        assert_eq!(scrobbles[1].file_name, "b.mkv");
+        assert_eq!(tracker.sources.len(), 1);
+    }
+
+    #[test]
+    fn web_counts_again_after_the_last_vlc_window_is_gone() {
+        let mut tracker = tracker_with_vlc_windows(&[1, 2]);
+        for number in [1, 2] {
+            tracker.handle(window(number, 0, playing("a.mkv", 0)));
+            tracker.handle(window(number, 1, PlayerPoll::Unreachable));
+        }
+        assert!(tracker.sources.is_empty());
+        for second in 2..=52 {
+            tracker.handle(web(second, playing("b.mkv", second - 2)));
+        }
+        let scrobbles = inserts(&tracker);
+        assert_eq!(scrobbles.len(), 1);
+        assert_eq!(scrobbles[0].file_name, "b.mkv");
+    }
+
+    #[test]
+    fn vlc_window_without_the_script_is_not_counted_next_to_one_with_it() {
+        let mut tracker = tracker_with_vlc_windows(&[1]);
+        for second in 0..=50 {
+            tracker.handle(web(second, playing("old.mkv", second)));
+            tracker.handle(window(1, second, PlayerPoll::NothingPlaying));
+        }
+        assert!(inserts(&tracker).is_empty());
+        let message = &tracker.shown().unwrap().message;
+        assert_eq!(message, "Nothing is playing in VLC");
+    }
+
+    #[test]
+    fn vlc_window_that_just_connected_does_not_hide_the_others() {
+        let mut screen = Screen::new();
+        screen.after(mpv("1"), PlayerPoll::NothingPlaying);
+        screen.0.handle(Event::VlcWindowConnected(1));
+        assert_eq!(screen.shown(), "Nothing is playing in mpv");
+        // silent from the start
+        let shown = screen.after(SourceId::VlcWindow(1), PlayerPoll::TimedOut);
+        assert_eq!(shown, "VLC is not responding");
+    }
+
     #[test]
     fn closed_vlc_stays() {
         let mut tracker = Tracker::new(settings());
-        tracker.handle(event(SourceId::Vlc, 0, playing("a.mkv", 0)));
-        tracker.handle(event(SourceId::Vlc, 1, PlayerPoll::Unreachable));
+        tracker.handle(event(SourceId::VlcWeb, 0, playing("a.mkv", 0)));
+        tracker.handle(event(SourceId::VlcWeb, 1, PlayerPoll::Unreachable));
         assert_eq!(tracker.sources.len(), 1);
     }
 
@@ -357,7 +581,7 @@ pub(super) mod tests {
         // All of it still waits in the channel, e.g. because the database was locked.
         for second in 0..=50 {
             for (source, file) in [
-                (SourceId::Vlc, "a.mkv"),
+                (SourceId::VlcWeb, "a.mkv"),
                 (mpv("1"), "b.mkv"),
                 (mpv("2"), "c.mkv"),
             ] {
@@ -374,39 +598,42 @@ pub(super) mod tests {
             // the time of the poll, not of taking it in
             assert_eq!(scrobble.played_at, Some(start_time()));
         }
-        let late = event(SourceId::Vlc, 51, PlayerPoll::Unreachable);
+        let late = event(SourceId::VlcWeb, 51, PlayerPoll::Unreachable);
         assert!(sender.send(late).is_err(), "this ends the polling tasks");
     }
 
     #[test]
     fn source_that_started_last_is_shown() {
         let mut screen = Screen::new();
-        assert_eq!(screen.after(SourceId::Vlc, playing("a", 0)), "a");
+        assert_eq!(screen.after(SourceId::VlcWeb, playing("a", 0)), "a");
         assert_eq!(screen.after(mpv("1"), playing("b", 0)), "b");
         // polls of the hidden one change nothing
-        assert_eq!(screen.after(SourceId::Vlc, playing("a", 1)), "b");
+        assert_eq!(screen.after(SourceId::VlcWeb, playing("a", 1)), "b");
         // a pause hides it, and resuming counts as a start
-        assert_eq!(screen.after(SourceId::Vlc, paused("a")), "b");
-        assert_eq!(screen.after(SourceId::Vlc, playing("a", 1)), "a");
+        assert_eq!(screen.after(SourceId::VlcWeb, paused("a")), "b");
+        assert_eq!(screen.after(SourceId::VlcWeb, playing("a", 1)), "a");
         assert_eq!(screen.after(mpv("1"), playing("b", 1)), "a");
     }
 
     #[test]
     fn when_none_plays_the_one_paused_last_is_shown() {
         let mut screen = Screen::new();
-        screen.after(SourceId::Vlc, playing("a", 0));
+        screen.after(SourceId::VlcWeb, playing("a", 0));
         screen.after(mpv("1"), playing("b", 0));
         assert_eq!(screen.after(mpv("1"), paused("b")), "a");
-        assert_eq!(screen.after(SourceId::Vlc, paused("a")), "a");
+        assert_eq!(screen.after(SourceId::VlcWeb, paused("a")), "a");
         assert_eq!(screen.after(mpv("1"), paused("b")), "a");
         // the window shown closes: the other one takes its place at once
-        assert_eq!(screen.after(SourceId::Vlc, PlayerPoll::NothingPlaying), "b");
+        assert_eq!(
+            screen.after(SourceId::VlcWeb, PlayerPoll::NothingPlaying),
+            "b"
+        );
     }
 
     #[test]
     fn closed_window_does_not_stay_on_the_screen() {
         let mut screen = Screen::new();
-        screen.after(SourceId::Vlc, paused("a"));
+        screen.after(SourceId::VlcWeb, paused("a"));
         assert_eq!(screen.after(mpv("1"), playing("b", 0)), "b");
         assert_eq!(screen.after(mpv("1"), PlayerPoll::Unreachable), "a");
     }
@@ -420,7 +647,7 @@ pub(super) mod tests {
             (PlayerPoll::TimedOut, "VLC is not responding"),
             (PlayerPoll::Unreachable, "VLC is disabled"),
         ] {
-            assert_eq!(screen.after(SourceId::Vlc, poll), message);
+            assert_eq!(screen.after(SourceId::VlcWeb, poll), message);
         }
     }
 
@@ -428,11 +655,11 @@ pub(super) mod tests {
     fn closed_vlc_does_not_hide_an_idle_mpv() {
         let mut screen = Screen::new();
         screen.after(mpv("1"), PlayerPoll::NothingPlaying);
-        let shown = screen.after(SourceId::Vlc, PlayerPoll::Unreachable);
+        let shown = screen.after(SourceId::VlcWeb, PlayerPoll::Unreachable);
         assert_eq!(shown, "Nothing is playing in mpv");
         // also one that is just opening its first file
         let mut screen = Screen::new();
-        screen.after(SourceId::Vlc, PlayerPoll::Unreachable);
+        screen.after(SourceId::VlcWeb, PlayerPoll::Unreachable);
         let shown = screen.after(mpv("1"), PlayerPoll::Loading);
         assert_eq!(shown, "mpv is loading a file");
     }
@@ -441,45 +668,125 @@ pub(super) mod tests {
     fn wrong_password_is_shown_unless_something_is_loaded() {
         let mut screen = Screen::new();
         let problem = "Can't connect to VLC: incorrect password";
-        let shown = screen.after(SourceId::Vlc, PlayerPoll::Unauthorized);
+        let shown = screen.after(SourceId::VlcWeb, PlayerPoll::Unauthorized);
         assert_eq!(shown, problem);
         assert_eq!(screen.after(mpv("1"), PlayerPoll::NothingPlaying), problem);
         assert_eq!(screen.after(mpv("1"), paused("b")), "b");
-        assert_eq!(screen.after(SourceId::Vlc, PlayerPoll::Unauthorized), "b");
+        assert_eq!(
+            screen.after(SourceId::VlcWeb, PlayerPoll::Unauthorized),
+            "b"
+        );
     }
 
     #[test]
     fn passing_trouble_does_not_flip_the_screen() {
         for trouble in [PlayerPoll::TimedOut, PlayerPoll::Loading] {
             let mut screen = Screen::new();
-            screen.after(SourceId::Vlc, playing("a", 0));
+            screen.after(SourceId::VlcWeb, playing("a", 0));
             screen.after(mpv("1"), playing("b", 0));
             assert_eq!(screen.after(mpv("1"), trouble.clone()), "b");
             assert_eq!(screen.after(mpv("1"), playing("b", 1)), "b");
             // neither does trouble of the hidden one bring it up
-            assert_eq!(screen.after(SourceId::Vlc, trouble), "b");
-            assert_eq!(screen.after(SourceId::Vlc, playing("a", 1)), "b");
+            assert_eq!(screen.after(SourceId::VlcWeb, trouble), "b");
+            assert_eq!(screen.after(SourceId::VlcWeb, playing("a", 1)), "b");
         }
     }
 
     #[test]
-    fn untracked_mpv_is_cleared_by_the_first_window() {
+    fn web_interface_counts_as_one_tracked_window_while_it_answers() {
         let mut tracker = Tracker::new(settings());
-        tracker.handle(Event::UntrackedMpv(true));
-        assert!(tracker.mpv_untracked());
-        tracker.handle(Event::MpvWindows { any: true });
-        assert!(!tracker.mpv_untracked());
+        let count = |tracker: &Tracker| tracker.tracked_windows().vlc;
+        assert_eq!(count(&tracker), 0);
+        tracker.handle(web(0, PlayerPoll::Unreachable));
+        assert_eq!(count(&tracker), 0);
+        for poll in [
+            PlayerPoll::NothingPlaying,
+            PlayerPoll::TimedOut,
+            PlayerPoll::Unauthorized,
+            playing("a.mkv", 0),
+        ] {
+            tracker.handle(web(1, poll));
+            assert_eq!(count(&tracker), 1);
+        }
+        // also before their first line
+        tracker.handle(Event::VlcWindowConnected(1));
+        assert_eq!(count(&tracker), 1);
+        tracker.handle(Event::VlcWindowConnected(2));
+        assert_eq!(count(&tracker), 2);
+        tracker.handle(web(2, playing("a.mkv", 1)));
+        assert_eq!(count(&tracker), 2);
+        tracker.handle(event(mpv("1"), 2, PlayerPoll::NothingPlaying));
+        assert_eq!(tracker.tracked_windows(), TrackedWindows { vlc: 2, mpv: 1 });
+    }
 
-        // a check from before the window
-        tracker.handle(Event::UntrackedMpv(true));
-        assert!(!tracker.mpv_untracked());
+    #[test]
+    fn warning_about_a_skipped_window_goes_away_when_it_connects() {
+        let mut tracker = tracker_with_vlc_windows(&[1]);
+        let two_windows = PlayerProcesses {
+            vlc: 2,
+            ..PlayerProcesses::default()
+        };
+        tracker.handle(Event::Processes(two_windows));
+        assert!(tracker.warnings().is_empty());
+        tracker.handle(Event::Processes(two_windows));
+        assert_eq!(tracker.warnings().len(), 1);
+        tracker.handle(Event::VlcWindowConnected(2));
+        assert!(tracker.warnings().is_empty());
+    }
 
-        // the old result does not come back; a new one does
-        tracker.handle(Event::MpvWindows { any: false });
-        assert!(!tracker.mpv_untracked());
-        tracker.handle(Event::UntrackedMpv(true));
-        assert!(tracker.mpv_untracked());
-        tracker.handle(Event::UntrackedMpv(false));
-        assert!(!tracker.mpv_untracked());
+    /// File name and `is_playing` of the other sources.
+    fn others(tracker: &Tracker) -> Vec<(String, bool)> {
+        tracker
+            .others()
+            .into_iter()
+            .map(|other| {
+                let scrobble = other.status.current_scrobble.unwrap();
+                (scrobble.file_name, other.is_playing)
+            })
+            .collect()
+    }
+
+    fn named(expected: &[(&str, bool)]) -> Vec<(String, bool)> {
+        expected
+            .iter()
+            .map(|(name, is_playing)| (name.to_string(), *is_playing))
+            .collect()
+    }
+
+    #[test]
+    fn others_are_the_playing_then_the_last_paused_without_the_one_shown() {
+        let mut tracker = tracker_with_vlc_windows(&[1]);
+        assert!(others(&tracker).is_empty());
+        tracker.handle(window(1, 0, playing("a", 0)));
+        assert!(others(&tracker).is_empty());
+        for (name, poll) in [
+            ("1", paused("b")),
+            ("2", paused("c")),
+            ("3", playing("d", 0)),
+            ("4", PlayerPoll::NothingPlaying),
+        ] {
+            tracker.handle(event(mpv(name), 0, poll));
+        }
+        let expected = named(&[("a", true), ("c", false), ("b", false)]);
+        assert_eq!(others(&tracker), expected);
+        let players: Vec<Player> = tracker.others().iter().map(|other| other.player).collect();
+        assert_eq!(players, [Player::Vlc, Player::Mpv, Player::Mpv]);
+
+        tracker.handle(event(mpv("3"), 1, PlayerPoll::Unreachable));
+        assert_eq!(others(&tracker), named(&[("c", false), ("b", false)]));
+    }
+
+    #[test]
+    fn passing_trouble_keeps_the_place_among_the_others() {
+        for trouble in [PlayerPoll::TimedOut, PlayerPoll::Loading] {
+            let mut tracker = tracker_with_vlc_windows(&[1]);
+            tracker.handle(window(1, 0, playing("a", 0)));
+            tracker.handle(event(mpv("1"), 0, playing("b", 0)));
+            tracker.handle(event(mpv("2"), 0, playing("c", 0)));
+            let before = others(&tracker);
+            assert_eq!(before, named(&[("b", true), ("a", true)]));
+            tracker.handle(window(1, 1, trouble));
+            assert_eq!(others(&tracker), before);
+        }
     }
 }

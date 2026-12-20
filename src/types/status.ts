@@ -1,5 +1,17 @@
 import { z } from 'zod'
-import { scrobbleModelSchema } from './scrobbles'
+import { playerSchema, scrobbleModelSchema } from './scrobbles'
+
+/** What is open in another player window, next to the current scrobble. */
+const otherScrobbleSchema = z.object({
+  player: playerSchema,
+  /** The title, or the file name when there is none. */
+  name: z.string(),
+  isPlaying: z.boolean(),
+  scrobbleDuration: z.number(),
+  // Null as in `statusSchema`.
+  totalDuration: z.number().nullable(),
+  saved: z.boolean(),
+})
 
 export const statusSchema = z.object({
   message: z.string(),
@@ -9,6 +21,8 @@ export const statusSchema = z.object({
   // Also null while the length of the file is unknown, and for a live stream, which has none.
   totalDuration: z.number().nullable(),
   currentScrobbleSaved: z.boolean(),
+  // Playing ones first, then those paused last.
+  otherScrobbles: z.array(otherScrobbleSchema),
   warnings: z.array(z.string()),
 })
 export type Status = z.infer<typeof statusSchema>

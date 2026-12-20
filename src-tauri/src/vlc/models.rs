@@ -1,17 +1,19 @@
 //! The parts of VLC's `/requests/status.json` and `/requests/playlist.json` the scrobbler reads.
-//! Every other field of the responses is ignored.
+//! Every other field of the responses is ignored. Our script `vlc/vidzi.lua` sends the same shape
+//! as `status.json`, so both ways to VLC share one parser.
 
 use serde::Deserialize;
 
 use crate::player::{PlaybackState, PlayerPoll, PlayerSnapshot};
 
-/// One answer of `status.json`.
+/// One answer of `status.json`, or one line from our script.
 #[derive(Debug, Deserialize)]
 struct VlcStatus {
     /// Playback position as a fraction of the file, 0.0–1.0. Missing → 0.
     #[serde(default)]
     position: f64,
-    /// Length of the file in whole seconds; 0 when unknown (nothing playing, streams).
+    /// Length of the file in seconds; 0 when unknown (nothing playing, streams). Whole seconds in
+    /// `status.json`, but with a fraction from our script.
     /// The engine prefers it to its own estimate (F2.1 Q2).
     #[serde(default)]
     length: f64,
@@ -28,6 +30,8 @@ struct VlcStatus {
     /// `None` when VLC is open but nothing is loaded — VLC then leaves the key out.
     /// That is a normal situation, not a broken answer: it becomes `PlayerPoll::NothingPlaying`.
     information: Option<VlcInformation>,
+    /// The address of the file. Only our script sends it; `status.json` does not have it.
+    uri: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -54,18 +58,21 @@ impl VlcStatus {
             return PlayerPoll::NothingPlaying;
         };
         let meta = information.category.meta;
+        // Rounded down as VLC does for `status.json`, so that a file has the same length in the
+        // database whichever way it came.
+        let length = self.length.floor();
         PlayerPoll::Snapshot(PlayerSnapshot {
             item_id: self.current_plid,
             // In VLC the file name is part of the identity (B5).
             key: meta.filename.clone(),
             file_name: meta.filename,
             title: meta.title,
-            // Not part of `status.json`: the client adds it from `playlist.json`.
-            address: None,
+            // For `status.json` the client adds it from `playlist.json`.
+            address: self.uri,
             // VLC does not say whether a stream is live.
             live: None,
             position: self.position,
-            length: (self.length > 0.0).then_some(self.length),
+            length: (length > 0.0).then_some(length),
             state,
             repeat: self.repeat,
         })
@@ -87,11 +94,12 @@ fn playback_state(value: &str) -> PlaybackState {
     }
 }
 
-/// Turns the body of a successful `status.json` answer into a [`PlayerPoll`].
+/// Turns the body of a successful `status.json` answer, or one line from our script, into a
+/// [`PlayerPoll`].
 pub fn parse_status(body: &[u8]) -> PlayerPoll {
     match serde_json::from_slice::<VlcStatus>(body) {
         Ok(status) => status.into_poll(),
-        Err(error) => PlayerPoll::Malformed(format!("invalid status.json: {error}")),
+        Err(error) => PlayerPoll::Malformed(format!("invalid status from VLC: {error}")),
     }
 }
 
@@ -277,6 +285,26 @@ mod tests {
         assert!(!snapshot.repeat);
         assert_eq!(snapshot.file_name, r"H:\");
         assert_eq!(snapshot.title, None);
+    }
+
+    #[test]
+    fn line_from_the_script_has_the_address_and_a_whole_length() {
+        let parse = |length: &str| {
+            let line = format!(
+                r#"{{"currentplid":4,"state":"playing","repeat":false,"position":0.5,
+                "length":{length},"uri":"file:///F:/a.mkv",
+                "information":{{"category":{{"meta":{{"filename":"a.mkv"}}}}}}}}"#
+            );
+            match parse_status(line.as_bytes()) {
+                PlayerPoll::Snapshot(snapshot) => snapshot,
+                other => panic!("expected Snapshot, got {other:?}"),
+            }
+        };
+        let snapshot = parse("90.987");
+        assert_eq!(snapshot.address.as_deref(), Some("file:///F:/a.mkv"));
+        assert_eq!(snapshot.length, Some(90.0));
+        // under a second: unknown, as from `status.json`, never 0
+        assert_eq!(parse("0.9").length, None);
     }
 
     #[test]

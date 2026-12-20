@@ -8,15 +8,12 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
 use crate::db::scrobbles::ScrobbleModel;
+use crate::media_source::Player;
 use crate::scrobbler::engine::StatusUpdate;
 use crate::scrobbler::service::SAVE_RETRY_DELAY;
+use crate::scrobbler::tracker::OtherSource;
 use crate::scrobbler::write_queue::WriteQueue;
 use crate::tray;
-
-/// The warning when mpv runs, but none of its windows has our script.
-const MPV_UNTRACKED_WARNING: &str = "mpv is running, but is not tracked. Copy vidzi-ipc.lua to \
-    mpv's \"scripts\" folder (portable_config\\scripts next to mpv.exe, or %APPDATA%\\mpv\\scripts) \
-    and restart mpv. A window with its own input-ipc-server setting cannot be tracked.";
 
 /// Name of the Tauri event carrying a [`Status`].
 pub const STATUS_CHANGED_EVENT: &str = "status-changed";
@@ -33,9 +30,27 @@ pub struct Status {
     pub total_duration: Option<f64>,
     /// The current scrobble is already in the database (shown as a ✓ in the tray tooltip).
     pub current_scrobble_saved: bool,
+    /// What else is open: played or paused in the other player windows.
+    pub other_scrobbles: Vec<OtherScrobble>,
     /// Problems the user should see: unknown keys in `settings.json` (for as long as the app
-    /// runs), scrobbles waiting for the database (while they wait) and an mpv without our script.
+    /// runs), scrobbles waiting for the database (while they wait) and player windows that are not
+    /// tracked.
     pub warnings: Vec<String>,
+}
+
+/// A scrobble next to the main one, with only as much as a line in a list needs.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OtherScrobble {
+    pub player: Player,
+    /// The title, or the file name when there is none.
+    pub name: String,
+    pub is_playing: bool,
+    pub scrobble_duration: f64,
+    /// `None` as in [`Status::total_duration`].
+    pub total_duration: Option<f64>,
+    /// As [`Status::current_scrobble_saved`].
+    pub saved: bool,
 }
 
 impl Status {
@@ -47,6 +62,7 @@ impl Status {
             scrobble_duration: None,
             total_duration: None,
             current_scrobble_saved: false,
+            other_scrobbles: Vec::new(),
             warnings,
         }
     }
@@ -57,7 +73,7 @@ impl Status {
 struct LiveStatus {
     status: Status,
     /// Set once; kept apart because `status.warnings` also has the warnings about the queue and
-    /// mpv, which come and go.
+    /// the players, which come and go.
     startup_warnings: Vec<String>,
 }
 
@@ -70,49 +86,63 @@ impl LiveStatus {
     }
 
     /// Takes over the engine's update, corrected by what the write queue knows: a scrobble whose
-    /// insert still waits is not saved, whatever the engine thinks. Without an update (no player
-    /// was polled yet) only the warnings change. Returns whether anything is different now.
+    /// insert still waits is not saved, whatever the engine thinks. Without an update (nothing to
+    /// show yet) the main scrobble stays as it was. Returns whether anything is different now.
     fn apply(
         &mut self,
         update: Option<&StatusUpdate>,
+        others: Vec<OtherSource>,
         queue: &WriteQueue,
-        mpv_untracked: bool,
+        player_warnings: Vec<String>,
     ) -> bool {
-        let mut warnings = self.startup_warnings.clone();
-        // An `Option` counts as a list of zero or one item.
-        warnings.extend(queue_warning(queue.waiting_scrobbles()));
-        if mpv_untracked {
-            warnings.push(MPV_UNTRACKED_WARNING.to_string());
+        let mut status = self.status.clone();
+        if let Some(update) = update {
+            status.message = update.message.clone();
+            status.current_scrobble = update.current_scrobble.clone();
+            status.scrobble_duration = Some(update.scrobble_duration);
+            status.total_duration = update.total_duration;
+            status.current_scrobble_saved = is_saved(update, queue);
         }
+        status.other_scrobbles = others
+            .into_iter()
+            // Leaves out a source without a scrobble.
+            .filter_map(|other| other_scrobble(other, queue))
+            .collect();
+        status.warnings = self.startup_warnings.clone();
+        // An `Option` counts as a list of zero or one item.
+        status
+            .warnings
+            .extend(queue_warning(queue.waiting_scrobbles()));
+        status.warnings.extend(player_warnings);
 
-        let status = match update {
-            Some(update) => Self::status_from(update.clone(), queue, warnings),
-            None => Status {
-                warnings,
-                ..self.status.clone()
-            },
-        };
         if status == self.status {
             return false;
         }
         self.status = status;
         true
     }
+}
 
-    fn status_from(update: StatusUpdate, queue: &WriteQueue, warnings: Vec<String>) -> Status {
-        let insert_waiting = match &update.current_scrobble {
-            Some(scrobble) => queue.is_insert_waiting(&scrobble.id),
-            None => false,
-        };
-        Status {
-            message: update.message,
-            current_scrobble: update.current_scrobble,
-            scrobble_duration: Some(update.scrobble_duration),
-            total_duration: update.total_duration,
-            current_scrobble_saved: update.current_scrobble_saved && !insert_waiting,
-            warnings,
-        }
-    }
+/// The scrobble of this source has a row in the database: the engine has issued its insert, and it
+/// does not wait in the queue.
+fn is_saved(update: &StatusUpdate, queue: &WriteQueue) -> bool {
+    let insert_waiting = match &update.current_scrobble {
+        Some(scrobble) => queue.is_insert_waiting(&scrobble.id),
+        None => false,
+    };
+    update.current_scrobble_saved && !insert_waiting
+}
+
+fn other_scrobble(other: OtherSource, queue: &WriteQueue) -> Option<OtherScrobble> {
+    let scrobble = other.status.current_scrobble.as_ref()?;
+    Some(OtherScrobble {
+        player: other.player,
+        name: scrobble.display_name().to_string(),
+        is_playing: other.is_playing,
+        scrobble_duration: other.status.scrobble_duration,
+        total_duration: other.status.total_duration,
+        saved: is_saved(&other.status, queue),
+    })
 }
 
 /// The warning while scrobbles wait for the database, `None` when none do.
@@ -146,19 +176,20 @@ impl StatusState {
     }
 
     /// Brings the status up to date. When it has changed, emits the new value and asks for a tray
-    /// tooltip refresh; so nothing happens at the polls of a player that is not shown. The lock
+    /// tooltip refresh; so nothing happens at the polls of a player that is not shown at all. The lock
     /// is released before both (`snapshot` is a copy), so a slow listener never holds up the
     /// scrobbler, and the main thread can read the status for the tooltip.
     pub fn apply(
         &self,
         app: &AppHandle,
         update: Option<&StatusUpdate>,
+        others: Vec<OtherSource>,
         queue: &WriteQueue,
-        mpv_untracked: bool,
+        player_warnings: Vec<String>,
     ) {
         let snapshot = {
             let mut live = self.lock();
-            if !live.apply(update, queue, mpv_untracked) {
+            if !live.apply(update, others, queue, player_warnings) {
                 return;
             }
             live.status.clone()
@@ -209,7 +240,12 @@ mod tests {
     fn engine_updates_keep_the_warnings() {
         let warnings = vec!["first warning".to_string(), "second warning".to_string()];
         let mut live = LiveStatus::new(warnings.clone());
-        live.apply(Some(&update("VLC is paused")), &WriteQueue::new(), false);
+        live.apply(
+            Some(&update("VLC is paused")),
+            Vec::new(),
+            &WriteQueue::new(),
+            Vec::new(),
+        );
         let status = live.status;
         assert_eq!(status.message, "VLC is paused");
         assert_eq!(status.scrobble_duration, Some(12.0));
@@ -229,7 +265,7 @@ mod tests {
 
         // The insert waits: the engine says saved, but there is no row yet.
         queue.push_insert(scrobble.clone());
-        live.apply(Some(&playing), &queue, false);
+        live.apply(Some(&playing), Vec::new(), &queue, Vec::new());
         assert!(!live.status.current_scrobble_saved);
         assert_eq!(
             live.status.warnings,
@@ -241,48 +277,110 @@ mod tests {
 
         // Saved: the ✓ comes, the warning goes, the one from the settings stays.
         assert!(queue.flush(&conn).error.is_none());
-        live.apply(Some(&playing), &queue, false);
+        live.apply(Some(&playing), Vec::new(), &queue, Vec::new());
         assert!(live.status.current_scrobble_saved);
         assert_eq!(live.status.warnings, ["from settings"]);
 
         // Only a watched time waits: the row exists, so the ✓ stays.
         queue.push_duration(scrobble.id, 63.0);
-        live.apply(Some(&playing), &queue, false);
+        live.apply(Some(&playing), Vec::new(), &queue, Vec::new());
         assert!(live.status.current_scrobble_saved);
         assert_eq!(live.status.warnings.len(), 2);
 
         // Not saved according to the engine: no ✓, also with an empty queue.
         playing.current_scrobble_saved = false;
-        live.apply(Some(&playing), &WriteQueue::new(), false);
+        live.apply(Some(&playing), Vec::new(), &WriteQueue::new(), Vec::new());
         assert!(!live.status.current_scrobble_saved);
     }
 
     #[test]
-    fn mpv_warning_comes_and_goes() {
+    fn warnings_about_players_come_and_go() {
         let queue = WriteQueue::new();
         let mut live = LiveStatus::new(vec!["from settings".to_string()]);
+        let skipped = || vec!["1 VLC window is not tracked.".to_string()];
         // also before the first poll, when there is no update yet
-        assert!(live.apply(None, &queue, true));
+        assert!(live.apply(None, Vec::new(), &queue, skipped()));
         assert_eq!(live.status.message, "Scrobbler is initializing");
         assert_eq!(
             live.status.warnings,
-            ["from settings", MPV_UNTRACKED_WARNING]
+            ["from settings", "1 VLC window is not tracked."]
         );
-        assert!(live.apply(Some(&update("VLC is disabled")), &queue, true));
+        let disabled = update("VLC is disabled");
+        assert!(live.apply(Some(&disabled), Vec::new(), &queue, skipped()));
         assert_eq!(live.status.warnings.len(), 2);
 
-        assert!(live.apply(Some(&update("VLC is disabled")), &queue, false));
+        assert!(live.apply(Some(&disabled), Vec::new(), &queue, Vec::new()));
         assert_eq!(live.status.warnings, ["from settings"]);
+    }
+
+    fn other(scrobble: Scrobble, is_playing: bool) -> OtherSource {
+        let mut status = update("Scrobble progress");
+        status.current_scrobble = Some(ScrobbleModel::from(scrobble));
+        OtherSource {
+            player: Player::Mpv,
+            is_playing,
+            status,
+        }
+    }
+
+    #[test]
+    fn other_scrobbles_follow_the_queue_and_are_reported_only_when_changed() {
+        let conn = crate::db::open_in_memory();
+        let title = Some("Title".to_string());
+        let titled = Scrobble::new("a.mkv".to_string(), title, false, Some(90.0), None);
+        let untitled = Scrobble::new("b.mkv".to_string(), None, false, Some(90.0), None);
+        let others = || vec![other(titled.clone(), true), other(untitled.clone(), false)];
+        let main = update("VLC is paused");
+        let mut live = LiveStatus::new(Vec::new());
+        let mut queue = WriteQueue::new();
+
+        // the insert of the first one waits, the other one has its row
+        queue.push_insert(titled.clone());
+        assert!(live.apply(Some(&main), others(), &queue, Vec::new()));
+        let expected = OtherScrobble {
+            player: Player::Mpv,
+            name: "Title".to_string(),
+            is_playing: true,
+            scrobble_duration: 12.0,
+            total_duration: Some(90.0),
+            saved: false,
+        };
+        assert_eq!(live.status.other_scrobbles[0], expected);
+        assert_eq!(live.status.other_scrobbles[1].name, "b.mkv");
+        assert!(live.status.other_scrobbles[1].saved);
+        assert!(!live.apply(Some(&main), others(), &queue, Vec::new()));
+
+        assert!(queue.flush(&conn).error.is_none());
+        assert!(live.apply(Some(&main), others(), &queue, Vec::new()));
+        assert!(live.status.other_scrobbles[0].saved);
+
+        assert!(live.apply(Some(&main), Vec::new(), &queue, Vec::new()));
+        assert!(live.status.other_scrobbles.is_empty());
     }
 
     #[test]
     fn unchanged_status_is_not_reported() {
         let queue = WriteQueue::new();
         let mut live = LiveStatus::new(Vec::new());
-        assert!(!live.apply(None, &queue, false));
-        assert!(live.apply(Some(&update("VLC is paused")), &queue, false));
-        assert!(!live.apply(Some(&update("VLC is paused")), &queue, false));
-        assert!(live.apply(Some(&update("VLC is stopped")), &queue, false));
+        assert!(!live.apply(None, Vec::new(), &queue, Vec::new()));
+        assert!(live.apply(
+            Some(&update("VLC is paused")),
+            Vec::new(),
+            &queue,
+            Vec::new()
+        ));
+        assert!(!live.apply(
+            Some(&update("VLC is paused")),
+            Vec::new(),
+            &queue,
+            Vec::new()
+        ));
+        assert!(live.apply(
+            Some(&update("VLC is stopped")),
+            Vec::new(),
+            &queue,
+            Vec::new()
+        ));
     }
 
     #[test]
@@ -305,7 +403,27 @@ mod tests {
                 "scrobbleDuration": null,
                 "totalDuration": null,
                 "currentScrobbleSaved": false,
+                "otherScrobbles": [],
                 "warnings": []
+            })
+        );
+        let other = OtherScrobble {
+            player: Player::Vlc,
+            name: "a.mkv".to_string(),
+            is_playing: false,
+            scrobble_duration: 12.5,
+            total_duration: None,
+            saved: true,
+        };
+        assert_eq!(
+            serde_json::to_value(other).unwrap(),
+            serde_json::json!({
+                "player": "vlc",
+                "name": "a.mkv",
+                "isPlaying": false,
+                "scrobbleDuration": 12.5,
+                "totalDuration": null,
+                "saved": true
             })
         );
     }

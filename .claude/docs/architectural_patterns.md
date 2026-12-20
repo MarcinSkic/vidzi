@@ -6,7 +6,7 @@ Rust paths are relative to `src-tauri/src/`, frontend paths start with `src/`. T
 
 ## Process shape and start-up — `lib.rs`
 
-One process: a Tauri app with a tray icon, one window (hidden until asked for) and the scrobbler: a loop fed by background tasks that poll the players. They share the SQLite connection (`Mutex<Connection>`) and the live status (`StatusState`), both managed as Tauri state.
+One process: a Tauri app with a tray icon, one window (hidden until asked for) and the scrobbler: a loop fed by background tasks that follow the players. They share the SQLite connection (`Mutex<Connection>`) and the live status (`StatusState`), both managed as Tauri state.
 
 `run()` registers the single-instance plugin **first**, so a second launch shows the window of the running app and exits before anything else starts (B1). `setup` then calls `init`, whose order matters:
 
@@ -26,21 +26,34 @@ An error from `init` goes to `report_startup_failure` (log, stderr, `startup-err
 
 Each player has an adapter (`vlc/`, `mpv/`) whose `poll` never fails: every outcome is a `PlayerPoll`. The engine knows only this type.
 
-| `PlayerPoll` | VLC | mpv | Engine reaction |
+| `PlayerPoll` | VLC (HTTP; pipe where it differs) | mpv | Engine reaction |
 |---|---|---|---|
 | `Snapshot` | a file is loaded (`information` present) | a file is loaded | `analyze`, see below |
 | `NothingPlaying` | no `information` (empty, Stop, end of file) | `idle-active` | reset |
-| `Unreachable` | no connection: closed or its web interface off | the pipe is gone, or a new connection fails as well | reset |
-| `Malformed` | invalid JSON, a missing required field, HTTP status other than 2xx/401 | invalid JSON, a line over 16 MiB, no `pause` or `idle-active` | reset, reason logged as a warning |
-| `Unauthorized` | 401 | never | only the status message changes |
-| `TimedOut` | connected, but no answer within 5 s | no answer within 1 s, or the pipe is busy | only the status message changes, so a busy player costs no progress |
+| `Unreachable` | no connection: closed or its web interface off. Pipe: the window disconnected | the pipe is gone, or a new connection fails as well | reset |
+| `Malformed` | invalid JSON, a missing required field, HTTP status other than 2xx/401. Pipe: also a line over 1 MiB | invalid JSON, a line over 16 MiB, no `pause` or `idle-active` | reset, reason logged as a warning |
+| `Unauthorized` | 401. Pipe: never | never | only the status message changes |
+| `TimedOut` | connected, but no answer within 5 s. Pipe: no line for 5 s | no answer within 1 s, or the pipe is busy | only the status message changes, so a busy player costs no progress |
 | `Loading` | never | a file is being opened, or a stream waits for data | like `TimedOut`, with its own message |
 
 **Reset** stores the watched time of a saved scrobble and drops the current one; unsaved progress is lost (Q12).
 
 `PlayerSnapshot` has the identity (`item_id`, `key`), `file_name`, `title`, the raw `address`, `live`, the position (0–1), the length (`None` = unknown; an adapter must never give 0), the state (`Playing`, `Paused`, `Stopped`) and `repeat` (of one file).
 
-## Polling VLC — `vlc/`
+## Two ways to VLC — `vlc/`
+
+| | HTTP — `client.rs` | Pipe — `pipe.rs` |
+|---|---|---|
+| The user sets up | VLC's Web interface | also the script `vlc/vidzi.lua` ([vlc/README.md](../../vlc/README.md)) |
+| Windows | one | all that run the script |
+| Who starts | Vidzi asks every second | each window connects and sends a line every second |
+| `SourceId` | `VlcWeb` | `VlcWindow(number of the connection)` |
+
+Both only receive data and share one parser, `parse_status` (`models.rs`), because the script sends the shape of `status.json`. It rounds the length down to whole seconds, as VLC does there, so `video_duration` is the same both ways. Which way counts is decided in `Tracker` (below).
+
+**Why a pipe, and why VLC connects to us.** Several VLC windows with the same HTTP port start without an error, because VLC sets `SO_REUSEADDR`: the first one answers and the others cannot be reached until it closes. So a window cannot notice that its port is taken and pick another one, and we would have to search for random ports. One pipe of ours with a fixed name needs no search, port or password.
+
+### HTTP
 
 `VlcClient::poll` GETs `http://localhost:{vlcPort}/requests/status.json` with Basic auth (empty user, `vlcPassword`). The 1 s connect timeout is deliberate: Windows takes about 2 s to refuse a closed port, and a connect timeout counts as `Unreachable`. An unknown `state` becomes `Stopped` with a log warning. `key` is the file name; `live` is always `None`.
 
@@ -50,9 +63,17 @@ Each player has an adapter (`vlc/`, `mpv/`) whose `poll` never fails: every outc
 - each request has 1 s, because counting waits for it. After 3 failed attempts (also when the item or its `uri` is missing) the client gives up on that item with one warning. A failure never changes the `PlayerPoll`, so the scrobble still counts, just without a location. VLC may need more than 1 s to list a very large playlist: the item then has no location, and up to about 3 s of watching may go uncounted;
 - `Unreachable` and `NothingPlaying` clear the cache, because VLC numbers its items from the start again after a restart.
 
+### Pipe
+
+`VlcPipe` is the server of `\\.\pipe\vidzi-vlc`: receive only, no remote clients. `accept` creates the next instance before it hands over the connected window, so one is always waiting. `first_pipe_instance` makes a second Vidzi (e.g. the development one) fail instead of sharing the windows at random; it logs one warning and tries again every second, and the rest of the app works.
+
+`VlcWindow::poll` waits for the next line; one line is one counted second. The line has the full address (`uri`), so neither `playlist.json` nor `LocationCache` is needed. A line interrupted by the 5 s limit is kept and finished by the next `poll`. Only a disconnection ends a window.
+
+The script uses the standard `io`, because `vlc.io` hides write errors and a restart of Vidzi would go unnoticed. It reconnects by itself.
+
 ## Polling mpv — `mpv/`
 
-mpv has no pipe by default, and `input-ipc-server` is one name for all windows. The script `mpv/vidzi-ipc.lua` therefore gives each window its own pipe, `vidzi-mpv-<pid>`, unless the user has set that option; such a window is not tracked. Users copy the script themselves ([mpv/README.md](../../mpv/README.md)).
+mpv has no pipe by default. The line `input-ipc-server=vidzi-mpv-main` in `mpv.conf` is enough for one window: all windows read the same name, but only the first gets the pipe, and an open one does not take it over later. For several windows the script `mpv/vidzi-ipc.lua` gives each its own pipe, `vidzi-mpv-<pid>`; it treats our own line as not set. With any other `input-ipc-server` the window is not tracked. Users do both themselves ([mpv/README.md](../../mpv/README.md)). The app looks for every pipe starting with `vidzi-mpv-`.
 
 `MpvClient` keeps one connection per window. A poll writes all `get_property` commands at once (one JSON per line) and reads until each `request_id` is answered, skipping events. The pipe is taken out of the client for that time and put back only after the last answer, so after a timeout, an error or an interrupted poll it is closed and late answers cannot mix with new ones. A connection that turns out to be lost is opened once more within the same poll and time limit, so only a window that is really gone gives `Unreachable`.
 
@@ -104,15 +125,17 @@ The heart of the app and the most delicate code. `Engine::step(poll, now, settin
 
 ## Sources and the loop — `scrobbler/sources.rs`, `tracker.rs`, `service.rs`
 
-**Polling tasks** (`sources::start`): one for VLC, one per mpv window, one that lists the pipes every second and starts a task for each new window, and one that checks for mpv without our script. A slow or closed player therefore delays nobody else. Each poller ticks once a second and skips missed ticks (`MissedTickBehavior::Delay`), because the engine takes one poll as one second.
+**Tasks** (`sources::start`): for VLC one that polls the HTTP interface, one that accepts windows on the pipe and one per connected window; for mpv one that lists the pipes every second and one per window; and one that counts the running players. A slow or closed player therefore delays nobody else. Each poller ticks once a second and skips missed ticks (`MissedTickBehavior::Delay`), because the engine takes one poll as one second. The tasks of VLC windows have no clock: the script sends once a second.
 
 They report through one **unbounded** channel: an answer is a counted second, so it must not get lost while the loop waits for a locked database. Each carries the time it came, and the engine gets that as `now`.
 
-**The life of a window:** its task ends with the first `Unreachable`, which also removes its engine. If the pipe is still listed, it is tried again after 10 s; a busy one every second. Refused access (e.g. mpv run as administrator) is logged once and not retried while the pipe exists.
+**The life of a window:** its task ends with the first `Unreachable`, which also removes its engine. If the pipe of mpv is still listed, it is tried again after 10 s, but `vidzi-mpv-main` in the next round, because the next window may already have that name; a busy one every second. Refused access (e.g. mpv run as administrator) is logged once and not retried while the pipe exists.
 
-**`Tracker`** knows neither Tauri nor the clock. It has an `Engine` per source, the one `WriteQueue`, and the last status of each source. `shown` picks one by activity, then by the latest change of activity: playing > paused > a problem (wrong password, unreadable answer) > nothing loaded > closed. `TimedOut` and `Loading` keep the place of their source, so the window does not flip to another one and back; new files do not count as a new start either.
+**`Tracker`** knows neither Tauri nor the clock. It has an `Engine` per source, the one `WriteQueue`, and the last status of each source. `shown` picks one by activity, then by the latest change of activity: playing > paused > a problem (wrong password, unreadable answer) > nothing loaded > closed. `TimedOut` and `Loading` keep the place of their source, so the window does not flip to another one and back; new files do not count as a new start either. `others` gives the remaining sources that play or are paused, in the same order.
 
-**The loop** (`service::run`) takes one event at a time: the tracker handles it, the waiting writes are saved, then the status is shown, so it already reflects how the save went. VLC reports also while closed, so there is always a next round to retry the writes.
+**VLC both ways at once** (`Tracker::add_vlc_window`): a window with the script also has the HTTP interface, so it would count twice, and HTTP does not say which window it answers for. Therefore the HTTP polls do not count while any window is connected through the pipe. `VlcWindowConnected` comes with the connection itself, before the first line, and ends the `VlcWeb` source: a saved scrobble gets its watched time, unsaved progress is lost. After the last window disconnects, the next HTTP poll counts again. A VLC window without the script next to one with it is therefore not tracked, which gives a warning (below).
+
+**The loop** (`service::run`) takes one event at a time: the tracker handles it, the waiting writes are saved, then the status is shown, so it already reflects how the save went. VLC's HTTP interface is polled also while VLC is closed or the polls do not count, so there is always a next round to retry the writes.
 
 | Effect | Action |
 |---|---|
@@ -139,16 +162,21 @@ The CSV import does not use the queue: it is one transaction, and the user sees 
 
 ## Status, events and tray — `status.rs`, `tray.rs`
 
-`StatusState` (an `Arc<Mutex<LiveStatus>>`, the `Status` plus the start-up warnings) holds the message, the current scrobble, watched and total time, whether it is saved, and `warnings`. It is saved (✓) only when the engine says so **and** its insert is not waiting in the write queue; a waiting watched time keeps the ✓. `warnings` are the unknown keys in `settings.json`, fixed at start-up, plus one about scrobbles waiting for the database and one about mpv without our script, while they apply; `LiveStatus` keeps the fixed ones apart and rebuilds the list on every update. `StatusState::apply` runs every loop round, but only a status that differs from the last one is emitted and refreshes the tooltip, after the lock is released.
+`StatusState` (an `Arc<Mutex<LiveStatus>>`, the `Status` plus the start-up warnings) holds the message, the current scrobble, watched and total time, whether it is saved, `otherScrobbles` and `warnings`. It is saved (✓) only when the engine says so **and** its insert is not waiting in the write queue; a waiting watched time keeps the ✓ (`is_saved`, also for the other scrobbles). `otherScrobbles` are short entries for `Tracker::others`: player, name, playing or paused, times, saved. `warnings` are the unknown keys in `settings.json`, fixed at start-up, plus one about scrobbles waiting for the database and those about untracked windows, while they apply; `LiveStatus` keeps the fixed ones apart and rebuilds the list on every update. `StatusState::apply` runs every loop round, but only a status that differs from the last one is emitted and refreshes the tooltip, after the lock is released.
 
-**mpv without our script** (`mpv/script_check.rs`): every 30 s, when no `vidzi-mpv-*` pipe exists, `tasklist` is asked for `mpv.exe`. The warning goes away with the first pipe, without waiting for the next check. One tracked window is enough for no warning, even if another lacks the script.
+**Untracked windows:** every 30 s `processes::check` runs `tasklist` once and counts `vlc.exe` and `mpv.exe`; `scrobbler/untracked.rs` compares that with what `Tracker` follows. Tracked VLC windows are those connected through the pipe, or one if HTTP answers.
+
+- *mpv is not tracked*: mpv runs and there is no `vidzi-mpv-*` pipe. Shown after the first check, gone with the first pipe.
+- *N windows are not tracked*: more than one process of a player and fewer tracked windows, in two checks in a row, because a window that is just opening or closing looks the same. Between the checks the number can only go down, e.g. to none when the missing window connects. Never together with the first one for mpv. A single VLC with HTTP off gives no warning, only the status message.
+
+A helper process counts as a window too: an mpv add-on that runs a second `mpv.exe` (e.g. thumbfast) gives a false warning.
 
 | Event | Payload | Sent |
 |---|---|---|
 | `status-changed` | the whole `Status` | when it has changed |
 | `scrobbles-changed` | none | after an insert, a watched-time update or a CSV import that added rows |
 
-The tray has a "Show window" / "Quit" menu and a tooltip: product name and message, progress with ✓ once saved, title or file name. Windows allows 127 UTF-16 units, so `tooltip_text` cuts the end. The tray lives on the main thread: `refresh_tooltip` queues the work with `run_on_main_thread` instead of waiting, and reads the status there, so the newest one wins.
+The tray has a "Show window" / "Quit" menu and a tooltip: product name (with `(+N more)` when there are other scrobbles) and message, progress with ✓ once saved, title or file name. Windows allows 127 UTF-16 units, so `tooltip_text` cuts the end. The tray lives on the main thread: `refresh_tooltip` queues the work with `run_on_main_thread` instead of waiting, and reads the status there, so the newest one wins.
 
 ## Commands — `commands.rs`
 

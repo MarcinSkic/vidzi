@@ -19,6 +19,9 @@ use crate::player::PlayerPoll;
 const PIPES: &str = r"\\.\pipe\";
 /// How `vidzi-ipc.lua` names the pipe of a window; the process id follows.
 const PIPE_PREFIX: &str = "vidzi-mpv-";
+/// The name our README gives for `mpv.conf`. It starts with `PIPE_PREFIX`, so it is found the same
+/// way, but one window after another has it.
+pub const SHARED_PIPE: &str = "vidzi-mpv-main";
 /// Limit for one round of questions. mpv normally needs under 1 ms, and about 35 ms for the
 /// data of yt-dlp.
 const TIMEOUT: Duration = Duration::from_secs(1);
@@ -28,7 +31,7 @@ const MAX_LINE: u64 = 16 * 1024 * 1024;
 /// Windows: every instance of the pipe is taken at the moment.
 const ERROR_PIPE_BUSY: i32 = 231;
 
-/// The pipes of the mpv windows that run our script. Reads the list from the system, so call it
+/// The pipes of the mpv windows we can track. Reads the list from the system, so call it
 /// from a blocking thread.
 pub fn list_windows() -> io::Result<Vec<String>> {
     let names = std::fs::read_dir(PIPES)?
