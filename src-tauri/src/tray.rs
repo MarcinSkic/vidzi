@@ -94,10 +94,17 @@ pub fn refresh_tooltip(app: &AppHandle) {
 /// ```
 ///
 /// The progress line only while there is a current scrobble, ✓ once it is saved; the last line
-/// is its title, or the file name without one. Cut to Windows' limit with `…` — the title is
+/// is its title, or the file name without one. With other scrobbles open it starts with
+/// `Vidzi (+2 more) — `. Cut to Windows' limit with `…` — the title is
 /// last, so a long one is what gets cut, not the message.
 pub fn tooltip_text(product_name: &str, status: &Status) -> String {
-    let mut text = format!("{product_name} — {}", status.message);
+    let others = status.other_scrobbles.len();
+    let more = if others > 0 {
+        format!(" (+{others} more)")
+    } else {
+        String::new()
+    };
+    let mut text = format!("{product_name}{more} — {}", status.message);
     if let Some(scrobble) = &status.current_scrobble {
         if let Some(watched) = status.scrobble_duration {
             text.push('\n');
@@ -110,12 +117,8 @@ pub fn tooltip_text(product_name: &str, status: &Status) -> String {
                 text.push_str(" ✓");
             }
         }
-        let name = match scrobble.title.as_deref() {
-            Some(title) if !title.trim().is_empty() => title,
-            _ => scrobble.file_name.as_str(),
-        };
         text.push('\n');
-        text.push_str(name);
+        text.push_str(scrobble.display_name());
     }
     cut_to_utf16(&text, TOOLTIP_MAX_UTF16)
 }
@@ -159,6 +162,8 @@ fn cut_to_utf16(text: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use crate::db::scrobbles::ScrobbleModel;
+    use crate::media_source::Player;
+    use crate::status::OtherScrobble;
 
     fn scrobble(file_name: &str, title: Option<&str>) -> ScrobbleModel {
         ScrobbleModel {
@@ -184,6 +189,7 @@ mod tests {
             scrobble_duration: Some(72.0),
             total_duration: total,
             current_scrobble_saved: saved,
+            other_scrobbles: Vec::new(),
             warnings: Vec::new(),
         }
     }
@@ -204,6 +210,27 @@ mod tests {
             tooltip_text("Vidzi", &status),
             "Vidzi — Scrobble progress: 72s/63s\n1:12 / 1:30 ✓\nWitch Hat Atelier"
         );
+    }
+
+    #[test]
+    fn other_scrobbles_are_only_counted() {
+        let other = OtherScrobble {
+            player: Player::Mpv,
+            name: "Other".into(),
+            is_playing: false,
+            scrobble_duration: 5.0,
+            total_duration: None,
+            saved: false,
+        };
+        let mut status = playing(Some("Witch Hat Atelier"), Some(90.5), true);
+        status.other_scrobbles = vec![other.clone(), other];
+        assert_eq!(
+            tooltip_text("Vidzi", &status),
+            "Vidzi (+2 more) — Scrobble progress: 72s/63s\n1:12 / 1:30 ✓\nWitch Hat Atelier"
+        );
+        status.current_scrobble = Some(scrobble(&"long ".repeat(50), None));
+        let text = tooltip_text("Vidzi", &status);
+        assert_eq!(text.encode_utf16().count(), 127);
     }
 
     #[test]

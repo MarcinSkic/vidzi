@@ -1,7 +1,8 @@
-//! The polling tasks: one for VLC, one for each mpv window, one that looks for new windows and
-//! one that looks for an mpv without our script. Each waits only for its own player, so a slow
-//! or closed one does not cost the others any watched time. They only report; what the answers
-//! mean is decided in `scrobbler::tracker`.
+//! The polling tasks. For VLC: one for its web interface, one that lets the windows with our
+//! script connect, and one for each of them. For mpv: one that looks for new windows, one for each
+//! window. And one that counts the running players. Each waits only for its own player, so a
+//! slow or closed one does not cost the others any watched time. They only report; what the
+//! answers mean is decided in `scrobbler::tracker`.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -14,21 +15,29 @@ use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
 use super::tracker::{Event, SourceId};
-use crate::mpv::client::{MpvClient, list_windows};
-use crate::mpv::script_check::is_mpv_untracked;
+use crate::mpv::client::{MpvClient, SHARED_PIPE, list_windows};
 use crate::player::PlayerPoll;
+use crate::processes;
 use crate::vlc::client::VlcClient;
+use crate::vlc::pipe::{PIPE_NAME, VlcPipe, VlcWindow};
 
 /// How often each player is polled. Must stay equal to `SERVICE_FREQUENCY` in the engine, which
 /// counts each poll as that many seconds.
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// How often new mpv windows are looked for.
 const WINDOWS_INTERVAL: Duration = Duration::from_secs(1);
-/// How often to check whether mpv runs without our script. Rarely, as it starts a program.
-const SCRIPT_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// How often to count the running players. Rarely, as it starts a program.
+const PROCESS_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// The pipe of a window that has just closed may be listed for a moment longer. Trying it every
 /// second would be pointless.
 const CLOSED_WINDOW_REST: Duration = Duration::from_secs(10);
+/// The same for `SHARED_PIPE`, whose name may already belong to the next window (the next episode
+/// opened right after closing this one). Less than `WINDOWS_INTERVAL`, so it is tried in the next
+/// round.
+const SHARED_PIPE_REST: Duration = Duration::from_millis(500);
+/// How long to rest after the pipe for VLC could not be opened or a window could not connect.
+/// Short, because a window may be waiting.
+const VLC_PIPE_RETRY: Duration = Duration::from_secs(1);
 
 /// Starts all the tasks; must be called inside the async runtime. They end by themselves once
 /// the receiver is closed or dropped.
@@ -37,9 +46,10 @@ pub fn start(vlc: VlcClient) -> UnboundedReceiver<Event> {
     // hold up its task while the receiver waits for a locked database. It is a few small
     // messages per second, and the receiver never waits longer than seconds.
     let (events, receiver) = unbounded_channel();
-    tokio::spawn(keep_polling(SourceId::Vlc, vlc, events.clone()));
+    tokio::spawn(keep_polling(SourceId::VlcWeb, vlc, events.clone()));
+    tokio::spawn(accept_vlc_windows(PIPE_NAME.to_string(), events.clone()));
     tokio::spawn(watch_windows(events.clone()));
-    tokio::spawn(watch_for_untracked_mpv(events));
+    tokio::spawn(watch_processes(events));
     receiver
 }
 
@@ -63,22 +73,29 @@ impl PlayerClient for MpvClient {
     }
 }
 
+impl PlayerClient for VlcWindow {
+    /// Does not ask, only waits for what the window sends by itself.
+    async fn poll(&mut self) -> PlayerPoll {
+        VlcWindow::poll(self).await
+    }
+}
+
 /// Polls one player once a second and reports every answer. Ends when nobody listens any more,
-/// or with the window of mpv; VLC is polled also while it is closed.
+/// or with the window of mpv; VLC's web interface is polled also while VLC is closed.
 async fn keep_polling(
     source: SourceId,
     mut client: impl PlayerClient,
     events: UnboundedSender<Event>,
 ) {
     let mut interval = every(POLL_INTERVAL);
-    if source != SourceId::Vlc {
+    if source != SourceId::VlcWeb {
         // The window was already found up to a second late, so do not wait another one.
         interval.reset_immediately();
     }
     loop {
         interval.tick().await;
         let poll = client.poll().await;
-        let is_last = source != SourceId::Vlc && poll == PlayerPoll::Unreachable;
+        let is_last = source != SourceId::VlcWeb && poll == PlayerPoll::Unreachable;
         if !report(&events, &source, poll) || is_last {
             return;
         }
@@ -102,6 +119,92 @@ fn every(period: Duration) -> Interval {
     // ticks in a burst — the engine counts ticks as seconds.
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     interval
+}
+
+/// Lets the VLC windows with our script connect and starts a task for each.
+async fn accept_vlc_windows(pipe_name: String, events: UnboundedSender<Event>) {
+    let accept_all = async {
+        let mut pipe = open_vlc_pipe(&pipe_name).await;
+        let mut accept_failed = false;
+        let mut number = 0;
+        loop {
+            match pipe.accept().await {
+                Ok(window) => {
+                    accept_failed = false;
+                    number += 1;
+                    tokio::spawn(track_vlc_window(number, window, events.clone()));
+                }
+                Err(error) => {
+                    if !accept_failed {
+                        log::warn!("A VLC window could not connect, trying again: {error}");
+                    }
+                    accept_failed = true;
+                    tokio::time::sleep(VLC_PIPE_RETRY).await;
+                }
+            }
+        }
+    };
+    // This task itself sends nothing, so it would not notice otherwise that the app is closing.
+    tokio::select! {
+        () = accept_all => {}
+        () = events.closed() => {}
+    }
+}
+
+/// Tries until it succeeds. The name is taken when another Vidzi runs, e.g. the development one;
+/// everything else works meanwhile.
+async fn open_vlc_pipe(name: &str) -> VlcPipe {
+    let mut open_failed = false;
+    loop {
+        match VlcPipe::open(name) {
+            Ok(pipe) => return pipe,
+            Err(error) => {
+                if !open_failed {
+                    log::warn!(
+                        "Cannot open the pipe {name}, so VLC windows with our script are not \
+                         tracked until it is free (is another Vidzi running?): {error}"
+                    );
+                }
+                open_failed = true;
+                tokio::time::sleep(VLC_PIPE_RETRY).await;
+            }
+        }
+    }
+}
+
+/// Reports one connected VLC window until it is closed.
+async fn track_vlc_window(
+    number: u64,
+    window: impl PlayerClient + Send + 'static,
+    events: UnboundedSender<Event>,
+) {
+    log::info!("Tracking the VLC window {number}");
+    // Nobody listening is noticed at the first poll.
+    let _ = events.send(Event::VlcWindowConnected(number));
+    let source = SourceId::VlcWindow(number);
+    // In a task of its own, so that its panic comes back here as an `Err`. The last `Unreachable`
+    // must always be sent, or the web interface of VLC would never count again.
+    let receiving = tokio::spawn(keep_receiving(source.clone(), window, events.clone()));
+    if let Err(error) = receiving.await {
+        log::error!("Tracking the VLC window {number} failed: {error}");
+        report(&events, &source, PlayerPoll::Unreachable);
+    }
+    log::info!("The VLC window {number} is closed");
+}
+
+/// Like [`keep_polling`], but without its own clock: the window sends a line once a second.
+async fn keep_receiving(
+    source: SourceId,
+    mut window: impl PlayerClient,
+    events: UnboundedSender<Event>,
+) {
+    loop {
+        let poll = window.poll().await;
+        let is_last = poll == PlayerPoll::Unreachable;
+        if !report(&events, &source, poll) || is_last {
+            return;
+        }
+    }
 }
 
 /// How the task of one window ended.
@@ -247,6 +350,9 @@ impl Windows {
 
     fn ended(&mut self, name: &str, end: WindowEnd, now: Instant) {
         let state = match end {
+            WindowEnd::Closed if name == SHARED_PIPE => {
+                WindowState::RestingUntil(now + SHARED_PIPE_REST)
+            }
             WindowEnd::Closed => WindowState::RestingUntil(now + CLOSED_WINDOW_REST),
             WindowEnd::Denied => WindowState::Denied,
             WindowEnd::TryAgain => {
@@ -258,13 +364,13 @@ impl Windows {
     }
 }
 
-async fn watch_for_untracked_mpv(events: UnboundedSender<Event>) {
-    let mut interval = every(SCRIPT_CHECK_INTERVAL);
+async fn watch_processes(events: UnboundedSender<Event>) {
+    let mut interval = every(PROCESS_CHECK_INTERVAL);
     loop {
         interval.tick().await;
         // `Err` = the check panicked; better no warning than a wrong one.
-        let untracked = spawn_blocking(is_mpv_untracked).await.unwrap_or(false);
-        if events.send(Event::UntrackedMpv(untracked)).is_err() {
+        let processes = spawn_blocking(processes::check).await.unwrap_or_default();
+        if events.send(Event::Processes(processes)).is_err() {
             return;
         }
     }
@@ -272,10 +378,14 @@ async fn watch_for_untracked_mpv(events: UnboundedSender<Event>) {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+    use tokio::io::AsyncWriteExt;
+
     use super::super::tracker::Tracker;
     use super::super::tracker::tests::{inserts, mpv, playing, settings};
     use super::*;
     use crate::media_source::Player;
+    use crate::vlc::pipe::tests::{connect, unique_name};
 
     /// Never answers.
     struct Hung;
@@ -315,7 +425,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn hung_source_does_not_stop_the_other() {
         let (sender, mut events) = unbounded_channel();
-        tokio::spawn(keep_polling(SourceId::Vlc, Hung, sender.clone()));
+        tokio::spawn(keep_polling(SourceId::VlcWeb, Hung, sender.clone()));
         let started = Instant::now();
         let window = tokio::spawn(keep_polling(mpv("1"), Plays { second: 0 }, sender));
         // 64 answers, the first one at once, and the closed window; all wait in the channel
@@ -334,13 +444,124 @@ mod tests {
     async fn vlc_is_polled_also_while_closed_until_nobody_listens() {
         let (sender, mut events) = unbounded_channel();
         let started = Instant::now();
-        let task = tokio::spawn(keep_polling(SourceId::Vlc, Closed, sender));
+        let task = tokio::spawn(keep_polling(SourceId::VlcWeb, Closed, sender));
         for second in 1..=3 {
             assert!(events.recv().await.is_some());
             assert_eq!(started.elapsed(), Duration::from_secs(second));
         }
         events.close();
         task.await.unwrap();
+    }
+
+    /// What our script in VLC sends in second `second` of a 64 s file.
+    fn line(file: &str, second: u32) -> String {
+        let status = json!({
+            "currentplid": 4, "state": "playing", "repeat": false,
+            "position": f64::from(second) / 64.0, "length": 64.5,
+            "uri": format!("file:///F:/{file}"),
+            "information": {"category": {"meta": {"filename": file}}},
+        });
+        format!("{status}\n")
+    }
+
+    /// Takes in events until that many windows are closed.
+    async fn handle_until_closed(events: &mut UnboundedReceiver<Event>, windows: u32) -> Tracker {
+        let mut tracker = Tracker::new(settings());
+        let mut open = windows;
+        while open > 0 {
+            let event = events.recv().await.unwrap();
+            if let Event::Poll { poll, .. } = &event
+                && *poll == PlayerPoll::Unreachable
+            {
+                open -= 1;
+            }
+            tracker.handle(event);
+        }
+        tracker
+    }
+
+    // Real pipes, but no waiting: a line is one second, however fast it comes.
+    #[tokio::test]
+    async fn two_vlc_windows_give_two_scrobbles_also_next_to_a_broken_one() {
+        let name = unique_name();
+        let (sender, mut events) = unbounded_channel();
+        let accepting = tokio::spawn(accept_vlc_windows(name.clone(), sender));
+        let mut windows = [connect(&name).await, connect(&name).await];
+        let mut broken = connect(&name).await;
+        broken.write_all(b"garbage\n").await.unwrap();
+        drop(broken);
+        for second in 0..=50 {
+            for (window, file) in windows.iter_mut().zip(["a.mkv", "b.mkv"]) {
+                let line = line(file, second);
+                window.write_all(line.as_bytes()).await.unwrap();
+            }
+        }
+        drop(windows);
+
+        let tracker = handle_until_closed(&mut events, 3).await;
+        let mut scrobbles = inserts(&tracker);
+        scrobbles.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+        assert_eq!(scrobbles.len(), 2);
+        for (scrobble, file) in scrobbles.iter().zip(["a.mkv", "b.mkv"]) {
+            assert_eq!(scrobble.file_name, file);
+            assert_eq!(scrobble.player, Some(Player::Vlc));
+            assert_eq!(scrobble.location, Some(format!(r"F:\{file}")));
+            assert_eq!(scrobble.video_duration, Some(64.0));
+            assert_eq!(scrobble.scrobble_duration, Some(50.0));
+        }
+
+        // ends by itself, although no window connects any more
+        events.close();
+        accepting.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn taken_pipe_name_is_tried_again() {
+        let name = unique_name();
+        let other_vidzi = VlcPipe::open(&name).unwrap();
+        let opening = tokio::spawn({
+            let name = name.clone();
+            async move { open_vlc_pipe(&name).await }
+        });
+        tokio::time::sleep(VLC_PIPE_RETRY * 5).await;
+        assert!(!opening.is_finished());
+        drop(other_vidzi);
+        opening.await.unwrap();
+    }
+
+    /// Gives the polls one after another, then fails.
+    struct Breaks(Vec<PlayerPoll>);
+
+    impl PlayerClient for Breaks {
+        async fn poll(&mut self) -> PlayerPoll {
+            self.0.pop().expect("this test needs a panic")
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_task_of_a_vlc_window_still_reports_its_end() {
+        let (sender, mut events) = unbounded_channel();
+        // silence alone does not end it
+        let window = Breaks(vec![PlayerPoll::TimedOut, PlayerPoll::TimedOut]);
+        track_vlc_window(1, window, sender).await;
+
+        assert!(matches!(
+            events.recv().await,
+            Some(Event::VlcWindowConnected(1))
+        ));
+        for expected in [
+            PlayerPoll::TimedOut,
+            PlayerPoll::TimedOut,
+            PlayerPoll::Unreachable,
+        ] {
+            match events.recv().await {
+                Some(Event::Poll { source, poll, .. }) => {
+                    assert_eq!((source, poll), (SourceId::VlcWindow(1), expected));
+                }
+                other => panic!("expected a poll, got {other:?}"),
+            }
+        }
+        assert!(events.recv().await.is_none());
     }
 
     fn names(names: &[&str]) -> Vec<String> {
@@ -373,6 +594,21 @@ mod tests {
         windows.ended("a", WindowEnd::Closed, now);
         windows.update(&[], now);
         assert_eq!(windows.update(&listed, now), ["a"]);
+    }
+
+    #[test]
+    fn next_window_with_the_shared_name_is_tried_in_the_next_round() {
+        let mut windows = Windows::default();
+        let now = Instant::now();
+        // the old window is closed and the new one has the same name, so it stays on the list
+        let listed = names(&[SHARED_PIPE]);
+        windows.update(&listed, now);
+        windows.ended(SHARED_PIPE, WindowEnd::Closed, now);
+        assert!(windows.update(&listed, now).is_empty());
+        assert_eq!(
+            windows.update(&listed, now + WINDOWS_INTERVAL),
+            [SHARED_PIPE]
+        );
     }
 
     #[test]

@@ -84,6 +84,16 @@ pub struct ScrobbleModel {
     pub player: Option<Player>,
 }
 
+impl ScrobbleModel {
+    /// The title, or the file name when there is none.
+    pub fn display_name(&self) -> &str {
+        match self.title.as_deref() {
+            Some(title) if !title.trim().is_empty() => title,
+            _ => &self.file_name,
+        }
+    }
+}
+
 /// Database row → what the UI gets. Implementing `From` gives us `ScrobbleModel::from(row)` and
 /// `row.into()` for free.
 impl From<Scrobble> for ScrobbleModel {

@@ -140,8 +140,9 @@ async fn run(
         status.apply(
             app,
             tracker.shown(),
+            tracker.others(),
             &tracker.queue,
-            tracker.mpv_untracked(),
+            tracker.warnings(),
         );
     }
 

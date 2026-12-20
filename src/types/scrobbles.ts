@@ -13,6 +13,8 @@ const fractionalSecondsSchema = z.number()
 /** UTC time as Rust writes it: `2026-12-01T12:15:01.192Z`. */
 const utcDateTimeSchema = z.iso.datetime()
 
+export const playerSchema = z.enum(['vlc', 'mpv'])
+
 export const scrobbleModelSchema = z.object({
   // Shape only (`z.guid()`), not the RFC version/variant bits: ids converted from VLC Tracker
   // (the old version) are GUIDs that need not have them.
@@ -29,7 +31,7 @@ export const scrobbleModelSchema = z.object({
   /** Full path or URL. */
   location: z.string().nullable(),
   live: z.boolean().nullable(),
-  player: z.enum(['vlc', 'mpv']).nullable(),
+  player: playerSchema.nullable(),
 })
 export type ScrobbleModel = z.infer<typeof scrobbleModelSchema>
 
