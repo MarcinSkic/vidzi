@@ -15,6 +15,7 @@ import CsvImportButton from './CsvImportButton.vue'
 import DataTable from './DataTable.vue'
 import FiltersForm from './FiltersForm.vue'
 import StatusCard from './StatusCard.vue'
+import ThemeSwitch from './ThemeSwitch.vue'
 import TotalTime from './TotalTime.vue'
 
 const statusStore = useStatusStore()
@@ -67,6 +68,7 @@ function onFilesSorting(next: SortingState): void {
           <ScrollText />
           Open logs folder
         </Button>
+        <ThemeSwitch />
       </div>
     </header>
 

@@ -22,6 +22,7 @@ use tauri::{
     App, AppHandle, ExitRequestApi, Manager, RunEvent, Runtime, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
+use tauri_plugin_window_state::StateFlags;
 
 use crate::paths::AppDirs;
 use crate::scrobbler::service::ScrobblerHandle;
@@ -58,6 +59,7 @@ pub fn run() {
             commands::get_scrobbles,
             commands::get_scrobbles_by_file,
             commands::get_total_time,
+            commands::check_file_name_regex,
             commands::import_csv,
             commands::open_data_dir,
             commands::open_log_dir,
@@ -180,7 +182,10 @@ fn init(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     // through `State<…>`. `Mutex` because commands may run on several threads at once.
     app.manage(Mutex::new(conn));
 
-    let status = StatusState::new(loaded.warnings.clone());
+    let status = StatusState::new(
+        loaded.warnings.clone(),
+        loaded.settings.percentage_required_to_scrobble,
+    );
     app.manage(status.clone());
     // The product name (not hard-coded): "Vidzi (dev)" in dev, and the name may change.
     let tooltip = tray::tooltip_text(&app.package_info().name, &status.snapshot());
@@ -190,6 +195,10 @@ fn init(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     app.manage(loaded);
 
     remove_stale_startup_errors(&dirs.logs, &std::env::temp_dir());
+    // Before the window, which it restores when that is built. Not in `run` with the other
+    // plugins: it writes its file at every exit, so after a failed start too, and the dev check
+    // above would no longer keep a debug build out of the release directories.
+    app.handle().plugin(window_state_plugin())?;
     create_main_window(app)?;
     Ok(())
 }
@@ -240,6 +249,16 @@ fn report_startup_failure(app: &App, error: &str) {
     if let Err(write_error) = std::fs::write(&path, text) {
         eprintln!("Vidzi: cannot write {}: {write_error}", path.display());
     }
+}
+
+/// Remembers the window in `app_config_dir()\.window-state.json` (next to `settings.json`).
+/// Without `StateFlags::VISIBLE`, which would show the window at every start.
+fn window_state_plugin<R: Runtime>() -> TauriPlugin<R> {
+    // `|` joins the flags into one set.
+    let flags = StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED;
+    tauri_plugin_window_state::Builder::new()
+        .with_state_flags(flags)
+        .build()
 }
 
 /// File logging in `app_log_dir()`, plus the console in debug builds.

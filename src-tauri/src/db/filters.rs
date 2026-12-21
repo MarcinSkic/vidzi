@@ -25,6 +25,19 @@ pub struct WhereClause {
     pub params: Vec<Value>,
 }
 
+fn compile_file_name_regex(pattern: &str) -> Result<Regex, AppError> {
+    // `?` turns the error of the `regex` crate into `AppError::Regex`.
+    Ok(Regex::new(pattern)?)
+}
+
+/// Why [`build_where`] would reject this pattern, `None` when it would not. For showing the
+/// problem next to the field before anything is loaded.
+pub fn file_name_regex_error(pattern: &str) -> Option<String> {
+    // `err` drops the compiled regex and keeps only the error, if there is one.
+    let error = compile_file_name_regex(pattern).err()?;
+    Some(error.to_string())
+}
+
 /// Turns [`Filters`] into SQL. Every statistics query goes through this one function, so all
 /// of them honour the same filters.
 pub fn build_where(filters: &Filters) -> Result<WhereClause, AppError> {
@@ -34,7 +47,7 @@ pub fn build_where(filters: &Filters) -> Result<WhereClause, AppError> {
     if let Some(pattern) = &filters.file_name_regex {
         // Compile once up front so a bad pattern is a clear `AppError::Regex`, not an error
         // from inside SQLite's REGEXP function.
-        Regex::new(pattern)?;
+        compile_file_name_regex(pattern)?;
         conditions.push("file_name REGEXP ?");
         params.push(Value::Text(pattern.clone()));
     }
@@ -95,6 +108,21 @@ mod tests {
             ..Filters::default()
         };
         assert!(matches!(build_where(&filters), Err(AppError::Regex(_))));
+    }
+
+    #[test]
+    fn regex_check_agrees_with_build_where() {
+        for pattern in ["", "(?i)one piece", "OP(?=1)", "(", r"(a)\1"] {
+            let filters = Filters {
+                file_name_regex: Some(pattern.to_string()),
+                ..Filters::default()
+            };
+            let expected = build_where(&filters).err().map(|error| error.to_string());
+            assert_eq!(file_name_regex_error(pattern), expected, "{pattern}");
+        }
+        assert_eq!(file_name_regex_error("(?i)one piece"), None);
+        let message = file_name_regex_error("(").unwrap();
+        assert!(message.starts_with("invalid file name regex"), "{message}");
     }
 
     #[test]

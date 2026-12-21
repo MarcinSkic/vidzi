@@ -1,7 +1,7 @@
 use std::sync::{Mutex, PoisonError};
 
 use tauri::menu::{Menu, MenuItem};
-use tauri::tray::TrayIconBuilder;
+use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
 use tauri::{App, AppHandle, Manager};
 
 use crate::status::{Status, StatusState};
@@ -32,12 +32,25 @@ pub fn create(app: &App, tooltip: &str) -> Result<(), Box<dyn std::error::Error>
         .icon(icon)
         .tooltip(tooltip)
         .menu(&menu)
+        // The menu stays under the right button. Opened by the first left click, it would get in
+        // the way of the double click below.
+        .show_menu_on_left_click(false)
         // Called on the main thread for every menu click; `app` is an `AppHandle`
         // passed in by Tauri, so the closure doesn't need to capture anything.
         .on_menu_event(|app, event| match event.id.as_ref() {
             MENU_SHOW => crate::show_main_window(app),
             MENU_QUIT => app.exit(0),
             _ => {}
+        })
+        // Also called on the main thread. `..` skips the fields we do not need.
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } = event
+            {
+                crate::show_main_window(tray.app_handle());
+            }
         })
         .build(app)?;
     app.manage(AppliedTooltip(Mutex::new(tooltip.to_string())));
@@ -88,57 +101,51 @@ pub fn refresh_tooltip(app: &AppHandle) {
 /// The tooltip for a status (F3 point 2):
 ///
 /// ```text
-/// Vidzi — Scrobble progress: 72s/63s
-/// 1:12 / 1:30 ✓
+/// Vidzi
+/// Scrobble progress: 72s/63s ✓
 /// Witch Hat Atelier
+/// +2 more
 /// ```
 ///
-/// The progress line only while there is a current scrobble, ✓ once it is saved; the last line
-/// is its title, or the file name without one. With other scrobbles open it starts with
-/// `Vidzi (+2 more) — `. Cut to Windows' limit with `…` — the title is
-/// last, so a long one is what gets cut, not the message.
+/// The product name, then the message, with ✓ once the current scrobble is saved. Only with a
+/// current scrobble its title, or the file name without one; only with other scrobbles open the
+/// last line. Windows keeps 127 UTF-16 units, so the title is cut with `…` to what is left; the
+/// other lines are short and always fit.
 pub fn tooltip_text(product_name: &str, status: &Status) -> String {
+    let mut head = format!("{product_name}\n{}", status.message);
+    if status.current_scrobble.is_some() && status.current_scrobble_saved {
+        head.push_str(" ✓");
+    }
     let others = status.other_scrobbles.len();
-    let more = if others > 0 {
-        format!(" (+{others} more)")
+    let tail = if others > 0 {
+        format!("\n+{others} more")
     } else {
         String::new()
     };
-    let mut text = format!("{product_name}{more} — {}", status.message);
-    if let Some(scrobble) = &status.current_scrobble {
-        if let Some(watched) = status.scrobble_duration {
-            text.push('\n');
-            text.push_str(&format_seconds(watched));
-            if let Some(total) = status.total_duration {
-                text.push_str(" / ");
-                text.push_str(&format_seconds(total));
-            }
-            if status.current_scrobble_saved {
-                text.push_str(" ✓");
-            }
+    let Some(scrobble) = &status.current_scrobble else {
+        return cut_to_utf16(&format!("{head}{tail}"), TOOLTIP_MAX_UTF16);
+    };
+    // The `1` is the line break before the title.
+    let used = utf16_len(&head) + 1 + utf16_len(&tail);
+    let text = match TOOLTIP_MAX_UTF16.checked_sub(used) {
+        Some(left) if left > 0 => {
+            let name = cut_to_utf16(scrobble.display_name(), left);
+            format!("{head}\n{name}{tail}")
         }
-        text.push('\n');
-        text.push_str(scrobble.display_name());
-    }
+        // Only with a message far longer than any the app has; then the end of all of it goes.
+        _ => format!("{head}{tail}"),
+    };
     cut_to_utf16(&text, TOOLTIP_MAX_UTF16)
 }
 
-/// `72.9` → `1:12`, `3725` → `1:02:05`. Whole seconds, rounded down; nothing negative.
-fn format_seconds(seconds: f64) -> String {
-    // `as u64` turns NaN into 0 and drops the fraction; `max` keeps negatives out.
-    let total = seconds.max(0.0) as u64;
-    let (hours, minutes, seconds) = (total / 3600, total / 60 % 60, total % 60);
-    if hours > 0 {
-        format!("{hours}:{minutes:02}:{seconds:02}")
-    } else {
-        format!("{minutes}:{seconds:02}")
-    }
+fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
 }
 
 /// Cuts `text` to at most `max` UTF-16 code units (what Windows counts), ending with `…`.
-/// Whole `char`s only, so an emoji (two code units) is never split in half.
+/// Whole `char`s only, so an emoji (two code units) is never split in half. `max` is at least 1.
 fn cut_to_utf16(text: &str, max: usize) -> String {
-    if text.encode_utf16().count() <= max {
+    if utf16_len(text) <= max {
         return text.to_string();
     }
     let ellipsis = '…';
@@ -182,98 +189,130 @@ mod tests {
         }
     }
 
-    fn playing(title: Option<&str>, total: Option<f64>, saved: bool) -> Status {
+    fn playing(title: Option<&str>, saved: bool) -> Status {
         Status {
             message: "Scrobble progress: 72s/63s".into(),
             current_scrobble: Some(scrobble("0377. Witch Hat Atelier OP1.mkv", title)),
             scrobble_duration: Some(72.0),
-            total_duration: total,
+            total_duration: Some(90.0),
             current_scrobble_saved: saved,
             other_scrobbles: Vec::new(),
             warnings: Vec::new(),
+            percentage_required_to_scrobble: 0.7,
         }
     }
 
-    #[test]
-    fn without_a_scrobble_only_the_message() {
-        let status = Status::initial(vec!["a warning".into()]);
-        assert_eq!(
-            tooltip_text("Vidzi", &status),
-            "Vidzi — Scrobbler is initializing"
-        );
-    }
-
-    #[test]
-    fn saved_scrobble_has_progress_and_a_check_mark() {
-        let status = playing(Some("Witch Hat Atelier"), Some(90.5), true);
-        assert_eq!(
-            tooltip_text("Vidzi", &status),
-            "Vidzi — Scrobble progress: 72s/63s\n1:12 / 1:30 ✓\nWitch Hat Atelier"
-        );
-    }
-
-    #[test]
-    fn other_scrobbles_are_only_counted() {
-        let other = OtherScrobble {
+    fn other() -> OtherScrobble {
+        OtherScrobble {
             player: Player::Mpv,
             name: "Other".into(),
             is_playing: false,
             scrobble_duration: 5.0,
             total_duration: None,
             saved: false,
-        };
-        let mut status = playing(Some("Witch Hat Atelier"), Some(90.5), true);
-        status.other_scrobbles = vec![other.clone(), other];
+        }
+    }
+
+    #[test]
+    fn without_a_scrobble_only_the_name_and_the_message() {
+        let mut status = Status::initial(vec!["a warning".into()], 0.7);
         assert_eq!(
             tooltip_text("Vidzi", &status),
-            "Vidzi (+2 more) — Scrobble progress: 72s/63s\n1:12 / 1:30 ✓\nWitch Hat Atelier"
+            "Vidzi\nScrobbler is initializing"
         );
-        status.current_scrobble = Some(scrobble(&"long ".repeat(50), None));
-        let text = tooltip_text("Vidzi", &status);
-        assert_eq!(text.encode_utf16().count(), 127);
-    }
-
-    #[test]
-    fn unsaved_scrobble_without_length_and_title() {
-        let status = playing(None, None, false);
+        // no ✓ without a scrobble
+        status.current_scrobble_saved = true;
         assert_eq!(
             tooltip_text("Vidzi (dev)", &status),
-            "Vidzi (dev) — Scrobble progress: 72s/63s\n1:12\n0377. Witch Hat Atelier OP1.mkv"
+            "Vidzi (dev)\nScrobbler is initializing"
+        );
+    }
+
+    #[test]
+    fn saved_scrobble_has_a_check_mark_after_the_message() {
+        let status = playing(Some("Witch Hat Atelier"), true);
+        assert_eq!(
+            tooltip_text("Vidzi", &status),
+            "Vidzi\nScrobble progress: 72s/63s ✓\nWitch Hat Atelier"
+        );
+    }
+
+    #[test]
+    fn unsaved_scrobble_without_a_title_shows_the_file_name() {
+        let status = playing(None, false);
+        assert_eq!(
+            tooltip_text("Vidzi (dev)", &status),
+            "Vidzi (dev)\nScrobble progress: 72s/63s\n0377. Witch Hat Atelier OP1.mkv"
         );
         // a blank title counts as none
-        let status = playing(Some("  "), Some(90.0), false);
-        assert!(
-            tooltip_text("Vidzi", &status)
-                .ends_with("1:12 / 1:30\n0377. Witch Hat Atelier OP1.mkv")
+        let status = playing(Some("  "), false);
+        assert!(tooltip_text("Vidzi", &status).ends_with("\n0377. Witch Hat Atelier OP1.mkv"));
+    }
+
+    #[test]
+    fn other_scrobbles_are_only_counted_on_the_last_line() {
+        let mut status = playing(Some("Witch Hat Atelier"), true);
+        status.other_scrobbles = vec![other(), other()];
+        assert_eq!(
+            tooltip_text("Vidzi", &status),
+            "Vidzi\nScrobble progress: 72s/63s ✓\nWitch Hat Atelier\n+2 more"
+        );
+        // also without a scrobble of the one shown (a wrong password of another player)
+        status.current_scrobble = None;
+        status.message = "Can't connect to VLC: incorrect password".into();
+        assert_eq!(
+            tooltip_text("Vidzi", &status),
+            "Vidzi\nCan't connect to VLC: incorrect password\n+2 more"
         );
     }
 
     #[test]
-    fn long_title_is_cut_to_127_utf16_units() {
-        let status = playing(Some(&"Very long title ".repeat(20)), Some(90.0), true);
+    fn long_title_is_cut_and_the_other_lines_stay() {
+        let mut status = playing(Some(&"Very long title ".repeat(20)), true);
         let text = tooltip_text("Vidzi", &status);
-        assert_eq!(text.encode_utf16().count(), 127);
-        assert!(text.starts_with("Vidzi — Scrobble progress: 72s/63s\n1:12 / 1:30 ✓\nVery long"));
-        assert!(text.ends_with("Very long tit…"), "{text}");
+        assert_eq!(utf16_len(&text), 127);
+        assert!(text.starts_with("Vidzi\nScrobble progress: 72s/63s ✓\nVery long"));
+        assert!(text.ends_with("Very long t…"), "{text}");
+
+        status.other_scrobbles = vec![other(); 12];
+        let text = tooltip_text("Vidzi", &status);
+        assert!(utf16_len(&text) <= 127, "{text}");
+        assert!(text.starts_with("Vidzi\nScrobble progress: 72s/63s ✓\nVery long"));
+        assert!(text.ends_with("…\n+12 more"), "{text}");
     }
 
     #[test]
-    fn cut_never_splits_a_surrogate_pair() {
-        // each 🎵 is two UTF-16 units: 63 of them fill 126, the `…` makes 127
+    fn cut_title_never_splits_a_surrogate_pair() {
+        // each 🎵 is two UTF-16 units
+        let mut status = playing(Some(&"🎵".repeat(100)), false);
+        status.other_scrobbles = vec![other()];
+        let text = tooltip_text("Vidzi", &status);
+        // 127 − "Vidzi\n" (6) − the message (26) − "\n" − "\n+1 more" (8) = 86 for the title:
+        // 42 notes and the `…`, one unit short of the limit
+        assert_eq!(utf16_len(&text), 126);
+        let title = format!("{}…", "🎵".repeat(42));
+        assert_eq!(
+            text,
+            format!("Vidzi\nScrobble progress: 72s/63s\n{title}\n+1 more")
+        );
+    }
+
+    #[test]
+    fn cut_to_utf16_keeps_a_text_at_the_limit() {
         let text = cut_to_utf16(&"🎵".repeat(100), 127);
         assert_eq!(text, format!("{}…", "🎵".repeat(63)));
-        assert_eq!(text.encode_utf16().count(), 127);
-        // at the limit nothing is cut
+        assert_eq!(utf16_len(&text), 127);
         let exact = "x".repeat(127);
         assert_eq!(cut_to_utf16(&exact, 127), exact);
+        assert_eq!(cut_to_utf16("abc", 1), "…");
     }
 
     #[test]
-    fn seconds_format() {
-        assert_eq!(format_seconds(0.0), "0:00");
-        assert_eq!(format_seconds(72.9), "1:12");
-        assert_eq!(format_seconds(3725.0), "1:02:05");
-        assert_eq!(format_seconds(-3.0), "0:00");
-        assert_eq!(format_seconds(f64::NAN), "0:00");
+    fn far_too_long_message_still_fits() {
+        let mut status = playing(Some("Title"), false);
+        status.message = "m".repeat(200);
+        let text = tooltip_text("Vidzi", &status);
+        assert_eq!(utf16_len(&text), 127);
+        assert!(text.starts_with("Vidzi\nmmm"));
     }
 }

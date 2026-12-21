@@ -15,6 +15,10 @@ use crate::mpv::client::SHARED_PIPE;
 use crate::player::{PlaybackState, PlayerPoll};
 use crate::processes::PlayerProcesses;
 
+/// The message while no window has anything open, whichever player it is (see [`Tracker::shown`]).
+/// `StatusCard.vue` (`statusMessages.ts`) matches this text.
+pub const NOTHING_PLAYING: &str = "Nothing is playing";
+
 /// Something that is polled on its own and has its own engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceId {
@@ -93,6 +97,8 @@ struct Source {
     since: u64,
     /// The last one from the engine, kept for when this source becomes the one shown.
     status: Option<StatusUpdate>,
+    /// The last answer said that nothing is loaded, or that the player is closed.
+    has_nothing_open: bool,
 }
 
 /// A source that plays or is paused, but is not the one shown.
@@ -193,6 +199,7 @@ impl Tracker {
             activity: Activity::Closed,
             since: self.changes,
             status: None,
+            has_nothing_open: false,
         });
         self.sources.len() - 1
     }
@@ -217,6 +224,9 @@ impl Tracker {
             let player = source.id.player().display_name();
             log::warn!("Could not deserialize {player} status as video: {reason}");
         }
+        // Not `TimedOut` or `Loading`: they say nothing about what is open.
+        source.has_nothing_open =
+            matches!(poll, PlayerPoll::NothingPlaying | PlayerPoll::Unreachable);
         let activity = source.activity.after(&poll);
         if activity != source.activity {
             self.changes += 1;
@@ -237,9 +247,18 @@ impl Tracker {
     /// The status of the source to show: the one that started playing last; when none plays, the
     /// one paused last; then problems, open players and closed ones. `None` before the first
     /// poll, and for a moment after the last VLC window has closed, until the web is polled.
-    pub fn shown(&self) -> Option<&StatusUpdate> {
-        let sources = self.most_important_first();
-        sources.first().and_then(|source| source.status.as_ref())
+    ///
+    /// When that source has nothing open, no other has either, as they come later. Then its
+    /// message ("VLC is disabled", "Nothing is playing in mpv") would name one of the players for
+    /// no reason, so a general one replaces it. Problems the user has to fix keep theirs.
+    pub fn shown(&self) -> Option<StatusUpdate> {
+        let source = self.most_important_first().into_iter().next()?;
+        // `most_important_first` keeps only sources with a status, so this is always `Some`.
+        let mut status = source.status.clone()?;
+        if source.has_nothing_open {
+            status.message = NOTHING_PLAYING.to_string();
+        }
+        Some(status)
     }
 
     /// The scrobbles next to the one shown: first those that play, then those that are paused,
@@ -434,7 +453,7 @@ pub(super) mod tests {
         tracker.handle(event(mpv("1"), 51, PlayerPoll::Unreachable));
         assert_eq!(inserts(&tracker)[0].scrobble_duration, Some(50.0));
         assert_eq!(tracker.sources.len(), 1);
-        assert_eq!(tracker.shown().unwrap().message, "VLC is disabled");
+        assert_eq!(tracker.shown().unwrap().message, NOTHING_PLAYING);
 
         // a window that closes before its first answer leaves no trace
         tracker.handle(event(mpv("2"), 52, PlayerPoll::Unreachable));
@@ -557,8 +576,7 @@ pub(super) mod tests {
             tracker.handle(window(1, second, PlayerPoll::NothingPlaying));
         }
         assert!(inserts(&tracker).is_empty());
-        let message = &tracker.shown().unwrap().message;
-        assert_eq!(message, "Nothing is playing in VLC");
+        assert_eq!(tracker.shown().unwrap().message, NOTHING_PLAYING);
     }
 
     #[test]
@@ -566,7 +584,7 @@ pub(super) mod tests {
         let mut screen = Screen::new();
         screen.after(mpv("1"), PlayerPoll::NothingPlaying);
         screen.0.handle(Event::VlcWindowConnected(1));
-        assert_eq!(screen.shown(), "Nothing is playing in mpv");
+        assert_eq!(screen.shown(), NOTHING_PLAYING);
         // silent from the start
         let shown = screen.after(SourceId::VlcWindow(1), PlayerPoll::TimedOut);
         assert_eq!(shown, "VLC is not responding");
@@ -645,13 +663,22 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn without_mpv_the_message_of_vlc_is_shown() {
+    fn without_mpv_the_message_of_vlc_is_shown_unless_nothing_is_open() {
         let mut screen = Screen::new();
         for (poll, message) in [
-            (PlayerPoll::Unreachable, "VLC is disabled"),
-            (PlayerPoll::NothingPlaying, "Nothing is playing in VLC"),
+            (PlayerPoll::Unreachable, NOTHING_PLAYING),
+            (PlayerPoll::NothingPlaying, NOTHING_PLAYING),
             (PlayerPoll::TimedOut, "VLC is not responding"),
-            (PlayerPoll::Unreachable, "VLC is disabled"),
+            (PlayerPoll::Loading, "VLC is loading a file"),
+            (
+                PlayerPoll::Unauthorized,
+                "Can't connect to VLC: incorrect password",
+            ),
+            (
+                PlayerPoll::Malformed("invalid".to_string()),
+                "Could not deserialize VLC status as video",
+            ),
+            (PlayerPoll::Unreachable, NOTHING_PLAYING),
         ] {
             assert_eq!(screen.after(SourceId::VlcWeb, poll), message);
         }
@@ -662,12 +689,39 @@ pub(super) mod tests {
         let mut screen = Screen::new();
         screen.after(mpv("1"), PlayerPoll::NothingPlaying);
         let shown = screen.after(SourceId::VlcWeb, PlayerPoll::Unreachable);
-        assert_eq!(shown, "Nothing is playing in mpv");
+        assert_eq!(shown, NOTHING_PLAYING);
         // also one that is just opening its first file
         let mut screen = Screen::new();
         screen.after(SourceId::VlcWeb, PlayerPoll::Unreachable);
         let shown = screen.after(mpv("1"), PlayerPoll::Loading);
         assert_eq!(shown, "mpv is loading a file");
+    }
+
+    #[test]
+    fn nothing_playing_is_the_same_for_every_player_and_goes_with_the_first_file() {
+        let mut screen = Screen::new();
+        screen.after(SourceId::VlcWeb, PlayerPoll::Unreachable);
+        assert_eq!(
+            screen.after(mpv("1"), PlayerPoll::NothingPlaying),
+            NOTHING_PLAYING
+        );
+        assert_eq!(
+            screen.after(mpv("2"), PlayerPoll::Unreachable),
+            NOTHING_PLAYING
+        );
+        assert_eq!(screen.after(mpv("1"), playing("a", 0)), "a");
+        let status = screen.0.shown().unwrap();
+        assert!(
+            status.message.starts_with("New Scrobble"),
+            "{}",
+            status.message
+        );
+        // the file ends: back to the general message, without a scrobble
+        assert_eq!(
+            screen.after(mpv("1"), PlayerPoll::NothingPlaying),
+            NOTHING_PLAYING
+        );
+        assert!(screen.0.shown().unwrap().current_scrobble.is_none());
     }
 
     #[test]

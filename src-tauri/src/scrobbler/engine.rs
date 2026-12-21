@@ -274,9 +274,11 @@ impl Engine {
             self.current_duration += SERVICE_FREQUENCY;
         }
         self.last_position = snapshot.position;
+        // Whole seconds only in the text: 0.7 * 90 is 62.99999999999999. The comparison below
+        // uses the exact values.
         self.set_status(
             &format!(
-                "Scrobble progress: {}s/{}s",
+                "Scrobble progress: {:.0}s/{:.0}s",
                 self.current_duration,
                 settings.percentage_required_to_scrobble * total_duration
             ),
@@ -302,7 +304,10 @@ impl Engine {
         self.last_position = snapshot.position;
         let required = settings.live_minutes_required_to_scrobble * 60.0;
         self.set_status(
-            &format!("Scrobble progress: {}s/{required}s", self.current_duration),
+            &format!(
+                "Scrobble progress: {:.0}s/{required:.0}s",
+                self.current_duration
+            ),
             effects,
         );
         let is_enough = self.current_duration >= required;
@@ -903,6 +908,13 @@ mod tests {
         run.play(FILE, 64.0, 51, 52);
         let paused_again = run.tick(poll(FILE, None, 52.0 / 64.0, PlaybackState::Paused));
         assert_eq!(updates(&paused_again), vec![(id, 52.0)]);
+    }
+
+    #[test]
+    fn progress_is_shown_in_whole_seconds() {
+        let mut run = Run::new();
+        let status = last_status(&run.play(FILE, 90.0, 0, 72));
+        assert_eq!(status.message, "Scrobble progress: 72s/63s");
     }
 
     #[test]

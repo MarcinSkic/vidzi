@@ -16,9 +16,11 @@ One process: a Tauri app with a tray icon, one window (hidden until asked for) a
 4. `db::open` — refuses an old database, runs migrations.
 5. `StatusState`, then `tray::create`.
 6. `scrobbler::service::start` — nothing polls if an earlier step failed.
-7. Removal of stale start-up error files, then the window (`"create": false` in `tauri.conf.json`, built by `create_main_window`). It comes last, so every command finds its state.
+7. Removal of stale start-up error files, the window-state plugin, then the window (`"create": false` in `tauri.conf.json`, built by `create_main_window`). It comes last, so every command finds its state.
 
 An error from `init` goes to `report_startup_failure` (log, stderr, `startup-error.txt`) and the app exits with code 1.
+
+**Window size and position.** `tauri-plugin-window-state` restores them when the window is built and writes `.window-state.json` (next to `settings.json`) at `RunEvent::Exit`, so after "Quit" and at a logoff, but not after a crash. An unreadable file counts as missing. It is registered in `init`, not in `run`: it writes at every exit, so after a refused start it would create the release directories the dev check protects. `StateFlags::VISIBLE` is left out, because it would show the window at every start.
 
 **Closing.** The window's X only hides it. "Quit" raises `ExitRequested`; `on_exit_requested` holds the exit, tells the scrobbler to stop and waits up to `EXIT_FLUSH_TIMEOUT` (3 s) for its last write (see the write queue below), then exits again. `ScrobblerHandle::stop` works only once, which lets that second request through. A Windows logoff gives only `RunEvent::Exit`, with no time to flush — the checkpoints below cover it, but writes still waiting in the queue are lost.
 
@@ -79,7 +81,7 @@ mpv has no pipe by default. The line `input-ipc-server=vidzi-mpv-main` in `mpv.c
 
 - **Changing the file:** for a moment `playlist` already points to the new item while `path` is still the old one. `time-pos` is missing then, and that gives `Loading` before an identity is made of the two. `key` is `path`, `item_id` the `id` of the current `playlist` entry.
 - **No `duration`** although `time-pos` is there: internet radio, or a file just being opened. `ItemMemory` (`mpv/item.rs`) believes it only for an item that never had a length, from the second poll in a row; otherwise `Loading`. The snapshot then has position 0, so the engine shows "Measuring the file length" and counts nothing.
-- **`file_name`** is `filename` for files and `media-title` for streams.
+- **`file_name`** is `filename` for files and `media-title` for streams. For a file without a title mpv gives its name as `media-title`, which counts as no title.
 - **yt-dlp data** (`user-data/mpv/ytdl/…`, up to 700 KB of JSON as text) is read once per stream item, when there is a snapshot: yt-dlp has finished by then. It gives the page address, `live`, and for a broadcast the name without the date that yt-dlp adds to the title. "No such property" is final; a timeout is retried up to 3 attempts and does not change the poll.
 
 ## Where a file comes from — `media_source.rs`
@@ -131,7 +133,7 @@ They report through one **unbounded** channel: an answer is a counted second, so
 
 **The life of a window:** its task ends with the first `Unreachable`, which also removes its engine. If the pipe of mpv is still listed, it is tried again after 10 s, but `vidzi-mpv-main` in the next round, because the next window may already have that name; a busy one every second. Refused access (e.g. mpv run as administrator) is logged once and not retried while the pipe exists.
 
-**`Tracker`** knows neither Tauri nor the clock. It has an `Engine` per source, the one `WriteQueue`, and the last status of each source. `shown` picks one by activity, then by the latest change of activity: playing > paused > a problem (wrong password, unreadable answer) > nothing loaded > closed. `TimedOut` and `Loading` keep the place of their source, so the window does not flip to another one and back; new files do not count as a new start either. `others` gives the remaining sources that play or are paused, in the same order.
+**`Tracker`** knows neither Tauri nor the clock. It has an `Engine` per source, the one `WriteQueue`, and the last status of each source. `shown` picks one by activity, then by the latest change of activity: playing > paused > a problem (wrong password, unreadable answer) > nothing loaded > closed. `TimedOut` and `Loading` keep the place of their source, so the window does not flip to another one and back; new files do not count as a new start either. When the source shown has nothing open (its last answer was "nothing loaded" or "closed"), no other source has either, and its per-player message is replaced by the general `NOTHING_PLAYING` ("Nothing is playing"). Problems keep their message. `others` gives the remaining sources that play or are paused, in the same order.
 
 **VLC both ways at once** (`Tracker::add_vlc_window`): a window with the script also has the HTTP interface, so it would count twice, and HTTP does not say which window it answers for. Therefore the HTTP polls do not count while any window is connected through the pipe. `VlcWindowConnected` comes with the connection itself, before the first line, and ends the `VlcWeb` source: a saved scrobble gets its watched time, unsaved progress is lost. After the last window disconnects, the next HTTP poll counts again. A VLC window without the script next to one with it is therefore not tracked, which gives a warning (below).
 
@@ -162,7 +164,7 @@ The CSV import does not use the queue: it is one transaction, and the user sees 
 
 ## Status, events and tray — `status.rs`, `tray.rs`
 
-`StatusState` (an `Arc<Mutex<LiveStatus>>`, the `Status` plus the start-up warnings) holds the message, the current scrobble, watched and total time, whether it is saved, `otherScrobbles` and `warnings`. It is saved (✓) only when the engine says so **and** its insert is not waiting in the write queue; a waiting watched time keeps the ✓ (`is_saved`, also for the other scrobbles). `otherScrobbles` are short entries for `Tracker::others`: player, name, playing or paused, times, saved. `warnings` are the unknown keys in `settings.json`, fixed at start-up, plus one about scrobbles waiting for the database and those about untracked windows, while they apply; `LiveStatus` keeps the fixed ones apart and rebuilds the list on every update. `StatusState::apply` runs every loop round, but only a status that differs from the last one is emitted and refreshes the tooltip, after the lock is released.
+`StatusState` (an `Arc<Mutex<LiveStatus>>`, the `Status` plus the start-up warnings) holds the message, the current scrobble, watched and total time, whether it is saved, `otherScrobbles`, `warnings` and `percentageRequiredToScrobble` (from the settings, constant). It is saved (✓) only when the engine says so **and** its insert is not waiting in the write queue; a waiting watched time keeps the ✓ (`is_saved`, also for the other scrobbles). `otherScrobbles` are short entries for `Tracker::others`: player, name, playing or paused, times, saved. `warnings` are the unknown keys in `settings.json`, fixed at start-up, plus one about scrobbles waiting for the database and those about untracked windows, while they apply; `LiveStatus` keeps the fixed ones apart and rebuilds the list on every update. `StatusState::apply` runs every loop round, but only a status that differs from the last one is emitted and refreshes the tooltip, after the lock is released.
 
 **Untracked windows:** every 30 s `processes::check` runs `tasklist` once and counts `vlc.exe` and `mpv.exe`; `scrobbler/untracked.rs` compares that with what `Tracker` follows. Tracked VLC windows are those connected through the pipe, or one if HTTP answers.
 
@@ -176,7 +178,7 @@ The exception for the script is there because a helper process counts as a windo
 | `status-changed` | the whole `Status` | when it has changed |
 | `scrobbles-changed` | none | after an insert, a watched-time update or a CSV import that added rows |
 
-The tray has a "Show window" / "Quit" menu and a tooltip: product name (with `(+N more)` when there are other scrobbles) and message, progress with ✓ once saved, title or file name. Windows allows 127 UTF-16 units, so `tooltip_text` cuts the end. The tray lives on the main thread: `refresh_tooltip` queues the work with `run_on_main_thread` instead of waiting, and reads the status there, so the newest one wins.
+The tray has a "Show window" / "Quit" menu (right button only), shows the window on a left double click, and has a tooltip: the product name; the message, with ✓ once the current scrobble is saved; its title or file name; `+N more` when there are other scrobbles. Windows allows 127 UTF-16 units, so `tooltip_text` cuts the title, never the other lines. The window's `StatusCard` hides the progress message while the bar with the threshold shows the same (`pages/main/statusMessages.ts` matches the texts). The tray lives on the main thread: `refresh_tooltip` queues the work with `run_on_main_thread` instead of waiting, and reads the status there, so the newest one wins.
 
 ## Commands — `commands.rs`
 
@@ -186,10 +188,11 @@ The tray has a "Show window" / "Quit" menu and a tooltip: product name (with `(+
 | `get_scrobbles(filters, page?, sort?)` | `PageResult<ScrobbleModel>`, newest first by default |
 | `get_scrobbles_by_file(filters, page?, sort?)` | `PageResult<GroupedByFile>`, most played first by default |
 | `get_total_time(filters)` | `TotalTime` |
+| `check_file_name_regex(pattern)` | what is wrong with the pattern, `null` when it is valid |
 | `import_csv(path)` | number of scrobbles added |
 | `open_data_dir`, `open_log_dir` | nothing; open Explorer on the folder of the database in use / the logs |
 
-Commands are thin; logic belongs in `db/`. Database commands are `async` and go through `db::with_db`, because a plain `fn` command runs on the main thread. They all return `Result<T, AppError>`; `AppError` (`error.rs`) serializes to its message text.
+Commands are thin; logic belongs in `db/`. Database commands are `async` and go through `db::with_db`, because a plain `fn` command runs on the main thread. Those that can fail return `Result<T, AppError>`; `AppError` (`error.rs`) serializes to its message text.
 
 ## Persistence — `db/mod.rs`, `db/scrobbles.rs`, `time.rs`
 
@@ -220,7 +223,7 @@ The last four came with v2 of the schema and are NULL in all rows from before it
 ## Filters, paging and statistics — `db/filters.rs`, `db/paging.rs`
 
 - Every read starts from `build_where(&Filters)`, which gives a `WHERE` fragment and its parameters. **New statistics must do the same.** Filters: `fileNameRegex`, `fromDate`, `toDate` (inclusive instants), `excludeImported`.
-- The regex is the SQL function `regexp` registered by `register_functions`, on the Rust `regex` crate: unanchored, case-sensitive, no lookaround or backreferences. `build_where` compiles it first, so a bad pattern is a clear `AppError::Regex`.
+- The regex is the SQL function `regexp` registered by `register_functions`, on the Rust `regex` crate: unanchored, case-sensitive, no lookaround or backreferences. `build_where` compiles it first, so a bad pattern is a clear `AppError::Regex`. `file_name_regex_error` (the command `check_file_name_regex`) uses the same function, so the message under the field always agrees with the queries.
 - **"Imported" means** no `played_at`, or no (or zero) `scrobble_duration` — how CSV rows look. It is inferred, not stored, so a live scrobble recorded with `saveDate` off also counts as imported, and so does every fresh one until its first watched-time update (at most about 20 s of playback). Rows without `played_at` never match a date filter.
 - Watched time in aggregates is `COALESCE(scrobble_duration, video_duration, 0)`.
 - `PageRequest` (100 rows by default, at most 1000) becomes `LIMIT`/`OFFSET`, and `PageResult` adds the `total` for the page count. Sort columns are enums (`HistoryColumn`, `FilesColumn`) mapped to fixed SQL. NULLs go last in both directions, and a unique tie-breaker keeps pages stable.
@@ -241,7 +244,9 @@ Header `FileName,Count,Title,VideoDuration,Date,Location`; only `FileName` is re
 `MainPage` starts two Pinia stores; components read them, and everything from Rust passes through `src/services/tauri.ts`, which parses it with the Zod schemas in `src/types/`.
 
 - **`stores/status`** subscribes to `status-changed` first and only then calls `get_status`, so no change is lost in between.
-- **`stores/stats`** holds one `query` (filters, pages, sorting) and the data loaded with it. `load` commits both together and only on success, so a bad regex leaves the old rows and the old query in place. Requests are numbered; only the latest may change the state.
+- **`stores/stats`** holds one `query` (filters, pages, sorting) and the data loaded with it. `load` commits both together and only on success, so a failure leaves the old rows and the old query in place. Requests are numbered; only the latest may change the state. It supersedes the one still in flight, so it starts from that one's query and also reloads its parts; otherwise sorting while new filters load would lose them. A page clicked at such a moment becomes the first one, because its number belongs to the old list.
+- **Filters apply by themselves** (`pages/main/useFiltersForm.ts`): the regex 400 ms after typing stops or on Enter, the rest at once. `applyFilters` first asks `check_file_name_regex`; an invalid regex only sets `fileNameRegexError`, shown under the field, and nothing is loaded. Checks are numbered like loads. Unchanged filters load nothing, so the page stays, unless the last load failed.
+- **`stores/theme`** holds the choice System / Light / Dark (`localStorage`). `main.ts` creates it before mounting, so the `.dark` class is there before anything is drawn. `setWindowTheme` colours the title bar; on Windows, Tauri passes the theme on to WebView2, so `prefers-color-scheme` is the theme of Windows only while the choice is System.
 - **`composables/useLiveRefresh`** refetches after `scrobbles-changed`, at most every 5 s and only while the window is visible; changes while it is hidden give one refetch when it is shown.
 - Filter days are local: `lib/filters.ts` turns them into the UTC start and end of the day.
 - `DataTable` (TanStack) does no paging or sorting itself: it emits the new state and the store asks the backend. Column ids equal the backend's sort column names.
@@ -251,7 +256,5 @@ Header `FileName,Count,Title,VideoDuration,Date,Location`; only `FileName` is re
 Ordinary debt with a known direction. Don't cite it as precedent. UI wishes and bigger plans are in GitHub issues ([issues.md](issues.md)).
 
 - Tracks of an audio CD are told apart, but all stored with the drive as `file_name` (`H:\`). Their `location` does not help: VLC gives every track the same address (`cdda:///H:\`), so only the title tells the rows apart. Planned: editing scrobbles.
-- The progress message prints raw floats (`62.9999999999`), in the window and in the tooltip.
-- The window opens at 800×600 with no minimum size, and a long title makes the table scroll sideways (the title column is not truncated).
 - A start-up failure shows no dialog, only `startup-error.txt` and the log.
 - There is no updater.

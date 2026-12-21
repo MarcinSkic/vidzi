@@ -37,6 +37,7 @@ describe('statusSchema', () => {
       currentScrobbleSaved: true,
       otherScrobbles: [otherScrobble],
       warnings: ['Unknown key in settings.json: foo'],
+      percentageRequiredToScrobble: 0.7,
     }
     expect(statusSchema.parse(status)).toEqual(status)
   })
@@ -50,6 +51,7 @@ describe('statusSchema', () => {
       currentScrobbleSaved: false,
       otherScrobbles: [],
       warnings: [],
+      percentageRequiredToScrobble: 0.7,
     }
     expect(statusSchema.safeParse(idle).success).toBe(true)
 
@@ -76,6 +78,7 @@ describe('statusSchema', () => {
       currentScrobbleSaved: false,
       otherScrobbles: [],
       warnings: [],
+      percentageRequiredToScrobble: 0.7,
     }).success).toBe(false)
   })
 
@@ -114,6 +117,7 @@ describe('statusSchema', () => {
         },
       ],
       warnings: [],
+      percentageRequiredToScrobble: 0.7,
     }
     expect(statusSchema.safeParse(status).success).toBe(isValid)
   })

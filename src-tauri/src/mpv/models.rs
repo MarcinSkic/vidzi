@@ -66,12 +66,14 @@ pub fn parse_properties(properties: &Properties) -> PlayerPoll {
         Some(length) => (time / length).clamp(0.0, 1.0),
         None => 0.0,
     };
-    let title = text(properties, "media-title");
-    let file_name = if is_stream(&path) {
+    let media_title = text(properties, "media-title");
+    let (file_name, title) = if is_stream(&path) {
         // The end of the address (`watch?v=…`) is not a name anyone would recognise.
-        title.clone().unwrap_or(filename)
+        (media_title.clone().unwrap_or(filename), media_title)
     } else {
-        filename
+        // For a file without a title mpv gives its name as `media-title`.
+        let title = media_title.filter(|title| *title != filename);
+        (filename, title)
     };
     PlayerPoll::Snapshot(PlayerSnapshot {
         item_id: current_item_id(properties),
@@ -248,6 +250,20 @@ pub(super) mod tests {
             repeat: false,
         };
         assert_eq!(snapshot(&local_file()), expected);
+    }
+
+    #[test]
+    fn file_name_as_the_title_of_a_file_is_no_title() {
+        let untitled = snapshot(&with(local_file(), &[("media-title", json!("a.mkv"))]));
+        assert_eq!(untitled.file_name, "a.mkv");
+        assert_eq!(untitled.title, None);
+    }
+
+    #[test]
+    fn stream_keeps_a_title_equal_to_the_file_name() {
+        let stream = snapshot(&stream("watch?v=1"));
+        assert_eq!(stream.file_name, "watch?v=1");
+        assert_eq!(stream.title.as_deref(), Some("watch?v=1"));
     }
 
     #[test]

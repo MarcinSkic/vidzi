@@ -26,11 +26,11 @@ ordering. Never format by hand, and never file a review finding the linter would
 |---|---|
 | `src/types/` | **Zod schemas of the Rust contract** — status, scrobble, grouped-by-file, total time, filters |
 | `src/services/tauri.ts` | **the only module calling `invoke` / `listen`** from `@tauri-apps/api` |
-| `src/stores/` | Pinia stores — `status` (event-driven), `stats` (filters + data) |
-| `src/lib/` | pure utilities reused across the app — `cn()`, time formatting, filter → UTC, TanStack sorting → `sort` |
+| `src/stores/` | Pinia stores — `status` (event-driven), `stats` (filters + data), `theme` (System / Light / Dark) |
+| `src/lib/` | pure utilities reused across the app — `cn()`, time formatting, filter → UTC, TanStack sorting → `sort`, `localStorage` (`storage.ts`) |
 | `src/composables/` | reactive logic reused by stores/components — `useLiveRefresh` (refetch on `scrobbles-changed` while visible) |
 | `src/components/ui/` | shadcn-vue primitives — **generated** |
-| `src/pages/main/` | the main window: `MainPage`, `StatusCard`, `FiltersForm` + `DateField`, `TotalTime`, `CsvImportButton`, generic `DataTable` + `SortableHeader`, `columns.ts` (History / Files column definitions) |
+| `src/pages/main/` | the main window: `MainPage`, `StatusCard` (+ `statusMessages.ts`, which messages to show), `FiltersForm` + `DateField`, `TotalTime`, `CsvImportButton`, `ThemeSwitch`, generic `DataTable` + `SortableHeader`, `columns.ts` (History / Files column definitions and widths), `useFiltersForm.ts` (when the filters apply), `importFolder.ts` (the last CSV folder) |
 
 There is one window, so there are no feature slices yet. When a second window or a stats area
 appears, give it its own folder under `src/pages/`; code used by several pages is promoted to
@@ -91,6 +91,11 @@ appears, give it its own folder under `src/pages/`; code used by several pages i
   the CLI (style `default`) still generates the deprecated package while installing `@lucide/vue`.
   `pnpm lint:fix` also formats `src/components/ui/` — that is expected, not a hand modification.
 - Use an existing primitive before hand-rolling one.
+- Both themes have to be readable. Colours come from the variables in `src/assets/tailwind.css`;
+  `text-destructive` has its own (`--destructive-text`), because in dark the colour of filled parts is
+  too dark for text.
+- Small choices made in the window (theme, last CSV folder) go to `localStorage` through
+  `src/lib/storage.ts`, never to `settings.json`, which belongs to the user (D8).
 
 ### ScrollArea
 
@@ -106,9 +111,11 @@ appears, give it its own folder under `src/pages/`; code used by several pages i
 
 ## Error handling and feedback
 
-- A **user-initiated** action that can fail (CSV import, refreshing stats with a bad regex filter)
+- A **user-initiated** action that can fail (CSV import, loading stats)
   surfaces the failure with `toast.error(...)` (`vue-sonner` via shadcn-vue's Sonner). A silent `catch`, or one that only
   logs, is not acceptable for user-initiated work.
+- Invalid input in a field is shown under that field (`aria-invalid`, `aria-describedby`), without a
+  toast — the regex filter is checked while the user is still typing.
 - Background failures (an event payload failing to parse) may only log — a toast every second
   would be noise.
 
@@ -116,7 +123,7 @@ appears, give it its own folder under `src/pages/`; code used by several pages i
 
 | Extract to | When |
 |---|---|
-| a co-located `*.ts` next to the component | pure helpers for that one component |
+| a co-located `*.ts` next to the component | helpers or reactive logic for that one component |
 | `src/lib/` | pure utilities reused across components (formatting, `cn`) |
 | `src/composables/` | reactive logic reused across components |
 | `src/services/tauri.ts` | anything talking to Rust |

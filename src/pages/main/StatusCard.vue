@@ -6,6 +6,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Progress } from '@/components/ui/progress'
 import { formatDuration } from '@/lib/time'
 import { useStatusStore } from '@/stores/status'
+import { isMessageShown, isNothingScrobbledShown } from './statusMessages'
 
 const PLAYER_NAMES = { vlc: 'VLC', mpv: 'mpv' }
 
@@ -29,6 +30,18 @@ const progressPercent = computed(() => {
   return Math.min(100, (watched / total) * 100)
 })
 
+/** Where on the bar the file starts to count, 0–100. */
+const thresholdPercent = computed(() => (status.value?.percentageRequiredToScrobble ?? 0) * 100)
+// One decimal at most: 0.57 * 100 is 56.99999999999999.
+const thresholdText = computed(() => `Counts as a scrobble at ${Math.round(thresholdPercent.value * 10) / 10}%`)
+
+const message = computed(() => status.value?.message
+  ?? (statusStore.isLoading ? 'Loading status…' : 'Status unavailable'))
+const isTitleShown = computed(() => isMessageShown(
+  message.value,
+  currentName.value !== null && progressPercent.value !== null,
+))
+
 const otherScrobbles = computed(() => status.value?.otherScrobbles ?? [])
 
 function progressText(watched: number | null, total: number | null): string {
@@ -38,12 +51,13 @@ function progressText(watched: number | null, total: number | null): string {
 
 <template>
   <Card>
-    <CardHeader class="pb-2">
+    <CardHeader v-if="isTitleShown" class="pb-2">
       <CardTitle class="text-base">
-        {{ status?.message ?? (statusStore.isLoading ? 'Loading status…' : 'Status unavailable') }}
+        {{ message }}
       </CardTitle>
     </CardHeader>
-    <CardContent class="flex flex-col gap-3">
+    <!-- Without the header the content needs the top padding of the card. -->
+    <CardContent class="flex flex-col gap-3" :class="{ 'pt-6': !isTitleShown }">
       <p v-if="statusStore.loadError" class="text-sm text-destructive">
         {{ statusStore.loadError }}
       </p>
@@ -52,13 +66,29 @@ function progressText(watched: number | null, total: number | null): string {
         <p class="truncate font-medium" :title="currentName">
           {{ currentName }}
         </p>
-        <Progress v-if="progressPercent !== null" :model-value="progressPercent" class="h-2" />
+        <div v-if="progressPercent !== null" class="relative">
+          <Progress :model-value="progressPercent" class="h-2" />
+          <!-- The line has the colour of the filled part; the gaps beside it separate the two. Both
+               elements are centred on the threshold; `clamp` by half their width keeps them on the bar. -->
+          <div
+            class="absolute -inset-y-1 box-content w-0.5 -translate-x-1/2 border-x-2 border-background bg-primary"
+            :style="{ left: `clamp(3px, ${thresholdPercent}%, 100% - 3px)` }"
+          />
+          <!-- Wider than the line, so it is easy to hover. -->
+          <div
+            class="absolute -inset-y-1 w-4 -translate-x-1/2"
+            :style="{ left: `clamp(8px, ${thresholdPercent}%, 100% - 8px)` }"
+            role="img"
+            :aria-label="thresholdText"
+            :title="thresholdText"
+          />
+        </div>
         <p class="flex items-center gap-1 text-sm tabular-nums text-muted-foreground">
           {{ progressText(status.scrobbleDuration, status.totalDuration) }}
           <CircleCheck v-if="status.currentScrobbleSaved" class="size-4 text-green-600" aria-label="Saved" />
         </p>
       </div>
-      <p v-else-if="status" class="text-sm text-muted-foreground">
+      <p v-else-if="status && isNothingScrobbledShown(status.message)" class="text-sm text-muted-foreground">
         Nothing is being scrobbled.
       </p>
 

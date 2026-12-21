@@ -15,8 +15,10 @@
         "label": "main",
         "create": false,
         "title": "Vidzi",
-        "width": 800,
-        "height": 600,
+        "width": 1200,
+        "height": 750,
+        "minWidth": 800,
+        "minHeight": 600,
         "visible": false
       }
     ],

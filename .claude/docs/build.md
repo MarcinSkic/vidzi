@@ -45,8 +45,8 @@ Configured in `bundle` of `src-tauri/tauri.conf.json`: NSIS only, `installMode: 
 
 | What | Where |
 |---|---|
-| `settings.json` | `%APPDATA%\me.skic.vidzi\` |
-| `tracker.db` (unless `dbPath` points elsewhere), WebView2 cache | `%LOCALAPPDATA%\me.skic.vidzi\` |
+| `settings.json`, `.window-state.json` (size and position of the window) | `%APPDATA%\me.skic.vidzi\` |
+| `tracker.db` (unless `dbPath` points elsewhere), WebView2 data (cache, theme, last CSV folder) | `%LOCALAPPDATA%\me.skic.vidzi\` |
 | Logs, `startup-error.txt` | `%LOCALAPPDATA%\me.skic.vidzi\logs\` |
 
 ### Autostart

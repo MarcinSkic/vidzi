@@ -36,6 +36,9 @@ pub struct Status {
     /// runs), scrobbles waiting for the database (while they wait) and player windows that are not
     /// tracked.
     pub warnings: Vec<String>,
+    /// From the settings, so the same for as long as the app runs: which share of a file has to
+    /// be played. Does not apply to a live broadcast.
+    pub percentage_required_to_scrobble: f64,
 }
 
 /// A scrobble next to the main one, with only as much as a line in a list needs.
@@ -55,7 +58,7 @@ pub struct OtherScrobble {
 
 impl Status {
     /// The status from start-up until the first poll.
-    pub fn initial(warnings: Vec<String>) -> Self {
+    pub fn initial(warnings: Vec<String>, percentage_required_to_scrobble: f64) -> Self {
         Self {
             message: "Scrobbler is initializing".to_string(),
             current_scrobble: None,
@@ -64,6 +67,7 @@ impl Status {
             current_scrobble_saved: false,
             other_scrobbles: Vec::new(),
             warnings,
+            percentage_required_to_scrobble,
         }
     }
 }
@@ -78,9 +82,9 @@ struct LiveStatus {
 }
 
 impl LiveStatus {
-    fn new(startup_warnings: Vec<String>) -> Self {
+    fn new(startup_warnings: Vec<String>, percentage_required_to_scrobble: f64) -> Self {
         Self {
-            status: Status::initial(startup_warnings.clone()),
+            status: Status::initial(startup_warnings.clone(), percentage_required_to_scrobble),
             startup_warnings,
         }
     }
@@ -169,9 +173,12 @@ pub struct StatusState {
 }
 
 impl StatusState {
-    pub fn new(warnings: Vec<String>) -> Self {
+    pub fn new(warnings: Vec<String>, percentage_required_to_scrobble: f64) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(LiveStatus::new(warnings))),
+            inner: Arc::new(Mutex::new(LiveStatus::new(
+                warnings,
+                percentage_required_to_scrobble,
+            ))),
         }
     }
 
@@ -230,16 +237,16 @@ mod tests {
 
     #[test]
     fn starts_initializing_with_the_settings_warnings() {
-        let status = Status::initial(vec!["unknown key \"vlcPrt\"".to_string()]);
+        let status = Status::initial(vec!["unknown key \"vlcPrt\"".to_string()], 0.7);
         assert_eq!(status.message, "Scrobbler is initializing");
         assert_eq!(status.scrobble_duration, None);
         assert_eq!(status.warnings, vec!["unknown key \"vlcPrt\"".to_string()]);
     }
 
     #[test]
-    fn engine_updates_keep_the_warnings() {
+    fn engine_updates_keep_the_warnings_and_the_threshold() {
         let warnings = vec!["first warning".to_string(), "second warning".to_string()];
-        let mut live = LiveStatus::new(warnings.clone());
+        let mut live = LiveStatus::new(warnings.clone(), 0.5);
         live.apply(
             Some(&update("VLC is paused")),
             Vec::new(),
@@ -252,6 +259,7 @@ mod tests {
         assert_eq!(status.total_duration, Some(90.0));
         assert!(status.current_scrobble_saved);
         assert_eq!(status.warnings, warnings);
+        assert_eq!(status.percentage_required_to_scrobble, 0.5);
     }
 
     #[test]
@@ -260,7 +268,7 @@ mod tests {
         let scrobble = Scrobble::new("a.mkv".to_string(), None, false, Some(90.0), None);
         let mut playing = update("Scrobble progress");
         playing.current_scrobble = Some(ScrobbleModel::from(scrobble.clone()));
-        let mut live = LiveStatus::new(vec!["from settings".to_string()]);
+        let mut live = LiveStatus::new(vec!["from settings".to_string()], 0.7);
         let mut queue = WriteQueue::new();
 
         // The insert waits: the engine says saved, but there is no row yet.
@@ -296,7 +304,7 @@ mod tests {
     #[test]
     fn warnings_about_players_come_and_go() {
         let queue = WriteQueue::new();
-        let mut live = LiveStatus::new(vec!["from settings".to_string()]);
+        let mut live = LiveStatus::new(vec!["from settings".to_string()], 0.7);
         let skipped = || vec!["1 VLC window is not tracked.".to_string()];
         // also before the first poll, when there is no update yet
         assert!(live.apply(None, Vec::new(), &queue, skipped()));
@@ -331,7 +339,7 @@ mod tests {
         let untitled = Scrobble::new("b.mkv".to_string(), None, false, Some(90.0), None);
         let others = || vec![other(titled.clone(), true), other(untitled.clone(), false)];
         let main = update("VLC is paused");
-        let mut live = LiveStatus::new(Vec::new());
+        let mut live = LiveStatus::new(Vec::new(), 0.7);
         let mut queue = WriteQueue::new();
 
         // the insert of the first one waits, the other one has its row
@@ -361,7 +369,7 @@ mod tests {
     #[test]
     fn unchanged_status_is_not_reported() {
         let queue = WriteQueue::new();
-        let mut live = LiveStatus::new(Vec::new());
+        let mut live = LiveStatus::new(Vec::new(), 0.7);
         assert!(!live.apply(None, Vec::new(), &queue, Vec::new()));
         assert!(live.apply(
             Some(&update("VLC is paused")),
@@ -394,7 +402,7 @@ mod tests {
 
     #[test]
     fn serializes_in_camel_case() {
-        let json = serde_json::to_value(Status::initial(Vec::new())).unwrap();
+        let json = serde_json::to_value(Status::initial(Vec::new(), 0.7)).unwrap();
         assert_eq!(
             json,
             serde_json::json!({
@@ -404,7 +412,8 @@ mod tests {
                 "totalDuration": null,
                 "currentScrobbleSaved": false,
                 "otherScrobbles": [],
-                "warnings": []
+                "warnings": [],
+                "percentageRequiredToScrobble": 0.7
             })
         );
         let other = OtherScrobble {

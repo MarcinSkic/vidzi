@@ -47,10 +47,16 @@ const pageCount = computed(() => Math.max(1, table.getPageCount()))
 <template>
   <div class="flex flex-col gap-2">
     <div class="rounded-md border">
-      <Table>
+      <!-- Fixed layout: long names are cut instead of making the table wider than the window. -->
+      <Table class="table-fixed">
         <TableHeader>
           <TableRow v-for="headerGroup in table.getHeaderGroups()" :key="headerGroup.id">
-            <TableHead v-for="header in headerGroup.headers" :key="header.id">
+            <TableHead
+              v-for="header in headerGroup.headers"
+              :key="header.id"
+              class="px-3"
+              :class="header.column.columnDef.meta?.widthClass"
+            >
               <FlexRender
                 v-if="!header.isPlaceholder"
                 :render="header.column.columnDef.header"
@@ -62,7 +68,7 @@ const pageCount = computed(() => Math.max(1, table.getPageCount()))
         <TableBody>
           <template v-if="table.getRowModel().rows.length > 0">
             <TableRow v-for="row in table.getRowModel().rows" :key="row.id">
-              <TableCell v-for="cell in row.getVisibleCells()" :key="cell.id">
+              <TableCell v-for="cell in row.getVisibleCells()" :key="cell.id" class="px-3">
                 <FlexRender :render="cell.column.columnDef.cell" :props="cell.getContext()" />
               </TableCell>
             </TableRow>

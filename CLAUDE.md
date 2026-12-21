@@ -31,7 +31,7 @@ vidzi/
 ├── src/                             ← Vue 3 frontend (main.ts, App.vue)
 │   ├── types/                       ← Zod schemas of the Rust contract
 │   ├── services/tauri.ts            ← the only place calling invoke/listen
-│   ├── stores/                      ← Pinia: status (events), stats (filters + data)
+│   ├── stores/                      ← Pinia: status (events), stats (filters + data), theme (System / Light / Dark)
 │   ├── composables/                 ← useLiveRefresh
 │   ├── lib/                         ← pure helpers: cn, time, filters, sorting, errors
 │   ├── components/ui/               ← shadcn-vue (generated)
@@ -58,7 +58,7 @@ vidzi/
 
 ## Tech Stack
 
-- Rust (stable, `x86_64-pc-windows-msvc`), Tauri 2 (with its tray icon) and the single-instance, log and dialog plugins; `serde`, `rusqlite` (bundled SQLite) + `rusqlite_migration` (a version pair — bump together), `reqwest`, `tokio`, `chrono`, `thiserror`
+- Rust (stable, `x86_64-pc-windows-msvc`), Tauri 2 (with its tray icon) and the single-instance, log, dialog and window-state plugins; `serde`, `rusqlite` (bundled SQLite) + `rusqlite_migration` (a version pair — bump together), `reqwest`, `tokio`, `chrono`, `thiserror`
 - Vue 3 + TypeScript + Vite, Tailwind + shadcn-vue, TanStack Table, Pinia, Zod, ESLint `@antfu/eslint-config`, Vitest; package manager **pnpm**
 - Tauri is pinned to one minor on both sides — `tauri = "~2.x"` in `Cargo.toml`, `@tauri-apps/api` / `@tauri-apps/cli` `~2.x.0` in `package.json` — and always bumped together (the Tauri CLI refuses a major.minor mismatch). The same goes for the log and dialog plugins and their npm packages
 - Version source of truth: `src-tauri/Cargo.toml` (D10); identifier `me.skic.vidzi`, `productName` `Vidzi`, exe `vidzi.exe` (D11)
@@ -88,13 +88,13 @@ The first Rust build takes minutes; later builds are incremental. Installer deta
 
 ## Runtime
 
-- **Files** (`<id>` = `me.skic.vidzi`, dev `me.skic.vidzi.dev`): settings `%APPDATA%\<id>\settings.json`, database `%LOCALAPPDATA%\<id>\tracker.db` (unless `dbPath` points elsewhere), logs `%LOCALAPPDATA%\<id>\logs\vidzi.log`. A failed start also writes `startup-error.txt` to the logs directory (or `%TEMP%\vidzi-startup-error.txt` before the directories are known).
+- **Files** (`<id>` = `me.skic.vidzi`, dev `me.skic.vidzi.dev`): settings `%APPDATA%\<id>\settings.json`, window size and position `%APPDATA%\<id>\.window-state.json` (written at exit), database `%LOCALAPPDATA%\<id>\tracker.db` (unless `dbPath` points elsewhere), logs `%LOCALAPPDATA%\<id>\logs\vidzi.log`. A failed start also writes `startup-error.txt` to the logs directory (or `%TEMP%\vidzi-startup-error.txt` before the directories are known).
 - **`settings.json`** is created with defaults when missing and **read once at startup** — changes need a restart. Keys (camelCase): `dbPath` (optional, null), `percentageRequiredToScrobble` (0.7, range (0, 1]), `liveMinutesRequiredToScrobble` (10, above 0; live broadcasts), `vlcPassword` ("password"), `saveDate` (true), `vlcPort` (number, 9080), `logLevel` (`off`/`error`/`warn`/`info`/`debug`/`trace`, default `warn`).
 - **Autostart** is chosen on the last page of the installer (`src-tauri/windows/installer-hooks.nsh`), which writes or deletes `Vidzi` in `HKCU\…\CurrentVersion\Run`. The app itself never touches it.
 - **VLC** must run with its HTTP interface enabled (Preferences → All → Interface → Main interfaces → Web, with a Lua HTTP password) on `vlcPort`. That covers one window; several need the script `vlc/vidzi.lua` ([vlc/README.md](vlc/README.md)).
 - **mpv** needs the line `input-ipc-server=vidzi-mpv-main` in `mpv.conf`, which covers the first window; several need the script `mpv/vidzi-ipc.lua` ([mpv/README.md](mpv/README.md)).
 - Neither the app nor the installer copies the scripts. The app warns when mpv is not tracked at all and when some windows of a player are skipped.
-- One instance at a time: a second launch shows the window of the first. Closing the window hides it to the tray; "Quit" in the tray menu ends the app.
+- One instance at a time: a second launch shows the window of the first. Closing the window hides it to the tray; a double click on the tray icon shows it, the menu is under the right button, "Quit" in it ends the app. The theme (System / Light / Dark) is chosen in the window and kept in its `localStorage`, not in `settings.json`.
 
 ## Key Conventions
 

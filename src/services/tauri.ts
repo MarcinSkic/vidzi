@@ -34,6 +34,11 @@ export async function getTotalTime(filters: Filters): Promise<TotalTime> {
   return totalTimeSchema.parse(await invoke<unknown>('get_total_time', { filters }))
 }
 
+/** What is wrong with a file name regex; `null` when it is valid. */
+export async function checkFileNameRegex(pattern: string): Promise<string | null> {
+  return z.string().nullable().parse(await invoke<unknown>('check_file_name_regex', { pattern }))
+}
+
 /** Imports a CSV file; resolves with the number of scrobbles added (all or nothing). */
 export async function importCsv(path: string): Promise<number> {
   return z.number().int().nonnegative().parse(await invoke<unknown>('import_csv', { path }))
@@ -47,12 +52,16 @@ export async function openLogDir(): Promise<void> {
   await invoke('open_log_dir')
 }
 
-/** The native "open file" dialog for a CSV file; `null` when the user cancels. */
-export async function pickCsvFile(): Promise<string | null> {
+/**
+ * The native "open file" dialog for a CSV file; `null` when the user cancels. A `folder` that no
+ * longer exists is not an error: the dialog opens somewhere else.
+ */
+export async function pickCsvFile(folder: string | null): Promise<string | null> {
   return open({
     title: 'Import scrobbles from CSV',
     multiple: false,
     directory: false,
+    defaultPath: folder ?? undefined,
     filters: [
       {
         name: 'CSV',
@@ -95,6 +104,14 @@ export function onWindowFocused(handler: () => void): Promise<UnlistenFn> {
     if (isFocused)
       handler()
   })
+}
+
+/**
+ * The colour of the title bar; `null` follows Windows. On Windows, Tauri also passes the theme on to
+ * WebView2, so `prefers-color-scheme` in the page changes with it.
+ */
+export async function setWindowTheme(theme: 'light' | 'dark' | null): Promise<void> {
+  await getCurrentWindow().setTheme(theme)
 }
 
 /** Writes to the app's log file (and the dev console). Never throws. */
