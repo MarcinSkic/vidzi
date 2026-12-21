@@ -1,5 +1,38 @@
 <div align="right">
 
+## v1.2.0 (2026-12-21)
+
+</div>
+
+## Several player windows
+
+- Vidzi tracks several VLC and mpv windows at once. One window of each player still works without scripts; more windows need `vidzi.lua` for VLC or `vidzi-ipc.lua` for mpv ([VLC](https://github.com/MarcinSkic/vidzi/blob/main/vlc/README.md), [mpv](https://github.com/MarcinSkic/vidzi/blob/main/mpv/README.md))
+- The window lists what else is open next to the current scrobble, and the tray shows how many more there are
+- Vidzi warns when some windows of a player are not tracked
+
+## Window
+
+- Dark mode: choose System, Light or Dark in the window header
+- The window is larger and remembers its size and position
+- Filters apply by themselves as you type; an invalid regex is shown under the field
+- Long titles no longer widen the tables; hover to see the full name
+- The progress bar marks the point at which a play counts as a scrobble
+- CSV import opens the folder you used last
+
+## Tray
+
+- Double-click the tray icon to open the window; the menu is under the right button
+- The tooltip shows the app name, the progress in whole seconds (e.g. `72s/63s`), the title and the number of other open scrobbles
+- "Nothing is playing" when no player has anything open, instead of a message about one player
+
+## Fixes
+
+- Files played in mpv without a title no longer get their file name saved as the title. Older scrobbles stay as they are
+
+**Full Changelog**: https://github.com/MarcinSkic/vidzi/compare/v1.1.0...v1.2.0
+
+<div align="right">
+
 ## v1.1.0 (2026-12-19)
 
 </div>
