@@ -32,6 +32,14 @@ export function endOfLocalDayUtc(day: CalendarDay): string {
   return new Date(day.year, day.month - 1, day.day, 23, 59, 59, 999).toISOString()
 }
 
+/** Whether both select the same rows; a missing field is the same as an empty one. */
+export function areFiltersEqual(a: Filters, b: Filters): boolean {
+  return (a.fileNameRegex ?? null) === (b.fileNameRegex ?? null)
+    && (a.fromDate ?? null) === (b.fromDate ?? null)
+    && (a.toDate ?? null) === (b.toDate ?? null)
+    && (a.excludeImported ?? false) === (b.excludeImported ?? false)
+}
+
 export function toFilters(form: FilterForm): Filters {
   return {
     fileNameRegex: form.fileNameRegex.trim() === ''

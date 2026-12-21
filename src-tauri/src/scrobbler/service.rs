@@ -139,7 +139,7 @@ async fn run(
         save_if_due(app, &mut tracker.queue, &mut save).await;
         status.apply(
             app,
-            tracker.shown(),
+            tracker.shown().as_ref(),
             tracker.others(),
             &tracker.queue,
             tracker.warnings(),

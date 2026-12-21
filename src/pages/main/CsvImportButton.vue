@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button'
 import { errorMessage } from '@/lib/errors'
 import { importCsv, logError, pickCsvFile } from '@/services/tauri'
 import { useStatsStore } from '@/stores/stats'
+import { loadImportFolder, saveImportFolder } from './importFolder'
 
 const stats = useStatsStore()
 
@@ -14,9 +15,11 @@ const isImporting = ref(false)
 async function importFromFile(): Promise<void> {
   isImporting.value = true
   try {
-    const path = await pickCsvFile()
+    const path = await pickCsvFile(loadImportFolder())
     if (path === null)
       return
+    // Before the import, so that a file to be corrected is found again after a failure.
+    saveImportFolder(path)
 
     const count = await importCsv(path)
     toast.success(count === 1

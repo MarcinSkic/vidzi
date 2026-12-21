@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use tauri::{AppHandle, State};
 
-use crate::db::filters::Filters;
+use crate::db::filters::{self, Filters};
 use crate::db::paging::{PageRequest, PageResult};
 use crate::db::scrobbles::{
     self, DEFAULT_FILES_SORT, DEFAULT_HISTORY_SORT, FilesSort, GroupedByFile, HistorySort,
@@ -67,6 +67,13 @@ pub async fn get_scrobbles_by_file(
 #[tauri::command]
 pub async fn get_total_time(app: AppHandle, filters: Filters) -> Result<TotalTime, AppError> {
     with_db(&app, move |conn| scrobbles::total_time(conn, &filters)).await
+}
+
+/// What is wrong with a file name regex; `None` (`null` in the window) when it is valid.
+/// `async` only to stay off the main thread: some patterns take a while to compile.
+#[tauri::command]
+pub async fn check_file_name_regex(pattern: String) -> Option<String> {
+    filters::file_name_regex_error(&pattern)
 }
 
 /// Imports the CSV file at `path` (picked in the window with the dialog plugin) and returns the

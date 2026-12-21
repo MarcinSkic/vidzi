@@ -1,41 +1,33 @@
 <script setup lang="ts">
-import type { DateValue } from '@internationalized/date'
-import { ref } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { toFilters } from '@/lib/filters'
 import { useStatsStore } from '@/stores/stats'
 import DateField from './DateField.vue'
+import { useFiltersForm } from './useFiltersForm'
 
 const stats = useStatsStore()
 
-const fileNameRegex = ref('')
-const fromDay = ref<DateValue | undefined>()
-const toDay = ref<DateValue | undefined>()
-const excludeImported = ref(false)
+const {
+  fileNameRegex,
+  fromDay,
+  toDay,
+  excludeImported,
+  applyNow,
+  applyAfterTyping,
+  reset,
+} = useFiltersForm(filters => void stats.applyFilters(filters))
 
-function apply(): void {
-  void stats.applyFilters(toFilters({
-    fileNameRegex: fileNameRegex.value,
-    fromDay: fromDay.value,
-    toDay: toDay.value,
-    excludeImported: excludeImported.value,
-  }))
-}
-
-function reset(): void {
-  fileNameRegex.value = ''
-  fromDay.value = undefined
-  toDay.value = undefined
-  excludeImported.value = false
-  apply()
+function onRegexTyped(value: string | number): void {
+  fileNameRegex.value = String(value)
+  applyAfterTyping()
 }
 </script>
 
 <template>
-  <form class="flex flex-wrap items-end gap-4" @submit.prevent="apply">
+  <!-- `@update:model-value` comes after `v-model`, so the new value is set before it is applied. -->
+  <form class="flex flex-wrap items-start gap-4" @submit.prevent="applyNow">
     <div class="flex min-w-56 flex-1 flex-col gap-1.5">
       <Label for="file-name-regex">File name (regex)</Label>
       <Input
@@ -43,28 +35,34 @@ function reset(): void {
         :model-value="fileNameRegex"
         placeholder="e.g. (?i)one piece"
         spellcheck="false"
-        @update:model-value="value => fileNameRegex = String(value)"
+        :aria-invalid="stats.fileNameRegexError !== null"
+        :aria-describedby="stats.fileNameRegexError !== null ? 'file-name-regex-error' : undefined"
+        @update:model-value="onRegexTyped"
       />
+      <!-- Monospaced and with its line breaks: the message points at the place with a `^`. -->
+      <p
+        v-if="stats.fileNameRegexError !== null"
+        id="file-name-regex-error"
+        class="font-mono text-xs break-words whitespace-pre-wrap text-destructive"
+      >
+        {{ stats.fileNameRegexError }}
+      </p>
     </div>
     <div class="flex flex-col gap-1.5">
       <Label>From</Label>
-      <DateField v-model="fromDay" placeholder="Any day" :max-value="toDay" />
+      <DateField v-model="fromDay" placeholder="Any day" :max-value="toDay" @update:model-value="applyNow" />
     </div>
     <div class="flex flex-col gap-1.5">
       <Label>To</Label>
-      <DateField v-model="toDay" placeholder="Any day" :min-value="fromDay" />
+      <DateField v-model="toDay" placeholder="Any day" :min-value="fromDay" @update:model-value="applyNow" />
     </div>
-    <div class="flex h-10 items-center gap-2">
-      <Checkbox id="exclude-imported" v-model="excludeImported" />
+    <!-- `mt-5`: level with the fields, which have a label above. -->
+    <div class="mt-5 flex h-10 items-center gap-2">
+      <Checkbox id="exclude-imported" v-model="excludeImported" @update:model-value="applyNow" />
       <Label for="exclude-imported">Exclude imported</Label>
     </div>
-    <div class="flex gap-2">
-      <Button type="submit">
-        Apply
-      </Button>
-      <Button type="button" variant="outline" @click="reset">
-        Reset
-      </Button>
-    </div>
+    <Button type="button" variant="outline" class="mt-5" @click="reset">
+      Reset
+    </Button>
   </form>
 </template>

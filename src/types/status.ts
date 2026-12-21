@@ -24,5 +24,7 @@ export const statusSchema = z.object({
   // Playing ones first, then those paused last.
   otherScrobbles: z.array(otherScrobbleSchema),
   warnings: z.array(z.string()),
+  /** From the settings, as a fraction (0.7). Does not apply to a live stream. */
+  percentageRequiredToScrobble: z.number(),
 })
 export type Status = z.infer<typeof statusSchema>
