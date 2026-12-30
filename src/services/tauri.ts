@@ -6,6 +6,7 @@ import type { UnlistenFn } from '@tauri-apps/api/event'
 import type { FilesSort, Filters, HistorySort, PageRequest } from '@/types/query'
 import type { FilesPage, ScrobblesPage, TotalTime } from '@/types/scrobbles'
 import type { Status } from '@/types/status'
+import { getName } from '@tauri-apps/api/app'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
@@ -17,6 +18,12 @@ import { statusSchema } from '@/types/status'
 
 const STATUS_CHANGED_EVENT = 'status-changed'
 const SCROBBLES_CHANGED_EVENT = 'scrobbles-changed'
+const WINDOW_SHOWN_EVENT = 'window-shown'
+
+/** The product name: "Vidzi", or "Vidzi (dev)" in development. */
+export async function getAppName(): Promise<string> {
+  return getName()
+}
 
 export async function getStatus(): Promise<Status> {
   return statusSchema.parse(await invoke<unknown>('get_status'))
@@ -98,7 +105,12 @@ export async function isWindowVisible(): Promise<boolean> {
   return await window.isVisible() && !(await window.isMinimized())
 }
 
-/** The window got focus — `show_main_window` in Rust always focuses it after showing. */
+/** Fired by `show_main_window` in Rust: the tray icon, its menu or a second launch. */
+export function onWindowShown(handler: () => void): Promise<UnlistenFn> {
+  return listen(WINDOW_SHOWN_EVENT, () => handler())
+}
+
+/** The window got focus, e.g. after it was restored from the taskbar. */
 export function onWindowFocused(handler: () => void): Promise<UnlistenFn> {
   return getCurrentWindow().onFocusChanged(({ payload: isFocused }) => {
     if (isFocused)

@@ -14,6 +14,7 @@ vi.mock('@/services/tauri', () => ({
   isWindowVisible: vi.fn(),
   onScrobblesChanged: vi.fn(),
   onWindowFocused: vi.fn(),
+  onWindowShown: vi.fn(),
 }))
 vi.mock('vue-sonner', () => ({
   toast: {

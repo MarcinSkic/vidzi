@@ -19,7 +19,8 @@ use std::time::Duration;
 
 use tauri::plugin::TauriPlugin;
 use tauri::{
-    App, AppHandle, ExitRequestApi, Manager, RunEvent, Runtime, WebviewWindowBuilder, WindowEvent,
+    App, AppHandle, Emitter, ExitRequestApi, Manager, RunEvent, Runtime, WebviewWindowBuilder,
+    WindowEvent,
 };
 use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
 use tauri_plugin_window_state::StateFlags;
@@ -32,6 +33,11 @@ use crate::status::StatusState;
 /// Label of the only window, as declared in `tauri.conf.json` (`app.windows`). The window has
 /// `"create": false` there: `init` builds it last, after the D7 safety net and the app state.
 const MAIN_WINDOW_LABEL: &str = "main";
+
+/// Name of the Tauri event sent (without data) after the window was shown. The page then loads
+/// what changed while it was hidden. The focus event is not enough: WebView2 can hold the focus
+/// before the window is shown for the first time, and then showing it changes nothing (#27).
+const WINDOW_SHOWN_EVENT: &str = "window-shown";
 
 /// Log files: `app_log_dir()\vidzi.log`, rotated at ~1 MB, 5 old files kept (D9).
 const LOG_FILE_NAME: &str = "vidzi";
@@ -212,7 +218,10 @@ fn create_main_window(app: &App) -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .find(|window| window.label == MAIN_WINDOW_LABEL)
         .ok_or("missing the main window in tauri.conf.json (app.windows)")?;
-    WebviewWindowBuilder::from_config(app.handle(), config)?.build()?;
+    WebviewWindowBuilder::from_config(app.handle(), config)?
+        // As in the tray: "Vidzi (dev)" in dev, so the two apps are easy to tell apart.
+        .title(&app.package_info().name)
+        .build()?;
     Ok(())
 }
 
@@ -296,4 +305,7 @@ pub(crate) fn show_main_window(app: &AppHandle) {
     let _ = window.unminimize();
     let _ = window.show();
     let _ = window.set_focus();
+    if let Err(error) = app.emit(WINDOW_SHOWN_EVENT, ()) {
+        log::warn!("Cannot emit {WINDOW_SHOWN_EVENT}: {error}");
+    }
 }
