@@ -1,24 +1,29 @@
+import type { CalendarDate } from '@internationalized/date'
 import type { PaginationState, SortingState } from '@tanstack/vue-table'
-import type { Filters, PageRequest } from '@/types/query'
-import type { FilesPage, ScrobblesPage, TotalTime } from '@/types/scrobbles'
+import type { Measure } from '@/lib/measure'
+import type { Filters, PageRequest, Period } from '@/types/query'
+import type { FilesPage, ScrobblesByPeriod, ScrobblesPage, TotalTime } from '@/types/scrobbles'
+import { getLocalTimeZone, today } from '@internationalized/date'
 import { defineStore } from 'pinia'
-import { computed, ref } from 'vue'
+import { computed, ref, shallowRef } from 'vue'
 import { toast } from 'vue-sonner'
 import { useLiveRefresh } from '@/composables/useLiveRefresh'
 import { errorMessage } from '@/lib/errors'
 import { areFiltersEqual } from '@/lib/filters'
+import { MEASURE_COLUMN, measureSchema } from '@/lib/measure'
+import { chartRange, periodLevel } from '@/lib/periods'
+import { readStored, writeStored } from '@/lib/storage'
 import { toSortArg } from '@/lib/tableSort'
-import { checkFileNameRegex, getScrobbles, getScrobblesByFile, getTotalTime, logError } from '@/services/tauri'
+import { checkFileNameRegex, getScrobbles, getScrobblesByFile, getScrobblesByPeriod, getTotalTime, logError } from '@/services/tauri'
 import { filesSortColumnSchema, historySortColumnSchema } from '@/types/query'
 
 export const PAGE_SIZE = 100
 
-// The backend's defaults, shown in the headers so the sort arrow matches the data.
+const MEASURE_STORAGE_KEY = 'measure'
+
+// The backend's default, shown in the header so the sort arrow matches the data.
 const DEFAULT_HISTORY_SORTING: SortingState = [
   { id: 'playedAt', desc: true },
-]
-const DEFAULT_FILES_SORTING: SortingState = [
-  { id: 'count', desc: true },
 ]
 
 function firstPage(): PaginationState {
@@ -38,8 +43,21 @@ interface StatsQuery {
   filesSorting: SortingState
 }
 
-type Part = 'history' | 'files' | 'totalTime'
-const ALL_PARTS: Part[] = ['history', 'files', 'totalTime']
+/** The data of the chart and what it was loaded for, so the bars always match their labels. */
+export interface LoadedPeriods extends ScrobblesByPeriod {
+  filters: Filters
+  level: Period
+  /** The local day of the load; the chart ends with it. */
+  today: CalendarDate
+}
+
+type Part = 'history' | 'files' | 'totalTime' | 'periods'
+const ALL_PARTS: Part[] = [
+  'history',
+  'files',
+  'totalTime',
+  'periods',
+]
 
 /** A load whose data has not arrived yet. */
 interface PendingLoad {
@@ -48,8 +66,11 @@ interface PendingLoad {
   isUserAction: boolean
 }
 
-/** Filters + the current pages of History and Files + total time, refreshed live. */
+/** Filters + the current pages of History and Files + total time + the chart, refreshed live. */
 export const useStatsStore = defineStore('stats', () => {
+  /** What the bars in Files and in the chart show. */
+  const measure = ref<Measure>(measureSchema.catch('plays').parse(readStored(MEASURE_STORAGE_KEY)))
+
   /**
    * The query the shown data was loaded with. A change is committed together with its data, only
    * after the load succeeded — a failing filter (e.g. an invalid regex) or page leaves both the
@@ -60,12 +81,16 @@ export const useStatsStore = defineStore('stats', () => {
     historyPagination: firstPage(),
     historySorting: DEFAULT_HISTORY_SORTING,
     filesPagination: firstPage(),
-    filesSorting: DEFAULT_FILES_SORTING,
+    filesSorting: [
+      { id: MEASURE_COLUMN[measure.value], desc: true },
+    ],
   })
 
   const history = ref<ScrobblesPage>({ items: [], total: 0 })
   const files = ref<FilesPage>({ items: [], total: 0 })
   const totalTime = ref<TotalTime | null>(null)
+  // Shallow, because `ref` would lose the type of `CalendarDate`.
+  const periods = shallowRef<LoadedPeriods | null>(null)
 
   const pendingLoads = ref(0)
   const isLoading = computed(() => pendingLoads.value > 0)
@@ -103,8 +128,10 @@ export const useStatsStore = defineStore('stats', () => {
     pendingLoad = { query: next, parts, isUserAction }
     const request = ++latestRequest
     pendingLoads.value++
+    const localToday = today(getLocalTimeZone())
+    const level = periodLevel(chartRange(next.filters, localToday))
     try {
-      const [historyPage, filesPage, total] = await Promise.all([
+      const [historyPage, filesPage, total, byPeriod] = await Promise.all([
         parts.includes('history')
           ? getScrobbles(next.filters, toPageRequest(next.historyPagination), toSortArg(next.historySorting, historySortColumnSchema.options))
           : null,
@@ -113,6 +140,9 @@ export const useStatsStore = defineStore('stats', () => {
           : null,
         parts.includes('totalTime')
           ? getTotalTime(next.filters)
+          : null,
+        parts.includes('periods')
+          ? getScrobblesByPeriod(next.filters, level)
           : null,
       ])
       if (request !== latestRequest)
@@ -126,6 +156,14 @@ export const useStatsStore = defineStore('stats', () => {
         files.value = filesPage
       if (total)
         totalTime.value = total
+      if (byPeriod) {
+        periods.value = {
+          ...byPeriod,
+          filters: next.filters,
+          level,
+          today: localToday,
+        }
+      }
       loadError.value = null
     }
     catch (error) {
@@ -217,6 +255,26 @@ export const useStatsStore = defineStore('stats', () => {
     }, ['files'], true)
   }
 
+  /** Files sorted by one measure become sorted by the other; any other sorting stays. */
+  async function setMeasure(next: Measure): Promise<void> {
+    if (next === measure.value)
+      return
+    measure.value = next
+    writeStored(MEASURE_STORAGE_KEY, next)
+
+    // A sort still loading is the one the user sees next, so it decides.
+    const sorted = (pendingLoad?.query ?? query.value).filesSorting[0]
+    const column = MEASURE_COLUMN[next]
+    const isSortedByOtherMeasure = sorted !== undefined
+      && sorted.id !== column
+      && Object.values<string>(MEASURE_COLUMN).includes(sorted.id)
+    if (!isSortedByOtherMeasure)
+      return
+    await setFilesSorting([
+      { id: column, desc: sorted.desc },
+    ])
+  }
+
   const liveRefresh = useLiveRefresh({
     refetch: () => load({}, ALL_PARTS, false),
     isBusy: () => isLoading.value,
@@ -236,6 +294,8 @@ export const useStatsStore = defineStore('stats', () => {
     filesPagination: computed(() => query.value.filesPagination),
     filesSorting: computed(() => query.value.filesSorting),
     totalTime,
+    periods,
+    measure,
     isLoading,
     loadError,
     fileNameRegexError,
@@ -246,5 +306,6 @@ export const useStatsStore = defineStore('stats', () => {
     setHistorySorting,
     setFilesPagination,
     setFilesSorting,
+    setMeasure,
   }
 })

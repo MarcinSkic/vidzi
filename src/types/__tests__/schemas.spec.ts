@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { historySortColumnSchema } from '../query'
-import { filesPageSchema, scrobblesPageSchema, totalTimeSchema } from '../scrobbles'
+import { filesPageSchema, scrobblesByPeriodSchema, scrobblesPageSchema, totalTimeSchema } from '../scrobbles'
 import { statusSchema } from '../status'
 
 const scrobble = {
@@ -232,6 +232,23 @@ describe('totalTimeSchema', () => {
   it('accepts sums and rejects nulls', () => {
     expect(totalTimeSchema.safeParse({ totalVideoDuration: 0, totalScrobbleDuration: 10.25 }).success).toBe(true)
     expect(totalTimeSchema.safeParse({ totalVideoDuration: null, totalScrobbleDuration: 0 }).success).toBe(false)
+  })
+})
+
+describe('scrobblesByPeriodSchema', () => {
+  it.each([
+    ['2026', true],
+    ['2026-12', true],
+    ['2026-12-30', true],
+    ['', false],
+    ['2026-1', false],
+  ])('period "%s"', (period, isValid) => {
+    expect(scrobblesByPeriodSchema.safeParse({
+      periods: [
+        { period, count: 2, totalScrobbleDuration: 10.5 },
+      ],
+      undated: 0,
+    }).success).toBe(isValid)
   })
 })
 

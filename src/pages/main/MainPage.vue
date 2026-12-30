@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import type { PaginationState, SortingState } from '@tanstack/vue-table'
+import type { DayRange } from '@/lib/periods'
 import { FolderOpen, ScrollText } from '@lucide/vue'
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref, useTemplateRef } from 'vue'
 import { toast } from 'vue-sonner'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { errorMessage } from '@/lib/errors'
+import { formatLocalDay } from '@/lib/time'
 import { getAppName, logError, openDataDir, openLogDir } from '@/services/tauri'
 import { useStatsStore } from '@/stores/stats'
 import { useStatusStore } from '@/stores/status'
@@ -14,6 +16,8 @@ import { filesColumns, historyColumns } from './columns'
 import CsvImportButton from './CsvImportButton.vue'
 import DataTable from './DataTable.vue'
 import FiltersForm from './FiltersForm.vue'
+import MeasureSwitch from './MeasureSwitch.vue'
+import PeriodChart from './PeriodChart.vue'
 import StatusCard from './StatusCard.vue'
 import ThemeSwitch from './ThemeSwitch.vue'
 import TotalTime from './TotalTime.vue'
@@ -22,6 +26,11 @@ const statusStore = useStatusStore()
 const stats = useStatsStore()
 
 const appName = ref('Vidzi')
+const filtersForm = useTemplateRef('filtersForm')
+
+const filesColumnsWithBars = computed(() => filesColumns(stats.measure, stats.files.items))
+// Sorted by anything else, the days would be mixed.
+const isHistoryByDay = computed(() => stats.historySorting[0]?.id === 'playedAt')
 
 onMounted(() => {
   void loadAppName()
@@ -49,6 +58,14 @@ async function openFolder(open: () => Promise<void>, what: string): Promise<void
   }
 }
 
+/** The days go through the form, so its fields always show the range of the chart. */
+async function onPeriodSelected(days: DayRange | null): Promise<void> {
+  await filtersForm.value?.setDays(days?.from, days?.to)
+  // Nothing was loaded, and the message under the field can be off screen.
+  if (stats.fileNameRegexError !== null)
+    toast.error('Fix the file name regex first; until then the chart cannot change.')
+}
+
 // Typed handlers: the generic DataTable emits the TanStack state for the store actions.
 function onHistoryPagination(next: PaginationState): void {
   void stats.setHistoryPagination(next)
@@ -65,7 +82,7 @@ function onFilesSorting(next: SortingState): void {
 </script>
 
 <template>
-  <main class="mx-auto flex max-w-6xl flex-col gap-4 p-4">
+  <main class="mx-auto flex max-w-6xl flex-col gap-4 p-4 wide:max-w-[1608px]">
     <header class="flex flex-wrap items-center justify-between gap-2">
       <h1 class="text-xl font-semibold">
         {{ appName }}
@@ -86,49 +103,57 @@ function onFilesSorting(next: SortingState): void {
 
     <StatusCard />
 
-    <FiltersForm />
+    <FiltersForm ref="filtersForm" />
 
     <Alert v-if="stats.loadError" variant="destructive">
       <AlertDescription>{{ stats.loadError }}</AlertDescription>
     </Alert>
 
-    <TotalTime />
+    <div class="flex flex-wrap items-center justify-between gap-x-8 gap-y-2">
+      <TotalTime />
+      <MeasureSwitch />
+    </div>
 
-    <Tabs default-value="history">
-      <TabsList>
-        <TabsTrigger value="history">
-          History
-        </TabsTrigger>
-        <TabsTrigger value="files">
-          Files
-        </TabsTrigger>
-      </TabsList>
-      <TabsContent value="history">
-        <DataTable
-          :columns="historyColumns"
-          :data="stats.history.items"
-          :total="stats.history.total"
-          :pagination="stats.historyPagination"
-          :sorting="stats.historySorting"
-          :is-loading="stats.isLoading"
-          rows-label="scrobbles"
-          @update:pagination="onHistoryPagination"
-          @update:sorting="onHistorySorting"
-        />
-      </TabsContent>
-      <TabsContent value="files">
-        <DataTable
-          :columns="filesColumns"
-          :data="stats.files.items"
-          :total="stats.files.total"
-          :pagination="stats.filesPagination"
-          :sorting="stats.filesSorting"
-          :is-loading="stats.isLoading"
-          rows-label="files"
-          @update:pagination="onFilesPagination"
-          @update:sorting="onFilesSorting"
-        />
-      </TabsContent>
-    </Tabs>
+    <!-- `wide`: the table is at most 1152px wide and the chart is to the right of it. -->
+    <div class="grid grid-cols-[minmax(0,1fr)] gap-4 wide:grid-cols-[minmax(0,1fr)_400px] wide:items-start wide:gap-6">
+      <PeriodChart class="wide:order-2" @select="onPeriodSelected" />
+      <Tabs default-value="history">
+        <TabsList>
+          <TabsTrigger value="history">
+            History
+          </TabsTrigger>
+          <TabsTrigger value="files">
+            Files
+          </TabsTrigger>
+        </TabsList>
+        <TabsContent value="history">
+          <DataTable
+            :columns="historyColumns"
+            :data="stats.history.items"
+            :total="stats.history.total"
+            :pagination="stats.historyPagination"
+            :sorting="stats.historySorting"
+            :is-loading="stats.isLoading"
+            rows-label="scrobbles"
+            :group-label="isHistoryByDay ? row => formatLocalDay(row.playedAt) : undefined"
+            @update:pagination="onHistoryPagination"
+            @update:sorting="onHistorySorting"
+          />
+        </TabsContent>
+        <TabsContent value="files">
+          <DataTable
+            :columns="filesColumnsWithBars"
+            :data="stats.files.items"
+            :total="stats.files.total"
+            :pagination="stats.filesPagination"
+            :sorting="stats.filesSorting"
+            :is-loading="stats.isLoading"
+            rows-label="files"
+            @update:pagination="onFilesPagination"
+            @update:sorting="onFilesSorting"
+          />
+        </TabsContent>
+      </Tabs>
+    </div>
   </main>
 </template>

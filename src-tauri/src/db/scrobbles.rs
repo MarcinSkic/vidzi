@@ -136,6 +136,46 @@ pub struct TotalTime {
     pub total_scrobble_duration: f64,
 }
 
+/// How long one bar of the chart is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Period {
+    Year,
+    Month,
+    Day,
+}
+
+impl Period {
+    /// The fixed `strftime` format of each period — text from the UI never reaches SQL.
+    fn sql(self) -> &'static str {
+        match self {
+            Period::Year => "%Y",
+            Period::Month => "%Y-%m",
+            Period::Day => "%Y-%m-%d",
+        }
+    }
+}
+
+/// Statistics of one year, month or day.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeriodStats {
+    /// In local time: `2026`, `2026-12` or `2026-12-30`.
+    pub period: String,
+    pub count: i64,
+    pub total_scrobble_duration: f64,
+}
+
+/// Matching scrobbles split by when they were played.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScrobblesByPeriod {
+    /// Oldest first; periods without scrobbles are left out.
+    pub periods: Vec<PeriodStats>,
+    /// Matching scrobbles without `played_at`, which belong to no period.
+    pub undated: i64,
+}
+
 pub fn insert(conn: &Connection, scrobble: &Scrobble) -> Result<(), AppError> {
     conn.execute(
         "INSERT INTO scrobbles (id, file_name, title, played_at, created_at, video_duration, scrobble_duration, in_repeat,
@@ -430,6 +470,46 @@ pub fn total_time(conn: &Connection, filters: &Filters) -> Result<TotalTime, App
     Ok(total)
 }
 
+/// Statistics per year, month or day in the computer's time zone, oldest first.
+pub fn by_period(
+    conn: &Connection,
+    filters: &Filters,
+    period: Period,
+) -> Result<ScrobblesByPeriod, AppError> {
+    let clause = build_where(filters)?;
+    // `strftime` of a NULL `played_at` is NULL, so the undated rows form one group of their own.
+    let sql = format!(
+        "SELECT strftime('{}', played_at, 'localtime') AS period,
+                COUNT(*),
+                TOTAL(COALESCE(scrobble_duration, video_duration, 0))
+         FROM scrobbles{}
+         GROUP BY period
+         ORDER BY period",
+        period.sql(),
+        clause.sql
+    );
+    let mut statement = conn.prepare(&sql)?;
+    let mut rows = statement.query(params_from_iter(clause.params.iter()))?;
+
+    let mut result = ScrobblesByPeriod {
+        periods: Vec::new(),
+        undated: 0,
+    };
+    while let Some(row) = rows.next()? {
+        let name: Option<String> = row.get(0)?;
+        let count: i64 = row.get(1)?;
+        match name {
+            Some(period) => result.periods.push(PeriodStats {
+                period,
+                count,
+                total_scrobble_duration: row.get(2)?,
+            }),
+            None => result.undated = count,
+        }
+    }
+    Ok(result)
+}
+
 /// Maps a row of [`SCROBBLE_SELECT`] to a [`Scrobble`]; the numbers are its columns, from 0.
 fn read_scrobble(row: &Row) -> rusqlite::Result<Scrobble> {
     let played_at: Option<String> = row.get(6)?;
@@ -460,8 +540,11 @@ fn parse_time_column(index: usize, text: &str) -> rusqlite::Result<DateTime<Utc>
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use crate::db::open_in_memory;
+    use crate::time::local_to_utc;
 
     fn at(text: &str) -> DateTime<Utc> {
         parse_utc(text).unwrap()
@@ -610,6 +693,116 @@ mod tests {
         assert_eq!(groups, expected);
     }
 
+    /// Expected values come from the history list, with the local dates worked out by chrono, so
+    /// this holds in every time zone.
+    #[test]
+    fn by_period_agrees_with_the_history_for_every_filter() {
+        let conn = fixture();
+        let all = Filters {
+            file_name_regex: Some("mkv$".to_string()),
+            from_date: Some(at("2026-12-01T00:00:00Z")),
+            to_date: Some(at("2026-12-01T23:59:59.900Z")),
+            exclude_imported: Some(true),
+        };
+        // (name, filters, expected undated)
+        let cases = [
+            ("none", Filters::default(), 1),
+            ("regex", regex("^a"), 0),
+            ("regex, undated row", regex("^b"), 1),
+            ("regex, no rows", regex("^nothing"), 0),
+            ("exclude imported", exclude_imported(), 0),
+            ("from", from("2026-12-01T12:00:00Z"), 0),
+            ("to", to("2026-12-01T23:59:59.500Z"), 0),
+            ("all together", all, 0),
+        ];
+        for (name, filters, undated) in cases {
+            for (period, format) in [
+                (Period::Year, "%Y"),
+                (Period::Month, "%Y-%m"),
+                (Period::Day, "%Y-%m-%d"),
+            ] {
+                // period → (count, watched); a BTreeMap keeps its keys sorted
+                let mut expected: BTreeMap<String, (i64, f64)> = BTreeMap::new();
+                for row in list(&conn, &filters).unwrap() {
+                    let Some(played_at) = row.played_at else {
+                        continue;
+                    };
+                    let local = at(&played_at).with_timezone(&chrono::Local);
+                    let watched = row.scrobble_duration.or(row.video_duration).unwrap_or(0);
+                    let entry = expected
+                        .entry(local.format(format).to_string())
+                        .or_default();
+                    entry.0 += 1;
+                    entry.1 += watched as f64;
+                }
+                let expected: Vec<PeriodStats> = expected
+                    .into_iter()
+                    .map(|(period, (count, total_scrobble_duration))| PeriodStats {
+                        period,
+                        count,
+                        total_scrobble_duration,
+                    })
+                    .collect();
+
+                let result = by_period(&conn, &filters, period).unwrap();
+                assert_eq!(result.periods, expected, "{name}, {period:?}");
+                assert_eq!(result.undated, undated, "{name}, {period:?}");
+            }
+        }
+    }
+
+    /// Rows just before and at local midnight, in summer, in winter and at New Year.
+    #[test]
+    fn by_period_splits_at_local_midnight() {
+        let conn = open_in_memory();
+        for local in [
+            "2026-01-01T00:00:00",
+            "2025-12-31T23:59:59.999",
+            "2026-07-15T23:59:59.999",
+            "2026-07-16T00:00:00",
+            "2026-07-16T12:00:00",
+            "2026-12-01T00:00:00",
+            "2026-11-30T23:59:59.999",
+        ] {
+            let (played_at, _) = local_to_utc(local.parse().unwrap());
+            let scrobble = Scrobble::new("a.mkv".into(), None, false, Some(10.0), Some(played_at));
+            insert(&conn, &scrobble).unwrap();
+        }
+        let counts = |period| -> Vec<(String, i64)> {
+            by_period(&conn, &Filters::default(), period)
+                .unwrap()
+                .periods
+                .into_iter()
+                .map(|stats| (stats.period, stats.count))
+                .collect()
+        };
+        assert_eq!(
+            counts(Period::Year),
+            [("2025".into(), 1), ("2026".into(), 6)]
+        );
+        assert_eq!(
+            counts(Period::Month),
+            [
+                ("2025-12".into(), 1),
+                ("2026-01".into(), 1),
+                ("2026-07".into(), 3),
+                ("2026-11".into(), 1),
+                ("2026-12".into(), 1),
+            ]
+        );
+        assert_eq!(
+            counts(Period::Day),
+            [
+                ("2025-12-31".into(), 1),
+                ("2026-01-01".into(), 1),
+                ("2026-07-15".into(), 1),
+                ("2026-07-16".into(), 2),
+                ("2026-11-30".into(), 1),
+                ("2026-12-01".into(), 1),
+            ]
+        );
+    }
+
     #[test]
     fn average_duration_is_none_when_all_durations_are_zero_or_missing() {
         let conn = open_in_memory();
@@ -638,6 +831,9 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        let by_period = by_period(&conn, &Filters::default(), Period::Month).unwrap();
+        assert!(by_period.periods.is_empty());
+        assert_eq!(by_period.undated, 0);
     }
 
     #[test]
@@ -1022,6 +1218,38 @@ mod tests {
                 r#"{"column":"id; DROP TABLE scrobbles","direction":"asc"}"#
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn period_deserializes_from_camel_case_and_rejects_other_text() {
+        for (json, expected) in [
+            (r#""year""#, Period::Year),
+            (r#""month""#, Period::Month),
+            (r#""day""#, Period::Day),
+        ] {
+            assert_eq!(serde_json::from_str::<Period>(json).unwrap(), expected);
+        }
+        assert!(serde_json::from_str::<Period>(r#""%Y""#).is_err());
+    }
+
+    #[test]
+    fn scrobbles_by_period_json_shape() {
+        let json = serde_json::to_value(ScrobblesByPeriod {
+            periods: vec![PeriodStats {
+                period: "2026-12".into(),
+                count: 2,
+                total_scrobble_duration: 90.5,
+            }],
+            undated: 3,
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "periods": [{ "period": "2026-12", "count": 2, "totalScrobbleDuration": 90.5 }],
+                "undated": 3
+            })
         );
     }
 

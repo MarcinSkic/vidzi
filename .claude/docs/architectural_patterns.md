@@ -189,6 +189,7 @@ The tray has a "Show window" / "Quit" menu (right button only), shows the window
 | `get_scrobbles(filters, page?, sort?)` | `PageResult<ScrobbleModel>`, newest first by default |
 | `get_scrobbles_by_file(filters, page?, sort?)` | `PageResult<GroupedByFile>`, most played first by default |
 | `get_total_time(filters)` | `TotalTime` |
+| `get_scrobbles_by_period(filters, period)` | `ScrobblesByPeriod`: plays and watched time per local `year`, `month` or `day`, oldest first, and the number of undated scrobbles |
 | `check_file_name_regex(pattern)` | what is wrong with the pattern, `null` when it is valid |
 | `import_csv(path)` | number of scrobbles added |
 | `open_data_dir`, `open_log_dir` | nothing; open Explorer on the folder of the database in use / the logs |
@@ -227,6 +228,7 @@ The last four came with v2 of the schema and are NULL in all rows from before it
 - The regex is the SQL function `regexp` registered by `register_functions`, on the Rust `regex` crate: unanchored, case-sensitive, no lookaround or backreferences. `build_where` compiles it first, so a bad pattern is a clear `AppError::Regex`. `file_name_regex_error` (the command `check_file_name_regex`) uses the same function, so the message under the field always agrees with the queries.
 - **"Imported" means** no `played_at`, or no (or zero) `scrobble_duration` — how CSV rows look. It is inferred, not stored, so a live scrobble recorded with `saveDate` off also counts as imported, and so does every fresh one until its first watched-time update (at most about 20 s of playback). Rows without `played_at` never match a date filter.
 - Watched time in aggregates is `COALESCE(scrobble_duration, video_duration, 0)`.
+- `by_period` groups by `strftime(<format>, played_at, 'localtime')`, so a play at 0:30 counts for the local day, as in the window's date filters. The format comes from the enum `Period`, never from the frontend. One query gives everything: rows without `played_at` form the NULL group, returned as `undated`. Periods without scrobbles are left out; the frontend adds them.
 - `PageRequest` (100 rows by default, at most 1000) becomes `LIMIT`/`OFFSET`, and `PageResult` adds the `total` for the page count. Sort columns are enums (`HistoryColumn`, `FilesColumn`) mapped to fixed SQL. NULLs go last in both directions, and a unique tie-breaker keeps pages stable.
 
 ## CSV import — `db/csv_import.rs`
@@ -249,8 +251,11 @@ Header `FileName,Count,Title,VideoDuration,Date,Location`; only `FileName` is re
 - **Filters apply by themselves** (`pages/main/useFiltersForm.ts`): the regex 400 ms after typing stops or on Enter, the rest at once. `applyFilters` first asks `check_file_name_regex`; an invalid regex only sets `fileNameRegexError`, shown under the field, and nothing is loaded. Checks are numbered like loads. Unchanged filters load nothing, so the page stays, unless the last load failed.
 - **`stores/theme`** holds the choice System / Light / Dark (`localStorage`). `main.ts` creates it before mounting, so the `.dark` class is there before anything is drawn. `setWindowTheme` colours the title bar; on Windows, Tauri passes the theme on to WebView2, so `prefers-color-scheme` is the theme of Windows only while the choice is System.
 - **`composables/useLiveRefresh`** refetches after `scrobbles-changed`, at most every 5 s and only while the window is visible; changes while it is hidden give one refetch when it is shown.
+- **The chart** is the store's part `periods`, loaded with every change of filters but not for a page or a sort. The level (years, months, days) follows from the filters being loaded (`periodLevel` in `lib/periods.ts`) and is kept with the data, the filters and the local day of the load, so the bars always match their labels. `lib/periods.ts` also adds the empty periods up to today and cuts the first and last bar to the range, so a click on a bar selects exactly the scrobbles it counts. `lib/chartScale.ts` picks round numbers for the axis.
+- A bar, an arrow or "one level up" in `PeriodChart` emits days; `MainPage` passes them to `setDays` of `FiltersForm`, which owns the fields, and they are applied like any other filter.
+- **The measure** (plays or time, `localStorage`) decides what the bars in the chart and in Files show. `setMeasure` also moves the sorting of Files from one measure to the other, keeping the direction.
 - Filter days are local: `lib/filters.ts` turns them into the UTC start and end of the day.
-- `DataTable` (TanStack) does no paging or sorting itself: it emits the new state and the store asks the backend. Column ids equal the backend's sort column names.
+- `DataTable` (TanStack) does no paging or sorting itself: it emits the new state and the store asks the backend. Column ids equal the backend's sort column names. With `groupLabel` it puts a heading above the first row of each group; History uses it for days, only while sorted by `playedAt`, and every page starts with one.
 
 ## Known debt
 

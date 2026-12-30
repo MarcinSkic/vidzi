@@ -16,8 +16,12 @@ const {
   excludeImported,
   applyNow,
   applyAfterTyping,
+  setDays,
   reset,
-} = useFiltersForm(filters => void stats.applyFilters(filters))
+} = useFiltersForm(stats.applyFilters)
+
+// For the chart, which moves the range of days.
+defineExpose({ setDays })
 
 function onRegexTyped(value: string | number): void {
   fileNameRegex.value = String(value)

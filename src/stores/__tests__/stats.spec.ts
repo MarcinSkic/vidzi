@@ -1,14 +1,16 @@
-import type { FilesPage, ScrobblesPage, TotalTime } from '@/types/scrobbles'
+import type { FilesPage, ScrobblesByPeriod, ScrobblesPage, TotalTime } from '@/types/scrobbles'
 import { createPinia, setActivePinia } from 'pinia'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { toast } from 'vue-sonner'
-import { checkFileNameRegex, getScrobbles, getScrobblesByFile, getTotalTime } from '@/services/tauri'
+import { endOfLocalDayUtc, startOfLocalDayUtc } from '@/lib/filters'
+import { checkFileNameRegex, getScrobbles, getScrobblesByFile, getScrobblesByPeriod, getTotalTime } from '@/services/tauri'
 import { useStatsStore } from '../stats'
 
 vi.mock('@/services/tauri', () => ({
   checkFileNameRegex: vi.fn(),
   getScrobbles: vi.fn(),
   getScrobblesByFile: vi.fn(),
+  getScrobblesByPeriod: vi.fn(),
   getTotalTime: vi.fn(),
   logError: vi.fn(),
   isWindowVisible: vi.fn(),
@@ -46,6 +48,16 @@ function historyPage(fileName: string, total = 250): ScrobblesPage {
   }
 }
 const filesPage: FilesPage = { items: [], total: 0 }
+const byPeriod: ScrobblesByPeriod = {
+  periods: [
+    { period: '2026', count: 3, totalScrobbleDuration: 240 },
+  ],
+  undated: 1,
+}
+const december = {
+  fromDate: startOfLocalDayUtc({ year: 2026, month: 12, day: 1 }),
+  toDate: endOfLocalDayUtc({ year: 2026, month: 12, day: 31 }),
+}
 const totalTime: TotalTime = { totalVideoDuration: 100, totalScrobbleDuration: 80 }
 
 /** A promise the test resolves by hand, to control the order of responses. */
@@ -58,13 +70,26 @@ function deferred<T>() {
 }
 
 describe('stats store', () => {
+  const stored = new Map<string, string>()
+
   beforeEach(() => {
     setActivePinia(createPinia())
+    stored.clear()
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => stored.set(key, value),
+    })
     vi.mocked(checkFileNameRegex).mockReset().mockResolvedValue(null)
     vi.mocked(getScrobbles).mockReset().mockResolvedValue(historyPage('first'))
     vi.mocked(getScrobblesByFile).mockReset().mockResolvedValue(filesPage)
+    vi.mocked(getScrobblesByPeriod).mockReset().mockResolvedValue(byPeriod)
     vi.mocked(getTotalTime).mockReset().mockResolvedValue(totalTime)
     vi.mocked(toast.error).mockReset()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
   })
 
   it('commits new filters, the first page and the data together after a successful load', async () => {
@@ -306,5 +331,129 @@ describe('stats store', () => {
     expect(stats.loadError).toBe('no answer')
     expect(toast.error).toHaveBeenCalledTimes(1)
     expect(getScrobbles).not.toHaveBeenCalled()
+  })
+
+  it('loads the periods for the new filters and keeps them with their level', async () => {
+    vi.useFakeTimers({
+      now: new Date(2026, 11, 30, 12),
+    })
+    const stats = useStatsStore()
+    await stats.refresh()
+    expect(getScrobblesByPeriod).toHaveBeenLastCalledWith({}, 'year')
+    expect(stats.periods).toMatchObject({ ...byPeriod, filters: {}, level: 'year' })
+    expect(stats.periods?.today.toString()).toBe('2026-12-30')
+
+    await stats.applyFilters(december)
+    expect(getScrobblesByPeriod).toHaveBeenLastCalledWith(december, 'day')
+    expect(stats.periods).toMatchObject({ filters: december, level: 'day' })
+  })
+
+  it('keeps the previous periods when another part of the load fails', async () => {
+    const stats = useStatsStore()
+    await stats.refresh()
+    vi.mocked(getScrobbles).mockRejectedValue('database is locked')
+    await stats.applyFilters(december)
+
+    expect(stats.periods).toMatchObject({ filters: {}, level: 'year' })
+  })
+
+  it('does not load the periods for a page or a sort', async () => {
+    const stats = useStatsStore()
+    await stats.setHistoryPagination({ pageIndex: 1, pageSize: 100 })
+    await stats.setHistorySorting([
+      { id: 'title', desc: false },
+    ])
+    await stats.setFilesPagination({ pageIndex: 1, pageSize: 100 })
+    await stats.setFilesSorting([
+      { id: 'fileName', desc: false },
+    ])
+    expect(getScrobblesByPeriod).not.toHaveBeenCalled()
+  })
+
+  it('loads the periods of new filters also when a sort supersedes them', async () => {
+    const stats = useStatsStore()
+    const slow = deferred<ScrobblesByPeriod>()
+    vi.mocked(getScrobblesByPeriod).mockReturnValueOnce(slow.promise)
+
+    const filtering = stats.applyFilters(december)
+    await stats.setHistorySorting([
+      { id: 'title', desc: false },
+    ])
+    slow.resolve({ periods: [], undated: 99 })
+    await filtering
+
+    expect(stats.periods).toMatchObject({ filters: december, level: 'day', undated: 1 })
+  })
+
+  it.each([
+    [undefined, 'plays', 'count'],
+    ['stars', 'plays', 'count'],
+    ['plays', 'plays', 'count'],
+    ['time', 'time', 'totalScrobbleDuration'],
+  ])('stored measure %s means %s, and Files start sorted by it', (value, measure, column) => {
+    if (value !== undefined)
+      stored.set('measure', value)
+    const stats = useStatsStore()
+    expect(stats.measure).toBe(measure)
+    expect(stats.filesSorting).toEqual([
+      { id: column, desc: true },
+    ])
+  })
+
+  it('moves the sorting of Files to the new measure, in the same direction', async () => {
+    const stats = useStatsStore()
+    await stats.setFilesSorting([
+      { id: 'count', desc: false },
+    ])
+    await stats.setMeasure('time')
+
+    expect(stats.measure).toBe('time')
+    expect(stored.get('measure')).toBe('time')
+    expect(stats.filesSorting).toEqual([
+      { id: 'totalScrobbleDuration', desc: false },
+    ])
+    expect(getScrobbles).not.toHaveBeenCalled()
+    expect(getScrobblesByPeriod).not.toHaveBeenCalled()
+  })
+
+  it.each(['fileName', 'totalScrobbleDuration'])('does not reload Files sorted by %s when the measure becomes time', async (column) => {
+    const stats = useStatsStore()
+    const sorting = [
+      { id: column, desc: true },
+    ]
+    await stats.setFilesSorting(sorting)
+    await stats.setMeasure('time')
+
+    expect(stats.measure).toBe('time')
+    expect(stats.filesSorting).toEqual(sorting)
+    expect(getScrobblesByFile).toHaveBeenCalledTimes(1)
+  })
+
+  it('changes the measure according to the sorting still loading', async () => {
+    const stats = useStatsStore()
+    const slow = deferred<FilesPage>()
+    vi.mocked(getScrobblesByFile).mockReturnValueOnce(slow.promise)
+    const byName = [
+      { id: 'fileName', desc: false },
+    ]
+
+    const sorting = stats.setFilesSorting(byName)
+    await stats.setMeasure('time')
+    slow.resolve(filesPage)
+    await sorting
+    expect(stats.filesSorting).toEqual(byName)
+
+    const slowCount = deferred<FilesPage>()
+    vi.mocked(getScrobblesByFile).mockReturnValueOnce(slowCount.promise)
+    const sortingByCount = stats.setFilesSorting([
+      { id: 'count', desc: false },
+    ])
+    await stats.setMeasure('plays')
+    await stats.setMeasure('time')
+    slowCount.resolve(filesPage)
+    await sortingByCount
+    expect(stats.filesSorting).toEqual([
+      { id: 'totalScrobbleDuration', desc: false },
+    ])
   })
 })

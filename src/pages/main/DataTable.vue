@@ -4,6 +4,7 @@ import { FlexRender, functionalUpdate, getCoreRowModel, useVueTable } from '@tan
 import { computed } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { groupHeadings } from './rowGroups'
 
 // shadcn-vue "Data Table" pattern with paging and sorting done by the backend: the table only
 // renders the current page and turns header / pager clicks into new state for the store.
@@ -16,6 +17,8 @@ const props = defineProps<{
   isLoading: boolean
   /** Plural noun for the row counter, e.g. "scrobbles". */
   rowsLabel: string
+  /** The group of a row; a heading is shown above the first row of each group. */
+  groupLabel?: (row: TData) => string
 }>()
 
 const emit = defineEmits<{
@@ -42,6 +45,9 @@ const table = useVueTable({
 })
 
 const pageCount = computed(() => Math.max(1, table.getPageCount()))
+const headings = computed(() => props.groupLabel
+  ? groupHeadings(props.data, props.groupLabel)
+  : [])
 </script>
 
 <template>
@@ -67,11 +73,18 @@ const pageCount = computed(() => Math.max(1, table.getPageCount()))
         </TableHeader>
         <TableBody>
           <template v-if="table.getRowModel().rows.length > 0">
-            <TableRow v-for="row in table.getRowModel().rows" :key="row.id">
-              <TableCell v-for="cell in row.getVisibleCells()" :key="cell.id" class="px-3">
-                <FlexRender :render="cell.column.columnDef.cell" :props="cell.getContext()" />
-              </TableCell>
-            </TableRow>
+            <template v-for="row in table.getRowModel().rows" :key="row.id">
+              <TableRow v-if="headings[row.index]" class="bg-muted hover:bg-muted">
+                <TableCell :colspan="columns.length" class="px-3 py-2 font-semibold">
+                  {{ headings[row.index] }}
+                </TableCell>
+              </TableRow>
+              <TableRow>
+                <TableCell v-for="cell in row.getVisibleCells()" :key="cell.id" class="px-3">
+                  <FlexRender :render="cell.column.columnDef.cell" :props="cell.getContext()" />
+                </TableCell>
+              </TableRow>
+            </template>
           </template>
           <TableRow v-else>
             <TableCell :colspan="columns.length" class="h-24 text-center text-muted-foreground">

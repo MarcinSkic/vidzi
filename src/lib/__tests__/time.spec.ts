@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { formatDuration, formatLocalDateTime, MISSING_VALUE } from '../time'
+import { formatDuration, formatLocalDateTime, formatLocalDay, MISSING_VALUE } from '../time'
 
 describe('formatDuration', () => {
   it('formats under an hour as m:ss', () => {
@@ -36,5 +36,29 @@ describe('formatLocalDateTime', () => {
   it('shows a dash for null and garbage', () => {
     expect(formatLocalDateTime(null)).toBe(MISSING_VALUE)
     expect(formatLocalDateTime('not a date')).toBe(MISSING_VALUE)
+  })
+})
+
+describe('formatLocalDay', () => {
+  it.each([
+    [
+      new Date(2026, 11, 30, 0, 0, 0, 0),
+      'Wed, 30 December 2026',
+    ],
+    [
+      new Date(2026, 11, 30, 23, 59, 59, 999),
+      'Wed, 30 December 2026',
+    ],
+    [
+      new Date(2026, 6, 1, 12),
+      'Wed, 1 July 2026',
+    ],
+  ])('names the local day of %s', (local, expected) => {
+    expect(formatLocalDay(local.toISOString())).toBe(expected)
+  })
+
+  it('names a missing date', () => {
+    expect(formatLocalDay(null)).toBe('No date')
+    expect(formatLocalDay('not a date')).toBe('No date')
   })
 })

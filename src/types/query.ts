@@ -20,6 +20,10 @@ export const pageRequestSchema = z.object({
 })
 export type PageRequest = z.infer<typeof pageRequestSchema>
 
+/** What the chart groups scrobbles by, in local time. */
+export const periodSchema = z.enum(['year', 'month', 'day'])
+export type Period = z.infer<typeof periodSchema>
+
 export const sortDirectionSchema = z.enum(['asc', 'desc'])
 
 /** Column names equal the response field names, so they double as table column ids. */

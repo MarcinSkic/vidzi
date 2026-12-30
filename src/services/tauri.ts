@@ -3,8 +3,8 @@
 // command errors (a rejected promise with the `AppError` message) propagate to the caller.
 
 import type { UnlistenFn } from '@tauri-apps/api/event'
-import type { FilesSort, Filters, HistorySort, PageRequest } from '@/types/query'
-import type { FilesPage, ScrobblesPage, TotalTime } from '@/types/scrobbles'
+import type { FilesSort, Filters, HistorySort, PageRequest, Period } from '@/types/query'
+import type { FilesPage, ScrobblesByPeriod, ScrobblesPage, TotalTime } from '@/types/scrobbles'
 import type { Status } from '@/types/status'
 import { getName } from '@tauri-apps/api/app'
 import { invoke } from '@tauri-apps/api/core'
@@ -13,7 +13,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
 import { error as logErrorToFile } from '@tauri-apps/plugin-log'
 import { z } from 'zod'
-import { filesPageSchema, scrobblesPageSchema, totalTimeSchema } from '@/types/scrobbles'
+import { filesPageSchema, scrobblesByPeriodSchema, scrobblesPageSchema, totalTimeSchema } from '@/types/scrobbles'
 import { statusSchema } from '@/types/status'
 
 const STATUS_CHANGED_EVENT = 'status-changed'
@@ -39,6 +39,10 @@ export async function getScrobblesByFile(filters: Filters, page: PageRequest, so
 
 export async function getTotalTime(filters: Filters): Promise<TotalTime> {
   return totalTimeSchema.parse(await invoke<unknown>('get_total_time', { filters }))
+}
+
+export async function getScrobblesByPeriod(filters: Filters, period: Period): Promise<ScrobblesByPeriod> {
+  return scrobblesByPeriodSchema.parse(await invoke<unknown>('get_scrobbles_by_period', { filters, period }))
 }
 
 /** What is wrong with a file name regex; `null` when it is valid. */
