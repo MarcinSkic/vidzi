@@ -1,5 +1,27 @@
 <div align="right">
 
+## v1.4.0 (2026-12-30)
+
+</div>
+
+## Discord
+
+- Your Discord profile can show what you are watching, with a progress bar. It disappears when you pause or close the player
+- Only files from folders you add in the new "Discord" tab are shown, subfolders included. The list starts empty, so nothing is shown until you add one
+- Choose for each folder what to show: the file name, the title or an AniList entry
+- Switch it off at any time with "Show on Discord" in the tray menu or in the window
+
+## AniList
+
+- Paste a link to an anime, and Discord shows its title, cover and episode number. You can correct the title before saving
+- The episode number comes from the file name, e.g. `S02E09` or ` - 02 `. For other names you can set your own regex and see at once which files match
+- A folder inside another can have its own entry, e.g. for OVAs
+- AniList never gets the names of your files
+
+**Full Changelog**: https://github.com/MarcinSkic/vidzi/compare/v1.3.0...v1.4.0
+
+<div align="right">
+
 ## v1.3.0 (2026-12-30)
 
 </div>
