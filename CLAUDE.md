@@ -33,7 +33,7 @@ vidzi/
 │   ├── services/tauri.ts            ← the only place calling invoke/listen
 │   ├── stores/                      ← Pinia: status (events), stats (filters + data), theme (System / Light / Dark)
 │   ├── composables/                 ← useLiveRefresh
-│   ├── lib/                         ← pure helpers: cn, time, filters, sorting, errors
+│   ├── lib/                         ← pure helpers: cn, time, filters, sorting, errors, storage, chart (periods, scale, measure)
 │   ├── components/ui/               ← shadcn-vue (generated)
 │   └── pages/main/                  ← the only window
 ├── vlc/, mpv/                       ← vidzi.lua, vidzi-ipc.lua (the user copies them to the player), README.md

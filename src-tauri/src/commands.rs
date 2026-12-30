@@ -14,8 +14,8 @@ use tauri::{AppHandle, State};
 use crate::db::filters::{self, Filters};
 use crate::db::paging::{PageRequest, PageResult};
 use crate::db::scrobbles::{
-    self, DEFAULT_FILES_SORT, DEFAULT_HISTORY_SORT, FilesSort, GroupedByFile, HistorySort,
-    ScrobbleModel, TotalTime,
+    self, DEFAULT_FILES_SORT, DEFAULT_HISTORY_SORT, FilesSort, GroupedByFile, HistorySort, Period,
+    ScrobbleModel, ScrobblesByPeriod, TotalTime,
 };
 use crate::db::{self, csv_import, with_db};
 use crate::error::AppError;
@@ -67,6 +67,19 @@ pub async fn get_scrobbles_by_file(
 #[tauri::command]
 pub async fn get_total_time(app: AppHandle, filters: Filters) -> Result<TotalTime, AppError> {
     with_db(&app, move |conn| scrobbles::total_time(conn, &filters)).await
+}
+
+/// Statistics per year, month or day (local time) of the matching scrobbles.
+#[tauri::command]
+pub async fn get_scrobbles_by_period(
+    app: AppHandle,
+    filters: Filters,
+    period: Period,
+) -> Result<ScrobblesByPeriod, AppError> {
+    with_db(&app, move |conn| {
+        scrobbles::by_period(conn, &filters, period)
+    })
+    .await
 }
 
 /// What is wrong with a file name regex; `None` (`null` in the window) when it is valid.

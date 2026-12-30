@@ -11,7 +11,7 @@ export const TYPING_PAUSE_MS = 400
  * The values of the filter form and when they are applied. The form calls `applyNow` from its
  * events; watchers would apply once per cleared field on `reset`.
  */
-export function useFiltersForm(apply: (filters: Filters) => void) {
+export function useFiltersForm(apply: (filters: Filters) => Promise<void>) {
   const fileNameRegex = shallowRef('')
   const fromDay = shallowRef<DateValue | undefined>()
   const toDay = shallowRef<DateValue | undefined>()
@@ -21,9 +21,9 @@ export function useFiltersForm(apply: (filters: Filters) => void) {
   const typingPause = useTimeoutFn(applyNow, TYPING_PAUSE_MS, { immediate: false })
 
   /** Applies all fields, also a regex still being typed, so its timer has nothing left to do. */
-  function applyNow(): void {
+  async function applyNow(): Promise<void> {
     typingPause.stop()
-    apply(toFilters({
+    await apply(toFilters({
       fileNameRegex: fileNameRegex.value,
       fromDay: fromDay.value,
       toDay: toDay.value,
@@ -35,12 +35,19 @@ export function useFiltersForm(apply: (filters: Filters) => void) {
     typingPause.start()
   }
 
+  /** Sets both days and applies once; `undefined` = no limit. Resolves when that has ended. */
+  async function setDays(from: DateValue | undefined, to: DateValue | undefined): Promise<void> {
+    fromDay.value = from
+    toDay.value = to
+    await applyNow()
+  }
+
   function reset(): void {
     fileNameRegex.value = ''
     fromDay.value = undefined
     toDay.value = undefined
     excludeImported.value = false
-    applyNow()
+    void applyNow()
   }
 
   return {
@@ -50,6 +57,7 @@ export function useFiltersForm(apply: (filters: Filters) => void) {
     excludeImported,
     applyNow,
     applyAfterTyping,
+    setDays,
     reset,
   }
 }

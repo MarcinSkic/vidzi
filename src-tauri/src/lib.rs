@@ -65,6 +65,7 @@ pub fn run() {
             commands::get_scrobbles,
             commands::get_scrobbles_by_file,
             commands::get_total_time,
+            commands::get_scrobbles_by_period,
             commands::check_file_name_regex,
             commands::import_csv,
             commands::open_data_dir,

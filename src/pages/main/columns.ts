@@ -1,8 +1,11 @@
 import type { Column, ColumnDef, RowData } from '@tanstack/vue-table'
+import type { Measure } from '@/lib/measure'
 import type { GroupedByFile, ScrobbleModel } from '@/types/scrobbles'
 import { h } from 'vue'
+import { formatMeasure, MEASURE_COLUMN } from '@/lib/measure'
 import { formatDuration, formatLocalDateTime } from '@/lib/time'
 import SortableHeader from './SortableHeader.vue'
+import ValueBar from './ValueBar.vue'
 
 declare module '@tanstack/vue-table' {
   // An interface can only be extended with the same type parameters, though they are not used here.
@@ -31,6 +34,12 @@ function truncatedCell(text: string, tooltip = text) {
 
 function durationCell(seconds: number | null) {
   return h('span', { class: 'tabular-nums' }, formatDuration(seconds))
+}
+
+/** `-my-1`: the bar is higher than a line of text, but the rows stay as high as in History. */
+function measureCell(file: GroupedByFile, measure: Measure, share: number) {
+  const value = file[MEASURE_COLUMN[measure]]
+  return h(ValueBar, { class: '-my-1 h-7 leading-7', share }, () => formatMeasure(value, measure))
 }
 
 export const historyColumns: ColumnDef<ScrobbleModel>[] = [
@@ -73,7 +82,7 @@ export const historyColumns: ColumnDef<ScrobbleModel>[] = [
   },
 ]
 
-export const filesColumns: ColumnDef<GroupedByFile>[] = [
+const plainFilesColumns: ColumnDef<GroupedByFile>[] = [
   {
     accessorKey: 'fileName',
     sortDescFirst: false,
@@ -82,9 +91,9 @@ export const filesColumns: ColumnDef<GroupedByFile>[] = [
   },
   {
     accessorKey: 'count',
-    meta: { widthClass: 'w-24' },
+    meta: { widthClass: 'w-32' },
     header: sortableHeader('Plays'),
-    cell: ({ row }) => h('span', { class: 'tabular-nums' }, row.original.count),
+    cell: ({ row }) => measureCell(row.original, 'plays', 0),
   },
   {
     accessorKey: 'duration',
@@ -94,9 +103,9 @@ export const filesColumns: ColumnDef<GroupedByFile>[] = [
   },
   {
     accessorKey: 'totalScrobbleDuration',
-    meta: { widthClass: 'w-38' },
+    meta: { widthClass: 'w-40' },
     header: sortableHeader('Watched total'),
-    cell: ({ row }) => durationCell(row.original.totalScrobbleDuration),
+    cell: ({ row }) => measureCell(row.original, 'time', 0),
   },
   {
     accessorKey: 'repeatCount',
@@ -105,3 +114,20 @@ export const filesColumns: ColumnDef<GroupedByFile>[] = [
     cell: ({ row }) => h('span', { class: 'tabular-nums' }, row.original.repeatCount),
   },
 ]
+
+/**
+ * The columns of Files, with bars in the one of the measure; the longest belongs to the largest
+ * value among `files` (the page). Only that cell is replaced: new header functions would make Vue
+ * create the headers again, and the one just clicked would lose the focus.
+ */
+export function filesColumns(measure: Measure, files: GroupedByFile[]): ColumnDef<GroupedByFile>[] {
+  const field = MEASURE_COLUMN[measure]
+  // At least 1, so a page of zeros does not divide by zero.
+  const largest = Math.max(1, ...files.map(file => file[field]))
+  return plainFilesColumns.map(column => 'accessorKey' in column && column.accessorKey === field
+    ? {
+        ...column,
+        cell: ({ row }) => measureCell(row.original, measure, row.original[field] / largest),
+      }
+    : column)
+}

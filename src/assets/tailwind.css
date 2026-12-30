@@ -19,6 +19,9 @@
 }
 
 @theme {
+  /* Room for the table and the chart side by side (1360px). */
+  --breakpoint-wide: 85rem;
+
   --color-border: hsl(var(--border));
   --color-input: hsl(var(--input));
   --color-ring: hsl(var(--ring));
@@ -47,6 +50,9 @@
 
   --color-card: hsl(var(--card));
   --color-card-foreground: hsl(var(--card-foreground));
+
+  /* Behind text, so pale. */
+  --color-chart-bar: var(--chart-bar);
 
   --radius-xl: calc(var(--radius) + 4px);
   --radius-lg: var(--radius);
@@ -129,6 +135,8 @@
 
     --ring: 222.2 84% 4.9%;
 
+    --chart-bar: rgb(37 125 224 / 0.2);
+
     --radius: 0.5rem;
   }
 
@@ -164,6 +172,8 @@
     --destructive-text: 0 90.6% 70.8%;
 
     --ring: 212.7 26.8% 83.9%;
+
+    --chart-bar: rgb(51 140 237 / 0.34);
   }
 }
 

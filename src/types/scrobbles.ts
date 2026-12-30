@@ -51,6 +51,22 @@ export const totalTimeSchema = z.object({
 })
 export type TotalTime = z.infer<typeof totalTimeSchema>
 
+export const periodStatsSchema = z.object({
+  /** A local year, month or day, as asked for: `2026`, `2026-12` or `2026-12-30`. */
+  period: z.string().regex(/^\d{4}(?:-\d{2}){0,2}$/),
+  count: z.number().int().nonnegative(),
+  totalScrobbleDuration: fractionalSecondsSchema,
+})
+export type PeriodStats = z.infer<typeof periodStatsSchema>
+
+export const scrobblesByPeriodSchema = z.object({
+  /** Ascending; periods without scrobbles are left out. */
+  periods: z.array(periodStatsSchema),
+  /** Matching scrobbles without a date, which belong to no period. */
+  undated: z.number().int().nonnegative(),
+})
+export type ScrobblesByPeriod = z.infer<typeof scrobblesByPeriodSchema>
+
 /** One page of a list plus the number of rows matching the filters (for the page count). */
 function pageResultSchema<T extends z.ZodType>(itemSchema: T) {
   return z.object({

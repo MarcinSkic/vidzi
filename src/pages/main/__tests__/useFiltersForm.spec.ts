@@ -3,6 +3,7 @@ import type { Filters } from '@/types/query'
 import { CalendarDate } from '@internationalized/date'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { effectScope } from 'vue'
+import { endOfLocalDayUtc, startOfLocalDayUtc } from '@/lib/filters'
 import { TYPING_PAUSE_MS, useFiltersForm } from '../useFiltersForm'
 
 const NO_FILTERS: Filters = {
@@ -13,7 +14,7 @@ const NO_FILTERS: Filters = {
 }
 
 describe('useFiltersForm', () => {
-  const apply = vi.fn<(filters: Filters) => void>()
+  const apply = vi.fn<(filters: Filters) => Promise<void>>()
   let scope: EffectScope
 
   function createForm() {
@@ -66,6 +67,27 @@ describe('useFiltersForm', () => {
     form.reset()
     vi.advanceTimersByTime(TYPING_PAUSE_MS)
     expect(apply).toHaveBeenCalledExactlyOnceWith(NO_FILTERS)
+  })
+
+  it('setDays sets both days, keeps the other fields and applies once', () => {
+    const form = createForm()
+    form.excludeImported.value = true
+    type(form, 'ep')
+    const from = new CalendarDate(2026, 12, 1)
+    const to = new CalendarDate(2026, 12, 31)
+    form.setDays(from, to)
+    vi.advanceTimersByTime(TYPING_PAUSE_MS)
+    expect(form.fromDay.value).toBe(from)
+    expect(form.toDay.value).toBe(to)
+    expect(apply).toHaveBeenCalledExactlyOnceWith({
+      fileNameRegex: 'ep',
+      fromDate: startOfLocalDayUtc(from),
+      toDate: endOfLocalDayUtc(to),
+      excludeImported: true,
+    })
+
+    form.setDays(undefined, undefined)
+    expect(apply).toHaveBeenLastCalledWith({ ...NO_FILTERS, fileNameRegex: 'ep', excludeImported: true })
   })
 
   it('applies nothing after the form is gone', () => {
