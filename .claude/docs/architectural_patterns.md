@@ -16,7 +16,8 @@ One process: a Tauri app with a tray icon, one window (hidden until asked for) a
 4. `db::open` — refuses an old database, runs migrations.
 5. `StatusState`, then `tray::create`.
 6. `scrobbler::service::start` — nothing polls if an earlier step failed.
-7. Removal of stale start-up error files, the window-state plugin, then the window (`"create": false` in `tauri.conf.json`, built by `create_main_window`). It comes last, so every command finds its state.
+7. Removal of stale start-up error files, the window-state plugin, then the window (`"create": false` in `tauri.conf.json`, built by `create_main_window`). It comes after the rest, so every command finds its state.
+8. `updater::start`, in release builds only.
 
 An error from `init` goes to `report_startup_failure` (log, stderr, `startup-error.txt`) and the app exits with code 1.
 
@@ -178,8 +179,19 @@ The exception for the script is there because a helper process counts as a windo
 | `status-changed` | the whole `Status` | when it has changed |
 | `scrobbles-changed` | none | after an insert, a watched-time update or a CSV import that added rows |
 | `window-shown` | none | after `show_main_window` (tray, second launch); focus alone is not enough, because WebView2 can hold it before the window is first shown |
+| `update-changed` | the whole `UpdateStatus` | when the state of updates changes |
 
-The tray has a "Show window" / "Quit" menu (right button only), shows the window on a left double click, and has a tooltip: the product name; the message, with ✓ once the current scrobble is saved; its title or file name; `+N more` when there are other scrobbles. Windows allows 127 UTF-16 units, so `tooltip_text` cuts the title, never the other lines. The window's `StatusCard` hides the progress message while the bar with the threshold shows the same (`pages/main/statusMessages.ts` matches the texts). The tray lives on the main thread: `refresh_tooltip` queues the work with `run_on_main_thread` instead of waiting, and reads the status there, so the newest one wins.
+The tray has a "Show window" / "Check for updates" (or "Install update X.Y.Z") / "Quit" menu (right button only), shows the window on a left double click, and has a tooltip: the product name; the message, with ✓ once the current scrobble is saved; its title or file name; `+N more` when there are other scrobbles. Windows allows 127 UTF-16 units, so `tooltip_text` cuts the title, never the other lines. The window's `StatusCard` hides the progress message while the bar with the threshold shows the same (`pages/main/statusMessages.ts` matches the texts). The tray lives on the main thread: `refresh_tooltip` queues the work with `run_on_main_thread` instead of waiting, and reads the status there, so the newest one wins.
+
+## Updates — `updater.rs`
+
+`tauri-plugin-updater`, used only from Rust: the window has no permission for its commands. Debug builds have no updater and no item in the tray menu.
+
+- **When:** at start-up, then 24 h after a successful check or 1 h after a failed one, and from the tray menu. `UpdateStatus` says what to show. A check in the background shows only a found update and logs its failures; one from the tray opens the window, which reports every outcome in a toast (`UpdateAlert.vue`).
+- **What it trusts:** `latest.json` of the newest GitHub release says which version there is. The installer must be signed with our key (`pubkey` in `tauri.conf.json`), and `requireSignedVersion` compares the signed version with the announced one, so an old release cannot be passed off as a new one.
+- **Installing** starts only after a click (tray or window), because the restart loses the progress of a file below the threshold. `begin_install` lets only one click through. The installer is downloaded to memory and verified first; a failure there leaves the app running and the update on offer.
+- **Handing over:** `Update::install` ends the process with `std::process::exit`, so neither `ExitRequested` nor `RunEvent::Exit` comes. `hand_over_to_installer` therefore first stops the scrobbler and waits for its last write, as "Quit" does, and saves the window state. If the installer cannot be started, a message box follows and the app restarts, because the scrobbler cannot be started again.
+- **TLS** is `native-tls` (Schannel), so its fixes come with Windows Update. The updater ignores the system proxy set in Windows, because the `system-proxy` feature is off.
 
 ## Commands — `commands.rs`
 
@@ -193,6 +205,8 @@ The tray has a "Show window" / "Quit" menu (right button only), shows the window
 | `check_file_name_regex(pattern)` | what is wrong with the pattern, `null` when it is valid |
 | `import_csv(path)` | number of scrobbles added |
 | `open_data_dir`, `open_log_dir` | nothing; open Explorer on the folder of the database in use / the logs |
+| `get_update_status` | `UpdateStatus` |
+| `install_update` | nothing, at once; the outcome comes as `update-changed` |
 
 Commands are thin; logic belongs in `db/`. Database commands are `async` and go through `db::with_db`, because a plain `fn` command runs on the main thread. Those that can fail return `Result<T, AppError>`; `AppError` (`error.rs`) serializes to its message text.
 
@@ -244,9 +258,9 @@ Header `FileName,Count,Title,VideoDuration,Date,Location`; only `FileName` is re
 
 ## Frontend data flow — `src/`
 
-`MainPage` starts two Pinia stores; components read them, and everything from Rust passes through `src/services/tauri.ts`, which parses it with the Zod schemas in `src/types/`.
+`MainPage` starts three Pinia stores; components read them, and everything from Rust passes through `src/services/tauri.ts`, which parses it with the Zod schemas in `src/types/`.
 
-- **`stores/status`** subscribes to `status-changed` first and only then calls `get_status`, so no change is lost in between.
+- **`stores/status`** subscribes to `status-changed` first and only then calls `get_status`, so no change is lost in between. **`stores/update`** does the same with `update-changed`.
 - **`stores/stats`** holds one `query` (filters, pages, sorting) and the data loaded with it. `load` commits both together and only on success, so a failure leaves the old rows and the old query in place. Requests are numbered; only the latest may change the state. It supersedes the one still in flight, so it starts from that one's query and also reloads its parts; otherwise sorting while new filters load would lose them. A page clicked at such a moment becomes the first one, because its number belongs to the old list.
 - **Filters apply by themselves** (`pages/main/useFiltersForm.ts`): the regex 400 ms after typing stops or on Enter, the rest at once. `applyFilters` first asks `check_file_name_regex`; an invalid regex only sets `fileNameRegexError`, shown under the field, and nothing is loaded. Checks are numbered like loads. Unchanged filters load nothing, so the page stays, unless the last load failed.
 - **`stores/theme`** holds the choice System / Light / Dark (`localStorage`). `main.ts` creates it before mounting, so the `.dark` class is there before anything is drawn. `setWindowTheme` colours the title bar; on Windows, Tauri passes the theme on to WebView2, so `prefers-color-scheme` is the theme of Windows only while the choice is System.
@@ -263,4 +277,3 @@ Ordinary debt with a known direction. Don't cite it as precedent. UI wishes and 
 
 - Tracks of an audio CD are told apart, but all stored with the drive as `file_name` (`H:\`). Their `location` does not help: VLC gives every track the same address (`cdda:///H:\`), so only the title tells the rows apart. Planned: editing scrobbles.
 - A start-up failure shows no dialog, only `startup-error.txt` and the log.
-- There is no updater.

@@ -9,6 +9,7 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "tauri:dev": "tauri dev --config src-tauri/tauri.dev.conf.json",
+    "tauri:release": "node scripts/release-build.mjs",
     "test:unit": "vitest run",
     "type-check": "vue-tsc --build --force",
     "lint": "eslint .",

@@ -24,13 +24,13 @@ ordering. Never format by hand, and never file a review finding the linter would
 
 | Location | Holds |
 |---|---|
-| `src/types/` | **Zod schemas of the Rust contract** — status, scrobble, grouped-by-file, by period, total time, filters |
+| `src/types/` | **Zod schemas of the Rust contract** — status, scrobble, grouped-by-file, by period, total time, filters, update |
 | `src/services/tauri.ts` | **the only module calling `invoke` / `listen`** from `@tauri-apps/api` |
-| `src/stores/` | Pinia stores — `status` (event-driven), `stats` (filters + data + measure of the bars), `theme` (System / Light / Dark) |
+| `src/stores/` | Pinia stores — `status` (event-driven), `stats` (filters + data + measure of the bars), `update` (event-driven), `theme` (System / Light / Dark) |
 | `src/lib/` | pure utilities reused across the app — `cn()`, time formatting, filter → UTC, TanStack sorting → `sort`, `localStorage` (`storage.ts`), plays or time (`measure.ts`), ranges and bars of the chart (`periods.ts`), its axis (`chartScale.ts`) |
 | `src/composables/` | reactive logic reused by stores/components — `useLiveRefresh` (refetch on `scrobbles-changed` while visible) |
 | `src/components/ui/` | shadcn-vue primitives — **generated** |
-| `src/pages/main/` | the main window: `MainPage`, `StatusCard` (+ `statusMessages.ts`, which messages to show), `FiltersForm` + `DateField`, `TotalTime`, `MeasureSwitch`, `PeriodChart` (range, arrows, folding) + `PeriodBars` (bars and axis), `ValueBar` (a value on a pale bar, in the chart and in Files), `CsvImportButton`, `ThemeSwitch`, generic `DataTable` + `SortableHeader`, `columns.ts` (History / Files column definitions and widths), `rowGroups.ts` (headings between rows), `useFiltersForm.ts` (when the filters apply), `importFolder.ts` (the last CSV folder) |
+| `src/pages/main/` | the main window: `MainPage`, `UpdateAlert` (a newer version), `StatusCard` (+ `statusMessages.ts`, which messages to show), `FiltersForm` + `DateField`, `TotalTime`, `MeasureSwitch`, `PeriodChart` (range, arrows, folding) + `PeriodBars` (bars and axis), `ValueBar` (a value on a pale bar, in the chart and in Files), `CsvImportButton`, `ThemeSwitch`, generic `DataTable` + `SortableHeader`, `columns.ts` (History / Files column definitions and widths), `rowGroups.ts` (headings between rows), `useFiltersForm.ts` (when the filters apply), `importFolder.ts` (the last CSV folder) |
 
 There is one window, so there are no feature slices yet. When a second window or a stats area
 appears, give it its own folder under `src/pages/`; code used by several pages is promoted to

@@ -24,9 +24,13 @@ pnpm tauri build
 
 It runs `pnpm build` (type-check + Vite), compiles Rust in release mode and packs the installer. The first run takes minutes. It only builds; nothing is installed or launched.
 
+This one is for trying things out. A release is built with `pnpm tauri:release`, which adds `src-tauri/tauri.release.conf.json` (`createUpdaterArtifacts`) and so also signs the installer; see [Updates](#updates).
+
 | Output | Path |
 |---|---|
 | Installer | `src-tauri/target/release/bundle/nsis/Vidzi_{VERSION}_x64-setup.exe` |
+| Signature of the installer (only `pnpm tauri:release`) | the same path + `.sig` |
+| `latest.json` (only `pnpm tauri:release`) | `src-tauri/target/release/bundle/nsis/latest.json` |
 | Bare exe | `src-tauri/target/release/vidzi.exe` |
 | Generated NSIS script (for inspection) | `src-tauri/target/release/nsis/x64/installer.nsi` |
 
@@ -68,6 +72,31 @@ Chosen in the installer, not in the app: the checkbox "Start Vidzi with Windows"
 
 The installer offers "Uninstall before installing" (preselected) or "Do not uninstall". Both keep the settings and the database, unless "Delete the application data" is ticked in the uninstaller. Either way the last page asks about autostart again.
 
+This is about running the installer by hand. An update started in the app runs it with `/P /UPDATE /R`: only a progress bar, autostart and shortcuts stay as they are, and the app starts again.
+
+## Updates
+
+Installed copies read `https://github.com/MarcinSkic/vidzi/releases/latest/download/latest.json` (how: `updater.rs`, [architectural_patterns.md](architectural_patterns.md)). So every release must have `latest.json` and the installer it points to, and a release without them breaks updating until the next one. Versions up to 1.2.0 have no updater; from those the user installs by hand.
+
+### The signing key
+
+Without the private key **or** its password, installed copies accept no further update, and everybody has to install a version with a new key by hand.
+
+- Private key: `%USERPROFILE%\.tauri\vidzi.key`, encrypted with a password, never in the repo. The user keeps a copy of the file and the password in a password manager. **Claude neither reads the key nor asks for the password.**
+- Public key: `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`.
+- Created once, by the user: `pnpm tauri signer generate -w "$env:USERPROFILE\.tauri\vidzi.key"`.
+- It is not Authenticode, so SmartScreen may still warn about an installer downloaded by hand.
+
+### The release build
+
+The user runs it in their own terminal, because it asks for the password of the key:
+
+```powershell
+pnpm tauri:release
+```
+
+`scripts/release-build.mjs` takes the key from the path above, asks for the password (the Tauri CLI would not), signs a small file to check both against `pubkey`, builds, then runs `scripts/latest-json.mjs`, which writes `latest.json` and refuses a signature made for another version. A missing key, a wrong password or a key that does not match `pubkey` stops it before the build.
+
 ## Moving from VLC Tracker
 
 Vidzi and its C# predecessor share no files: each has its own settings and its own database, so they may run side by side, each recording plays in its own. The old one can be uninstalled whenever the user likes (Windows Settings → Apps → VlcTracker).
@@ -90,3 +119,4 @@ Attach to every GitHub release:
 | File | Platform |
 |---|---|
 | `src-tauri/target/release/bundle/nsis/Vidzi_{VERSION}_x64-setup.exe` (version without the `v`) | Windows x64 |
+| `src-tauri/target/release/bundle/nsis/latest.json` | read by the updater |

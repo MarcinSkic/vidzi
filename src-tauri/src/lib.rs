@@ -11,6 +11,7 @@ pub mod settings;
 pub mod status;
 pub mod time;
 mod tray;
+mod updater;
 pub mod vlc;
 
 use std::path::Path;
@@ -24,11 +25,13 @@ use tauri::{
 };
 use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
 use tauri_plugin_window_state::StateFlags;
+use tokio::sync::oneshot;
 
 use crate::paths::AppDirs;
 use crate::scrobbler::service::ScrobblerHandle;
 use crate::settings::{LogLevel, Settings};
 use crate::status::StatusState;
+use crate::updater::UpdaterState;
 
 /// Label of the only window, as declared in `tauri.conf.json` (`app.windows`). The window has
 /// `"create": false` there: `init` builds it last, after the D7 safety net and the app state.
@@ -70,6 +73,8 @@ pub fn run() {
             commands::import_csv,
             commands::open_data_dir,
             commands::open_log_dir,
+            commands::get_update_status,
+            commands::install_update,
         ])
         // `setup` runs once, after the plugins above, when the event loop starts.
         // Tauri turns an `Err` returned from here into a panic, so instead we report the
@@ -134,23 +139,29 @@ fn on_exit_requested(app: &AppHandle, code: Option<i32>, api: &ExitRequestApi) {
     // the wait runs as a task. `move` gives the task its own `AppHandle` clone and `done`.
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        match tokio::time::timeout(EXIT_FLUSH_TIMEOUT, done).await {
-            // `Err` inside `Ok` = the task ended without reporting (it panicked) — also done.
-            Ok(_) => log::info!("Scrobbler finished, exiting"),
-            Err(_) => log::warn!(
-                "Scrobbler did not stop within {} s, exiting anyway",
-                EXIT_FLUSH_TIMEOUT.as_secs()
-            ),
-        }
+        wait_for_scrobbler(done).await;
         app.exit(code);
     });
 }
 
+/// Waits for the final flush after [`ScrobblerHandle::stop`], but no longer than
+/// `EXIT_FLUSH_TIMEOUT`. Also used before an update, which ends the app in its own way.
+pub(crate) async fn wait_for_scrobbler(done: oneshot::Receiver<()>) {
+    match tokio::time::timeout(EXIT_FLUSH_TIMEOUT, done).await {
+        // `Err` inside `Ok` = the task ended without reporting (it panicked) — also done.
+        Ok(_) => log::info!("Scrobbler finished, exiting"),
+        Err(_) => log::warn!(
+            "Scrobbler did not stop within {} s, exiting anyway",
+            EXIT_FLUSH_TIMEOUT.as_secs()
+        ),
+    }
+}
+
 /// Start-up work, in order: dev check → directories → settings → logging → database →
-/// status → tray → scrobbler → window. Settings come before logging because they decide the
-/// log level. A failure before the scrobbler leaves no poller running. The window comes last:
-/// nothing (not even WebView2's cache) is created before the dev check, and every command the
-/// page can call finds its state already managed.
+/// status → tray → scrobbler → window → updates. Settings come before logging because they
+/// decide the log level. A failure before the scrobbler leaves no poller running. The window
+/// comes after all state: nothing (not even WebView2's cache) is created before the dev check,
+/// and every command the page can call finds its state already managed.
 fn init(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     // Before anything touches the disk: a debug build with the release identifier would
     // otherwise create and use the release directories.
@@ -196,7 +207,11 @@ fn init(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     app.manage(status.clone());
     // The product name (not hard-coded): "Vidzi (dev)" in dev, and the name may change.
     let tooltip = tray::tooltip_text(&app.package_info().name, &status.snapshot());
-    tray::create(app, &tooltip)?;
+    // Before the tray, whose menu shows it.
+    app.manage(UpdaterState::default());
+    // Only in release builds: development must not offer to replace itself with a release.
+    let has_updater = !cfg!(debug_assertions);
+    tray::create(app, &tooltip, has_updater)?;
     let scrobbler = scrobbler::service::start(app.handle(), &loaded.settings, status)?;
     app.manage(scrobbler);
     app.manage(loaded);
@@ -207,6 +222,11 @@ fn init(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     // above would no longer keep a debug build out of the release directories.
     app.handle().plugin(window_state_plugin())?;
     create_main_window(app)?;
+    if has_updater {
+        app.handle()
+            .plugin(tauri_plugin_updater::Builder::new().build())?;
+        updater::start(app.handle());
+    }
     Ok(())
 }
 
@@ -262,13 +282,16 @@ fn report_startup_failure(app: &App, error: &str) {
 }
 
 /// Remembers the window in `app_config_dir()\.window-state.json` (next to `settings.json`).
-/// Without `StateFlags::VISIBLE`, which would show the window at every start.
 fn window_state_plugin<R: Runtime>() -> TauriPlugin<R> {
-    // `|` joins the flags into one set.
-    let flags = StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED;
     tauri_plugin_window_state::Builder::new()
-        .with_state_flags(flags)
+        .with_state_flags(window_state_flags())
         .build()
+}
+
+/// What is remembered. Without `StateFlags::VISIBLE`, which would show the window at every start.
+pub(crate) fn window_state_flags() -> StateFlags {
+    // `|` joins the flags into one set.
+    StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED
 }
 
 /// File logging in `app_log_dir()`, plus the console in debug builds.

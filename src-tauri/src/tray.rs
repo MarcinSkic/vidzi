@@ -2,24 +2,39 @@ use std::sync::{Mutex, PoisonError};
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
-use tauri::{App, AppHandle, Manager};
+use tauri::{App, AppHandle, Manager, Wry};
 
 use crate::status::{Status, StatusState};
+use crate::updater::{self, UpdateStatus, UpdaterState};
 
 /// Tray icon id, used to look the icon up again (`app.tray_by_id`) to update the tooltip.
 pub const TRAY_ID: &str = "main";
 
 const MENU_SHOW: &str = "show";
+const MENU_UPDATE: &str = "update";
 const MENU_QUIT: &str = "quit";
 
 /// Windows keeps at most 128 UTF-16 code units of a tray tooltip, the closing NUL included.
 const TOOLTIP_MAX_UTF16: usize = 127;
 
-/// Creates the tray icon with its menu ("Show window", "Quit") and the first tooltip.
-pub fn create(app: &App, tooltip: &str) -> Result<(), Box<dyn std::error::Error>> {
+/// Creates the tray icon with its menu ("Show window", "Check for updates", "Quit") and the first
+/// tooltip. Without `has_updater` (debug builds) the item about updates is left out.
+pub fn create(
+    app: &App,
+    tooltip: &str,
+    has_updater: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let show = MenuItem::with_id(app, MENU_SHOW, "Show window", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, MENU_QUIT, "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &quit])?;
+    let menu = if has_updater {
+        let (text, is_enabled) = update_item(&UpdateStatus::Idle);
+        let update = MenuItem::with_id(app, MENU_UPDATE, text, is_enabled, None::<&str>)?;
+        let menu = Menu::with_items(app, &[&show, &update, &quit])?;
+        app.manage(UpdateMenuItem(update));
+        menu
+    } else {
+        Menu::with_items(app, &[&show, &quit])?
+    };
 
     // The app icon comes from `bundle.icon` in tauri.conf.json; `None` would mean
     // a broken build config, so we fail the start-up with a clear message.
@@ -39,6 +54,7 @@ pub fn create(app: &App, tooltip: &str) -> Result<(), Box<dyn std::error::Error>
         // passed in by Tauri, so the closure doesn't need to capture anything.
         .on_menu_event(|app, event| match event.id.as_ref() {
             MENU_SHOW => crate::show_main_window(app),
+            MENU_UPDATE => updater::on_tray_item_clicked(app),
             MENU_QUIT => app.exit(0),
             _ => {}
         })
@@ -56,6 +72,48 @@ pub fn create(app: &App, tooltip: &str) -> Result<(), Box<dyn std::error::Error>
     app.manage(AppliedTooltip(Mutex::new(tooltip.to_string())));
 
     Ok(())
+}
+
+/// The item about updates, managed as Tauri state because its text changes. `Wry` is Tauri's
+/// standard window library; the type of a menu item names it.
+struct UpdateMenuItem(MenuItem<Wry>);
+
+/// Brings the item about updates up to date, on the main thread and without waiting for it, as
+/// [`refresh_tooltip`] does.
+pub fn refresh_update_item(app: &AppHandle) {
+    let handle = app.clone();
+    let queued = app.run_on_main_thread(move || {
+        let (Some(updater), Some(item)) = (
+            handle.try_state::<UpdaterState>(),
+            handle.try_state::<UpdateMenuItem>(),
+        ) else {
+            return;
+        };
+        let (text, is_enabled) = update_item(&updater.snapshot());
+        // `and_then`: the second call only if the first one worked.
+        let result = item
+            .0
+            .set_text(text)
+            .and_then(|()| item.0.set_enabled(is_enabled));
+        if let Err(error) = result {
+            log::warn!("Cannot update the tray menu: {error}");
+        }
+    });
+    if let Err(error) = queued {
+        log::debug!("Cannot queue a tray menu update: {error}");
+    }
+}
+
+/// The text of the item about updates, and whether it can be clicked.
+fn update_item(status: &UpdateStatus) -> (String, bool) {
+    match status {
+        UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::CheckFailed { .. } => {
+            ("Check for updates".to_string(), true)
+        }
+        UpdateStatus::Checking => ("Checking for updates…".to_string(), false),
+        UpdateStatus::Available { version, .. } => (format!("Install update {version}"), true),
+        UpdateStatus::Installing { version } => (format!("Installing update {version}…"), false),
+    }
 }
 
 /// The tooltip text last given to the tray, managed as Tauri state. Read and written only on
@@ -279,6 +337,27 @@ mod tests {
         assert!(utf16_len(&text) <= 127, "{text}");
         assert!(text.starts_with("Vidzi\nScrobble progress: 72s/63s ✓\nVery long"));
         assert!(text.ends_with("…\n+12 more"), "{text}");
+    }
+
+    #[test]
+    fn update_item_follows_the_state() {
+        let version = "1.3.0".to_string();
+        assert_eq!(
+            update_item(&UpdateStatus::Idle),
+            ("Check for updates".to_string(), true)
+        );
+        let available = UpdateStatus::Available {
+            version: version.clone(),
+            error: None,
+        };
+        assert_eq!(
+            update_item(&available),
+            ("Install update 1.3.0".to_string(), true)
+        );
+        assert_eq!(
+            update_item(&UpdateStatus::Installing { version }),
+            ("Installing update 1.3.0…".to_string(), false)
+        );
     }
 
     #[test]

@@ -6,6 +6,7 @@ import type { UnlistenFn } from '@tauri-apps/api/event'
 import type { FilesSort, Filters, HistorySort, PageRequest, Period } from '@/types/query'
 import type { FilesPage, ScrobblesByPeriod, ScrobblesPage, TotalTime } from '@/types/scrobbles'
 import type { Status } from '@/types/status'
+import type { UpdateStatus } from '@/types/update'
 import { getName } from '@tauri-apps/api/app'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
@@ -15,10 +16,12 @@ import { error as logErrorToFile } from '@tauri-apps/plugin-log'
 import { z } from 'zod'
 import { filesPageSchema, scrobblesByPeriodSchema, scrobblesPageSchema, totalTimeSchema } from '@/types/scrobbles'
 import { statusSchema } from '@/types/status'
+import { updateStatusSchema } from '@/types/update'
 
 const STATUS_CHANGED_EVENT = 'status-changed'
 const SCROBBLES_CHANGED_EVENT = 'scrobbles-changed'
 const WINDOW_SHOWN_EVENT = 'window-shown'
+const UPDATE_CHANGED_EVENT = 'update-changed'
 
 /** The product name: "Vidzi", or "Vidzi (dev)" in development. */
 export async function getAppName(): Promise<string> {
@@ -27,6 +30,15 @@ export async function getAppName(): Promise<string> {
 
 export async function getStatus(): Promise<Status> {
   return statusSchema.parse(await invoke<unknown>('get_status'))
+}
+
+export async function getUpdateStatus(): Promise<UpdateStatus> {
+  return updateStatusSchema.parse(await invoke<unknown>('get_update_status'))
+}
+
+/** Resolves as soon as it has started; the outcome comes through `onUpdateChanged`. */
+export async function installUpdate(): Promise<void> {
+  await invoke('install_update')
 }
 
 export async function getScrobbles(filters: Filters, page: PageRequest, sort: HistorySort | null): Promise<ScrobblesPage> {
@@ -90,6 +102,16 @@ export function onStatusChanged(handler: (status: Status) => void): Promise<Unli
       handler(parsed.data)
     else
       logError(`Invalid ${STATUS_CHANGED_EVENT} payload: ${parsed.error.message}`)
+  })
+}
+
+export function onUpdateChanged(handler: (status: UpdateStatus) => void): Promise<UnlistenFn> {
+  return listen<unknown>(UPDATE_CHANGED_EVENT, (event) => {
+    const parsed = updateStatusSchema.safeParse(event.payload)
+    if (parsed.success)
+      handler(parsed.data)
+    else
+      logError(`Invalid ${UPDATE_CHANGED_EVENT} payload: ${parsed.error.message}`)
   })
 }
 

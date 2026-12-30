@@ -31,12 +31,13 @@ vidzi/
 ├── src/                             ← Vue 3 frontend (main.ts, App.vue)
 │   ├── types/                       ← Zod schemas of the Rust contract
 │   ├── services/tauri.ts            ← the only place calling invoke/listen
-│   ├── stores/                      ← Pinia: status (events), stats (filters + data), theme (System / Light / Dark)
+│   ├── stores/                      ← Pinia: status (events), stats (filters + data), update (events), theme (System / Light / Dark)
 │   ├── composables/                 ← useLiveRefresh
 │   ├── lib/                         ← pure helpers: cn, time, filters, sorting, errors, storage, chart (periods, scale, measure)
 │   ├── components/ui/               ← shadcn-vue (generated)
 │   └── pages/main/                  ← the only window
 ├── vlc/, mpv/                       ← vidzi.lua, vidzi-ipc.lua (the user copies them to the player), README.md
+├── scripts/                         ← release-build.mjs (pnpm tauri:release), latest-json.mjs
 ├── src-tauri/                       ← Rust crate (lib `vidzi_lib`), run cargo from here
 │   ├── Cargo.toml, tauri.conf.json, tauri.dev.conf.json, capabilities/, icons/
 │   ├── examples/                    ← dump_stats
@@ -51,6 +52,7 @@ vidzi/
 │       ├── media_source.rs          ← address → location + source (file/stream/disc); Player
 │       ├── commands.rs              ← everything the window can invoke
 │       ├── status.rs, tray.rs       ← live status → event + tooltip
+│       ├── updater.rs               ← updates from GitHub Releases
 │       ├── settings.rs, paths.rs    ← settings.json, data directories
 │       └── error.rs, time.rs
 └── .claude/                         ← Claude setup (docs, agents, skills, plans)
@@ -58,7 +60,7 @@ vidzi/
 
 ## Tech Stack
 
-- Rust (stable, `x86_64-pc-windows-msvc`), Tauri 2 (with its tray icon) and the single-instance, log, dialog and window-state plugins; `serde`, `rusqlite` (bundled SQLite) + `rusqlite_migration` (a version pair — bump together), `reqwest`, `tokio`, `chrono`, `thiserror`
+- Rust (stable, `x86_64-pc-windows-msvc`), Tauri 2 (with its tray icon) and the single-instance, log, dialog, window-state and updater plugins; `serde`, `rusqlite` (bundled SQLite) + `rusqlite_migration` (a version pair — bump together), `reqwest`, `tokio`, `chrono`, `thiserror`
 - Vue 3 + TypeScript + Vite, Tailwind + shadcn-vue, TanStack Table, Pinia, Zod, ESLint `@antfu/eslint-config`, Vitest; package manager **pnpm**
 - Tauri is pinned to one minor on both sides — `tauri = "~2.x"` in `Cargo.toml`, `@tauri-apps/api` / `@tauri-apps/cli` `~2.x.0` in `package.json` — and always bumped together (the Tauri CLI refuses a major.minor mismatch). The same goes for the log and dialog plugins and their npm packages
 - Version source of truth: `src-tauri/Cargo.toml` (D10); identifier `me.skic.vidzi`, `productName` `Vidzi`, exe `vidzi.exe` (D11)
@@ -71,6 +73,7 @@ vidzi/
 pnpm install
 pnpm tauri:dev                      # run the app (Vite + Rust debug build, dev identifier)
 pnpm tauri build                    # release build + NSIS installer (takes minutes)
+pnpm tauri:release                  # the same, signed for the updater; only the user runs it (password)
 pnpm lint                           # eslint;  pnpm lint:fix to fix
 pnpm type-check                     # vue-tsc
 pnpm test:unit                      # Vitest, single run; pnpm vitest run <path> to scope it
@@ -95,6 +98,7 @@ The first Rust build takes minutes; later builds are incremental. Installer deta
 - **mpv** needs the line `input-ipc-server=vidzi-mpv-main` in `mpv.conf`, which covers the first window; several need the script `mpv/vidzi-ipc.lua` ([mpv/README.md](mpv/README.md)).
 - Neither the app nor the installer copies the scripts. The app warns when mpv is not tracked at all and when some windows of a player are skipped.
 - One instance at a time: a second launch shows the window of the first. Closing the window hides it to the tray; a double click on the tray icon shows it, the menu is under the right button, "Quit" in it ends the app. The theme (System / Light / Dark) is chosen in the window and kept in its `localStorage`, not in `settings.json`.
+- **Updates** (release builds only): the app asks GitHub at start-up and once a day; an update is installed only after a click in the tray menu or in the window. The signing key is the user's and stays out of the repo — [.claude/docs/build.md](.claude/docs/build.md#updates).
 
 ## Key Conventions
 

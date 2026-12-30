@@ -12,6 +12,7 @@ import { formatLocalDay } from '@/lib/time'
 import { getAppName, logError, openDataDir, openLogDir } from '@/services/tauri'
 import { useStatsStore } from '@/stores/stats'
 import { useStatusStore } from '@/stores/status'
+import { useUpdateStore } from '@/stores/update'
 import { filesColumns, historyColumns } from './columns'
 import CsvImportButton from './CsvImportButton.vue'
 import DataTable from './DataTable.vue'
@@ -21,9 +22,11 @@ import PeriodChart from './PeriodChart.vue'
 import StatusCard from './StatusCard.vue'
 import ThemeSwitch from './ThemeSwitch.vue'
 import TotalTime from './TotalTime.vue'
+import UpdateAlert from './UpdateAlert.vue'
 
 const statusStore = useStatusStore()
 const stats = useStatsStore()
+const updateStore = useUpdateStore()
 
 const appName = ref('Vidzi')
 const filtersForm = useTemplateRef('filtersForm')
@@ -36,6 +39,7 @@ onMounted(() => {
   void loadAppName()
   void statusStore.start()
   void stats.start()
+  void updateStore.start()
 })
 
 async function loadAppName(): Promise<void> {
@@ -100,6 +104,8 @@ function onFilesSorting(next: SortingState): void {
         <ThemeSwitch />
       </div>
     </header>
+
+    <UpdateAlert />
 
     <StatusCard />
 
