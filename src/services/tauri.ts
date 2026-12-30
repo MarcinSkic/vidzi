@@ -3,7 +3,7 @@
 // command errors (a rejected promise with the `AppError` message) propagate to the caller.
 
 import type { UnlistenFn } from '@tauri-apps/api/event'
-import type { DiscordConfig, ShownText } from '@/types/discord'
+import type { AnilistEntry, DiscordConfig, EpisodePreview, ShownText } from '@/types/discord'
 import type { FilesSort, Filters, HistorySort, PageRequest, Period } from '@/types/query'
 import type { FilesPage, ScrobblesByPeriod, ScrobblesPage, TotalTime } from '@/types/scrobbles'
 import type { Status } from '@/types/status'
@@ -15,7 +15,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
 import { error as logErrorToFile } from '@tauri-apps/plugin-log'
 import { z } from 'zod'
-import { discordConfigSchema } from '@/types/discord'
+import { anilistEntrySchema, discordConfigSchema, episodePreviewSchema } from '@/types/discord'
 import { filesPageSchema, scrobblesByPeriodSchema, scrobblesPageSchema, totalTimeSchema } from '@/types/scrobbles'
 import { statusSchema } from '@/types/status'
 import { updateStatusSchema } from '@/types/update'
@@ -48,7 +48,7 @@ export async function getDiscordConfig(): Promise<DiscordConfig> {
   return discordConfigSchema.parse(await invoke<unknown>('get_discord_config'))
 }
 
-// The four changes return nothing; the new state comes through `onDiscordChanged`.
+// The five changes return nothing; the new state comes through `onDiscordChanged`.
 
 /** Off works at once, even when this rejects because it could not be saved. */
 export async function setDiscordEnabled(enabled: boolean): Promise<void> {
@@ -66,6 +66,21 @@ export async function setDiscordFolderText(path: string, shownText: ShownText): 
 
 export async function removeDiscordFolder(path: string): Promise<void> {
   await invoke('remove_discord_folder', { path })
+}
+
+/** Also switches the folder to AniList. The title changes in every folder with the same entry. */
+export async function setDiscordFolderAnilist(path: string, entry: AnilistEntry, episodeRegex: string): Promise<void> {
+  await invoke('set_discord_folder_anilist', { path, entry, episodeRegex })
+}
+
+/** Asks AniList and saves nothing. */
+export async function fetchAnilistEntry(link: string): Promise<AnilistEntry> {
+  return anilistEntrySchema.parse(await invoke<unknown>('fetch_anilist_entry', { link }))
+}
+
+/** A rejection can quote the pattern, so its message must not be logged. */
+export async function previewEpisodes(path: string, regex: string): Promise<EpisodePreview> {
+  return episodePreviewSchema.parse(await invoke<unknown>('preview_episodes', { path, regex }))
 }
 
 export async function getScrobbles(filters: Filters, page: PageRequest, sort: HistorySort | null): Promise<ScrobblesPage> {

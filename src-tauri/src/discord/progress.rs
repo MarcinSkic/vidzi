@@ -4,6 +4,7 @@
 
 use std::time::{Duration, Instant};
 
+use super::presence::Content;
 use crate::scrobbler::engine::PlaybackPosition;
 
 /// The start moves a little with every answer (a player gives its position with a delay, and VLC
@@ -53,8 +54,8 @@ impl Times {
 #[derive(Clone, PartialEq)]
 #[cfg_attr(test, derive(Debug))]
 pub struct Shown {
-    pub text: String,
-    /// Tells apart files with the same text, e.g. the same title. Only compared here, never sent
+    pub content: Content,
+    /// Tells apart files with the same content, e.g. the same title. Only compared here, never sent
     /// to Discord. Not the id of the scrobble: every loop makes a new one, so a short file played
     /// in a loop would get around [`CORRECTION_INTERVAL`].
     pub location: Option<String>,
@@ -80,10 +81,10 @@ impl Sent {
         if *wanted == self.last {
             return false;
         }
-        // The same file, so only the times differ. Anything else (another file or text, or nothing
-        // to show any more) never waits.
+        // The same file, so only the times differ. Anything else (another file, text, episode or
+        // cover, or nothing to show any more) never waits.
         if let (Some(last), Some(wanted)) = (&self.last, wanted)
-            && last.text == wanted.text
+            && last.content == wanted.content
             && last.location == wanted.location
         {
             let is_close = match (&last.times, &wanted.times) {
@@ -130,7 +131,7 @@ mod tests {
 
     fn shown(text: &str, times: Option<Times>) -> Option<Shown> {
         Some(Shown {
-            text: text.to_string(),
+            content: Content::only_text(text),
             location: Some(r"F:\Anime\a1.mkv".to_string()),
             times,
         })
@@ -266,6 +267,21 @@ mod tests {
             assert!(run.accepts(1.1, next_file("a1", new_times)));
             assert!(!run.accepts(1.2, next_file("a1", new_times)));
         }
+    }
+
+    #[test]
+    fn another_episode_or_cover_never_waits() {
+        let mut run = Run::new();
+        run.accepts_position(0.0, 0.0);
+        assert!(run.accepts_position(1.0, 50.0));
+        let mut wanted = shown("a1", Some(times(1.1, 50.1, 100.0))).unwrap();
+        wanted.content.state = Some("Episode 2".to_string());
+        assert!(run.accepts(1.1, Some(wanted.clone())));
+        assert!(!run.accepts(1.2, Some(wanted.clone())));
+        wanted.content.cover_url = Some("https://s4.anilist.co/a.jpg".to_string());
+        assert!(run.accepts(1.3, Some(wanted.clone())));
+        wanted.content.state = None;
+        assert!(run.accepts(1.4, Some(wanted)));
     }
 
     #[test]

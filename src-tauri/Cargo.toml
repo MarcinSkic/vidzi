@@ -49,10 +49,11 @@ regex = "1"
 chrono = { version = "0.4", features = ["serde"] }
 csv = "1"
 uuid = { version = "1", features = ["v4"] }
-# HTTP client for VLC's web interface, and its `Url` for `media_source`. Plain HTTP to localhost
-# only, so no HTTP/2 and no system proxy (default features would also compile in rustls with a C
-# crypto library). TLS comes in only through tauri-plugin-updater.
-reqwest = { version = "0.13", default-features = false }
+# HTTP client for VLC's web interface (plain HTTP to localhost) and for AniList (HTTPS, #35), and its
+# `Url` for `media_source`. Neither needs HTTP/2 or the system proxy, and the default features would
+# also compile in rustls with a C crypto library. `native-tls` = Schannel, the TLS of Windows, the
+# same as in tauri-plugin-updater.
+reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
 # Shows on Discord what is being watched (#22), through the named pipe of the Discord app. Its calls
 # block without a time limit, so they stay on the thread in `discord/client.rs`.
 discord-rich-presence = "1.2"

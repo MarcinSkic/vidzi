@@ -55,9 +55,9 @@ async function setFolderText(path: string, shownText: ShownText): Promise<void> 
     await discord.setFolderText(path, shownText)
   }
   catch (error) {
-    const message = errorMessage(error)
-    logError(`Changing the text of a Discord folder failed: ${message}`)
-    toast.error(`Could not change the folder: ${message}`)
+    // Without the message, as above.
+    logError('Changing the text of a Discord folder failed')
+    toast.error(`Could not change the folder: ${errorMessage(error)}`)
   }
 }
 
@@ -92,9 +92,10 @@ async function removeFolder(path: string): Promise<void> {
         <span aria-hidden="true" class="text-sm text-muted-foreground">{{ discord.config.enabled ? 'On' : 'Off' }}</span>
       </div>
       <p id="discord-explanation" class="text-sm text-muted-foreground">
-        While a file plays, your Discord profile shows its name or title. Only files from the folders
-        below and their subfolders are shown. For a folder inside another, the setting of the inner one
-        applies.
+        While a file plays, your Discord profile shows its name, its title, or the anime from AniList
+        that you choose for the folder, with its cover and the episode number. Only files from the
+        folders below and their subfolders are shown. For a folder inside another, the setting of the
+        inner one applies.
       </p>
     </div>
 

@@ -1,3 +1,4 @@
+mod anilist;
 mod commands;
 pub mod db;
 mod discord;
@@ -84,6 +85,9 @@ pub fn run() {
             commands::add_discord_folders,
             commands::set_discord_folder_text,
             commands::remove_discord_folder,
+            commands::fetch_anilist_entry,
+            commands::set_discord_folder_anilist,
+            commands::preview_episodes,
         ])
         // `setup` runs once, after the plugins above, when the event loop starts.
         // Tauri turns an `Err` returned from here into a panic, so instead we report the

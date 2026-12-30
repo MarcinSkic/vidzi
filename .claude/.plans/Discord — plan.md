@@ -125,3 +125,51 @@ Kolejny commit na `feat/discord-presence`, bez nowych crate'ów i paczek npm.
 
 ## Do sprawdzenia ręcznie
 Pasek w mpv i VLC, przewinięcie, pauza i wznowienie, zapętlenie, następny plik, radio lub transmisja, restart Discorda w trakcie.
+
+---
+
+# Część 4: AniList dla folderów (#35)
+
+> Zaakceptowana 2026-12-30.
+
+Reszta czeka w issues: #18, #37, #38, #39, #40.
+Gałąź `feat/discord-anilist`. Bez nowych crate'ów i paczek npm.
+
+## Zachowanie
+- Przy folderze jest trzeci wybór: „File name / Title / **AniList**”. Pod wierszem rozwija się formularz: link → „Fetch” → okładka, tytuł do poprawienia i regex odcinka → „Save”. Do zapisu nic się na Discordzie nie zmienia.
+- Na Discordzie: tytuł, pod nim „Episode 2”, okładka i pasek czasu. Bez numeru w nazwie → bez drugiej linii. Bez okładki → bez obrazka.
+- Przełączenie na „File name” i z powrotem nie gubi wpisu AniList.
+- AniList dostaje tylko numer wpisu, i tylko po kliknięciu „Fetch”. Nigdy nazwy pliku ani ścieżki.
+
+## Faza 0: próba na Twoim Discordzie (przed kodem)
+1. Mały skrypt Node w katalogu tymczasowym pokazuje przez chwilę „BanG Dream! 2nd Season”, „Episode 2” i okładkę (wpis 101633). Znajomi mogą to zobaczyć.
+2. Sprawdzamy: czy Discord przyjmuje adres okładki z AniList, jak przycina pionowy obrazek i który rozmiar wygląda dobrze. Jeśli okładka nie przejdzie, wracam do Ciebie przed dalszą pracą.
+
+## Faza 1: Rust
+3. `db/mod.rs`, migracja v4: tabela `anilist_entries` (`id` z AniList, `title`, `cover_url`, `fetched_at`). `discord_folders` trzeba przepisać do nowej tabeli, bo stary `CHECK` nie zna wartości `anilist`; dochodzą `anilist_id` i `episode_regex` (NULL = domyślny, pusty = bez numeru). Dotychczasowe foldery zostają.
+4. Nowy `anilist.rs`: numer z linku `anilist.co/anime/…` (link do mangi → błąd) i jedno zapytanie z limitem 10 s. Tytuł angielski, a gdy go brak, romaji. Osobne komunikaty: zły link, brak wpisu, za dużo zapytań, brak połączenia. `reqwest` dostaje jawnie `native-tls`, który i tak jest już wkompilowany przez updater.
+5. Nowy `discord/episode.rs`, czysty: domyślny regex `(?i)\bS\d+E(\d+)|\s-\s(\d+)(?:v\d+)?(?:\s|$)`. Liczy się pierwsza grupa, która coś złapała, `02` → `2`. Coś, co nie jest liczbą do 4 cyfr → bez numeru.
+6. `presence.rs`: zamiast samego tekstu zwraca tytuł, odcinek i okładkę. Zasady bezpieczeństwa bez zmian: tylko plik z folderu na liście, decyduje najgłębszy. Numer z nazwy wyciętej ze sprawdzonej ścieżki.
+7. `progress.rs` i `client.rs`: nowe pola w porównaniu „czy coś się zmieniło” i w aktywności (`state`, `large_image`). W logach nadal żadnych tytułów.
+8. `db/discord.rs`, `state.rs`, `commands.rs`: `fetch_anilist_entry(link)` tylko pobiera, `set_discord_folder_anilist(path, entry, episodeRegex)` zapisuje wszystko w jednej transakcji i działa od razu. Zły regex → błąd i brak zapisu. Zapytanie do sieci nie blokuje bazy.
+9. `preview_episodes(path, regex)`: tylko odczyt nazw plików leżących bezpośrednio w folderze, w formularzu np. „13 of 13 files, episodes 1–13” i lista niepasujących.
+10. Testy: migracja z v3 z zachowaniem folderów, linki, odpowiedzi AniList (z tekstu, bez sieci), regex na wzorach nazw, najgłębszy folder, OVA dziedziczące po sezonie, brak okładki, zmiana samego odcinka, zły regex.
+
+## Faza 2: Vue
+11. `types/discord.ts`, `services/tauri.ts`, `stores/discord.ts`: nowe pola i trzy komendy, każda odpowiedź przez Zod.
+12. `DiscordFolderRow.vue`: trzeci wybór, a przy AniList miniatura, tytuł i „Edit”. Nowy `DiscordAnilistForm.vue`: rozwijany pod wierszem, więc bez nowego komponentu okna. Stany: pobieranie, błąd, podgląd odcinków. Testy schematów i store'a.
+
+## Na koniec
+13. Dokumentacja (`CLAUDE.md`, wzorce, konwencje frontendu), obaj recenzenci, pełne testy, Twoja zgoda na commit. Wydanie osobno, przez `github-release`.
+14. **Sprawdzasz ręcznie:** BanG Dream! 2nd Season w mpv i VLC, następny odcinek, `01. BanG Dream!` razem z `OVA`, Steins;Gate (`S01E01`), zły link, brak sieci, własny regex, przełączanie trybów, restart Vidzi.
+
+## Ustalone wcześniej
+- Foldery OP/ED zostają na „File name”, a numery typu `0002. ` będą widoczne do czasu #37.
+- AniList obejmuje też podfoldery: `OVA` pokaże tytuł sezonu, dopóki nie dostanie własnej konfiguracji.
+- Folder z odcinkami różnych serii poza zakresem (#39).
+
+## Decyzje
+- **Podgląd odcinków (9):** nie był w minimum, ale bez niego regex poprawia się w ciemno. Zostaje.
+- **Poprawiony tytuł** należy do wpisu AniList, więc zmienia się we wszystkich folderach z tym wpisem.
+- **Okładka:** zapisujemy jej adres, nie plik. Gdy AniList ją podmieni, wystarczy ponowne „Fetch”.
+- **Regulamin AniList:** użycie niekomercyjne jest darmowe, masowe pobieranie zabronione (u nas jedno zapytanie na kliknięcie). Zakazane są też „konkurencyjne” usługi śledzenia anime. Moim zdaniem lokalny scrobbler do nich nie należy, ale to moja interpretacja.

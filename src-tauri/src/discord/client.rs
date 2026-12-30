@@ -1,16 +1,20 @@
-//! Shows the text chosen by `presence` and the progress bar on Discord, through the named pipe of the Discord app.
+//! Shows what `presence` has chosen and the progress bar on Discord, through the named pipe of the
+//! Discord app.
 //!
 //! The calls of the `discord-rich-presence` crate wait for Discord without a time limit, so they
 //! run on a thread of their own. Nobody ever waits for that thread: the others only leave a
 //! message for it, and when the app exits, Windows closes the pipe, which removes the activity.
 //!
-//! The log never gets the text, nor what Discord wrote back (it could quote the text): only codes.
+//! The log never gets the text or the address of the cover, nor what Discord wrote back (it could
+//! quote the text): only codes.
 
 use std::collections::HashSet;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-use discord_rich_presence::activity::{Activity, ActivityType, StatusDisplayType, Timestamps};
+use discord_rich_presence::activity::{
+    Activity, ActivityType, Assets, StatusDisplayType, Timestamps,
+};
 use discord_rich_presence::error::Error as PipeError;
 use discord_rich_presence::{DiscordIpc, DiscordIpcClient};
 use serde_json::{Value, json};
@@ -223,13 +227,21 @@ fn ping(client: &mut DiscordIpcClient) -> Result<(), Problem> {
     check_answer(OPCODE_PONG, opcode, &data)
 }
 
-/// `'_`: the activity borrows the text from `shown` instead of copying it.
+/// `'_`: the activity borrows the texts from `shown` instead of copying them.
 fn activity(shown: &Shown) -> Activity<'_> {
-    let activity = Activity::new()
+    let mut activity = Activity::new()
         .activity_type(ActivityType::Watching)
         // The short status on the list of people shows the text too, not "Vidzi".
         .status_display_type(StatusDisplayType::Details)
-        .details(shown.text.as_str());
+        .details(shown.content.text.as_str());
+    // Left out when missing: Discord refuses empty texts.
+    if let Some(state) = &shown.content.state {
+        activity = activity.state(state.as_str());
+    }
+    if let Some(cover_url) = &shown.content.cover_url {
+        // Discord takes an address here as well as the name of a picture uploaded to its portal.
+        activity = activity.assets(Assets::new().large_image(cover_url.as_str()));
+    }
     // With both times Discord draws a bar. Without them it counts the time since the activity
     // appeared.
     match shown.times {
@@ -275,11 +287,12 @@ fn error_code(data: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::discord::presence::Content;
     use crate::discord::progress::Times;
 
     fn shown(text: &str) -> Option<Shown> {
         Some(Shown {
-            text: text.to_string(),
+            content: Content::only_text(text),
             location: Some(r"F:\Anime\a1.mkv".to_string()),
             times: None,
         })
@@ -314,7 +327,7 @@ mod tests {
     }
 
     #[test]
-    fn activity_has_nothing_but_the_text_and_the_times() {
+    fn activity_has_nothing_but_what_is_known() {
         let mut shown = shown("Episode 1").unwrap();
         assert_eq!(
             serde_json::to_value(activity(&shown)).unwrap(),
@@ -331,6 +344,19 @@ mod tests {
                 "status_display_type": 2,
                 "details": "Episode 1",
                 "timestamps": { "start": 1_000, "end": 91_000 }
+            })
+        );
+        shown.content.state = Some("Episode 2".to_string());
+        shown.content.cover_url = Some("https://s4.anilist.co/a.jpg".to_string());
+        shown.times = None;
+        assert_eq!(
+            serde_json::to_value(activity(&shown)).unwrap(),
+            json!({
+                "type": 3,
+                "status_display_type": 2,
+                "details": "Episode 1",
+                "state": "Episode 2",
+                "assets": { "large_image": "https://s4.anilist.co/a.jpg" }
             })
         );
     }

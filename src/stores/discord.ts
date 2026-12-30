@@ -1,15 +1,18 @@
 import type { UnlistenFn } from '@tauri-apps/api/event'
-import type { DiscordConfig, ShownText } from '@/types/discord'
+import type { AnilistEntry, DiscordConfig, EpisodePreview, ShownText } from '@/types/discord'
 import { defineStore } from 'pinia'
 import { onScopeDispose, ref } from 'vue'
 import { errorMessage } from '@/lib/errors'
 import {
   addDiscordFolders,
+  fetchAnilistEntry,
   getDiscordConfig,
   logError,
   onDiscordChanged,
+  previewEpisodes,
   removeDiscordFolder,
   setDiscordEnabled,
+  setDiscordFolderAnilist,
   setDiscordFolderText,
 } from '@/services/tauri'
 
@@ -73,6 +76,20 @@ export const useDiscordStore = defineStore('discord', () => {
     await setDiscordFolderText(path, shownText)
   }
 
+  async function setFolderAnilist(path: string, entry: AnilistEntry, episodeRegex: string): Promise<void> {
+    await setDiscordFolderAnilist(path, entry, episodeRegex)
+  }
+
+  // The next two only read, for the form of a folder, which keeps the answers until it is saved.
+
+  async function fetchEntry(link: string): Promise<AnilistEntry> {
+    return fetchAnilistEntry(link)
+  }
+
+  async function previewFolder(path: string, episodeRegex: string): Promise<EpisodePreview> {
+    return previewEpisodes(path, episodeRegex)
+  }
+
   async function removeFolder(path: string): Promise<void> {
     await removeDiscordFolder(path)
   }
@@ -91,6 +108,9 @@ export const useDiscordStore = defineStore('discord', () => {
     setEnabled,
     addFolders,
     setFolderText,
+    setFolderAnilist,
+    fetchEntry,
+    previewFolder,
     removeFolder,
   }
 })

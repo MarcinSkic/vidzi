@@ -69,6 +69,28 @@ const MIGRATION_STEPS: &[M] = &[
         );
         INSERT INTO discord_settings (id) VALUES (1);",
     ),
+    // v4 (#35) — AniList for folders. `discord_folders` is written anew, because SQLite cannot
+    // change a `CHECK`. `anilist_id` stays when another `shown_text` is chosen, so that going back
+    // needs no new question to AniList. `episode_regex`: NULL = the default one, empty = no number.
+    M::up(
+        "CREATE TABLE anilist_entries (
+            id         INTEGER PRIMARY KEY NOT NULL,
+            title      TEXT NOT NULL,
+            cover_url  TEXT,
+            fetched_at TEXT NOT NULL
+        );
+        CREATE TABLE discord_folders_new (
+            path          TEXT PRIMARY KEY NOT NULL,
+            shown_text    TEXT NOT NULL CHECK (shown_text IN ('file_name', 'title', 'anilist')),
+            anilist_id    INTEGER REFERENCES anilist_entries (id),
+            episode_regex TEXT,
+            CHECK (shown_text <> 'anilist' OR anilist_id IS NOT NULL)
+        );
+        INSERT INTO discord_folders_new (path, shown_text)
+            SELECT path, shown_text FROM discord_folders;
+        DROP TABLE discord_folders;
+        ALTER TABLE discord_folders_new RENAME TO discord_folders;",
+    ),
 ];
 
 pub const MIGRATIONS: Migrations = Migrations::from_slice(MIGRATION_STEPS);
@@ -208,7 +230,7 @@ mod tests {
     #[test]
     fn fresh_database_gets_the_newest_schema() {
         let conn = open_in_memory();
-        assert_eq!(user_version(&conn), 3);
+        assert_eq!(user_version(&conn), 4);
 
         let columns: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info('scrobbles') ORDER BY cid")
@@ -307,7 +329,7 @@ mod tests {
         assert_eq!(user_version(&conn), 1);
 
         migrate(&mut conn).unwrap();
-        assert_eq!(user_version(&conn), 3);
+        assert_eq!(user_version(&conn), 4);
         let rows = scrobbles::list(&conn, &filters::Filters::default()).unwrap();
         let a = scrobbles::ScrobbleModel {
             id: "0a1b2c3d-0000-0000-0000-000000000001".into(),
@@ -350,7 +372,7 @@ mod tests {
         let before = scrobbles::list(&conn, &filters::Filters::default()).unwrap();
 
         migrate(&mut conn).unwrap();
-        assert_eq!(user_version(&conn), 3);
+        assert_eq!(user_version(&conn), 4);
         let after = scrobbles::list(&conn, &filters::Filters::default()).unwrap();
         assert_eq!(after.len(), 1);
         assert_eq!(after, before);
@@ -359,10 +381,40 @@ mod tests {
     }
 
     #[test]
+    fn migration_from_v3_keeps_what_was_chosen_about_discord() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        MIGRATIONS.to_version(&mut conn, 3).unwrap();
+        conn.execute_batch(
+            r"INSERT INTO discord_folders VALUES ('F:\Żółć', 'title'), ('F:\Films', 'file_name');
+              UPDATE discord_settings SET enabled = 0;",
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        assert_eq!(user_version(&conn), 4);
+        let config = discord::load(&conn).unwrap();
+        assert!(!config.enabled);
+        let folder = |path: &str, shown_text| discord::DiscordFolder {
+            path: path.to_string(),
+            shown_text,
+            anilist: None,
+            episode_regex: config.default_episode_regex.clone(),
+        };
+        let expected = [
+            folder(r"F:\Films", discord::ShownText::FileName),
+            folder(r"F:\Żółć", discord::ShownText::Title),
+        ];
+        assert_eq!(config.folders, expected);
+    }
+
+    #[test]
     fn discord_tables_accept_only_known_values() {
         let conn = open_in_memory();
         for sql in [
-            "INSERT INTO discord_folders VALUES ('F:', 'fileName')",
+            "INSERT INTO discord_folders (path, shown_text) VALUES ('F:', 'fileName')",
+            // AniList without an entry, and an entry that does not exist
+            "INSERT INTO discord_folders (path, shown_text) VALUES ('F:', 'anilist')",
+            "INSERT INTO discord_folders (path, shown_text, anilist_id) VALUES ('F:', 'anilist', 1)",
             "INSERT INTO discord_settings VALUES (2, 1)",
             "UPDATE discord_settings SET enabled = 2",
         ] {
