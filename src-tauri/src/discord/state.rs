@@ -5,16 +5,18 @@
 //! Every change is sent to the window as the `discord-changed` event and shown in the tray menu.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use rusqlite::Connection;
 use tauri::{AppHandle, Emitter, Manager};
 
 use super::client::DiscordPresence;
 use super::presence::presence_text;
+use super::progress::{Shown, Times};
 use crate::db::discord::{self, DiscordConfig, ShownText};
-use crate::db::scrobbles::ScrobbleModel;
 use crate::db::with_db;
 use crate::error::AppError;
+use crate::scrobbler::engine::StatusUpdate;
 use crate::tray;
 
 /// Name of the Tauri event carrying a [`DiscordConfig`].
@@ -30,8 +32,8 @@ pub struct DiscordState {
 
 struct Inner {
     config: DiscordConfig,
-    /// The main scrobble, only while it plays.
-    playing: Option<ScrobbleModel>,
+    /// The status of the main scrobble, only while it plays.
+    playing: Option<StatusUpdate>,
     presence: DiscordPresence,
     /// Counts the requests to switch on or off, so that an older one can tell that it is out of
     /// date. Not just the value clicked last: after a failed "on", an older "off" that comes to its
@@ -42,8 +44,19 @@ struct Inner {
 impl Inner {
     /// To be called after every change of `config` or `playing`. Never waits for Discord.
     fn refresh(&mut self) {
-        let text = presence_text(self.playing.as_ref(), &self.config);
-        self.presence.show(text);
+        let shown = self.shown();
+        self.presence.show(shown, Instant::now());
+    }
+
+    /// The times come from when the player answered, so they are right whenever this is called.
+    fn shown(&self) -> Option<Shown> {
+        let status = self.playing.as_ref()?;
+        let scrobble = status.current_scrobble.as_ref()?;
+        Some(Shown {
+            text: presence_text(Some(scrobble), &self.config)?,
+            location: scrobble.location.clone(),
+            times: status.position.as_ref().map(Times::new),
+        })
     }
 }
 
@@ -66,10 +79,10 @@ impl DiscordState {
     }
 
     /// Called by the scrobbler after every event of the players.
-    pub fn update(&self, scrobble: Option<&ScrobbleModel>, is_playing: bool) {
+    pub fn update(&self, status: Option<&StatusUpdate>, is_playing: bool) {
         let mut inner = self.lock();
         // `filter` turns `Some` into `None` when nothing plays.
-        inner.playing = scrobble.filter(|_| is_playing).cloned();
+        inner.playing = status.filter(|_| is_playing).cloned();
         inner.refresh();
     }
 
@@ -210,11 +223,15 @@ mod tests {
     use std::sync::mpsc::Receiver;
 
     use super::*;
+    use crate::db::scrobbles::ScrobbleModel;
     use crate::db::{open, open_in_memory};
     use crate::media_source::SourceKind;
+    use crate::scrobbler::engine::PlaybackPosition;
+    use crate::time::parse_utc;
 
-    fn scrobble(location: &str) -> ScrobbleModel {
-        ScrobbleModel {
+    /// Without a position.
+    fn scrobble(location: &str) -> StatusUpdate {
+        let scrobble = ScrobbleModel {
             id: "0a1b2c3d-0000-0000-0000-000000000001".into(),
             file_name: "a1.mkv".into(),
             title: Some("Title".into()),
@@ -227,11 +244,29 @@ mod tests {
             location: Some(location.into()),
             live: None,
             player: None,
+        };
+        StatusUpdate {
+            message: "Scrobble progress".into(),
+            current_scrobble: Some(scrobble),
+            scrobble_duration: 12.0,
+            total_duration: None,
+            current_scrobble_saved: false,
+            position: None,
         }
     }
 
+    /// The answer came at second `at` and said that the file is at second `seconds` of 90.
+    fn at_position(mut status: StatusUpdate, at: i64, seconds: f64) -> StatusUpdate {
+        status.position = Some(PlaybackPosition {
+            at: parse_utc("2026-12-30T18:00:00Z").unwrap() + chrono::TimeDelta::seconds(at),
+            seconds,
+            length: 90.0,
+        });
+        status
+    }
+
     /// The state for a database, and what the Discord thread would hear.
-    fn state(conn: &Connection) -> (DiscordState, Receiver<Option<String>>) {
+    fn state(conn: &Connection) -> (DiscordState, Receiver<Option<Shown>>) {
         let (presence, receiver) = DiscordPresence::for_test();
         let state = DiscordState::new(discord::load(conn).unwrap(), presence);
         (state, receiver)
@@ -242,8 +277,12 @@ mod tests {
         state.save_folders(conn, move |conn| discord::add_folders(conn, &paths))
     }
 
-    fn sent(receiver: &Receiver<Option<String>>) -> Vec<Option<String>> {
-        receiver.try_iter().collect()
+    /// Only the texts.
+    fn sent(receiver: &Receiver<Option<Shown>>) -> Vec<Option<String>> {
+        let messages = receiver.try_iter();
+        messages
+            .map(|shown| shown.map(|shown| shown.text))
+            .collect()
     }
 
     fn some(text: &str) -> Option<String> {
@@ -295,6 +334,46 @@ mod tests {
         state.save_folders(&mut conn, remove).unwrap();
         assert_eq!(sent(&receiver), [None]);
         assert_eq!(state.snapshot(), discord::load(&conn).unwrap());
+    }
+
+    #[test]
+    fn times_go_with_the_text() {
+        let mut conn = open_in_memory();
+        let (state, receiver) = state(&conn);
+        let file = scrobble(r"F:\Anime\a1.mkv");
+        let playing = |at: i64, seconds: f64| at_position(file.clone(), at, seconds);
+        let starts = || -> Vec<Option<i64>> {
+            let messages = receiver.try_iter().flatten();
+            messages
+                .map(|shown| shown.times.map(|times| times.start))
+                .collect()
+        };
+        let start = parse_utc("2026-12-30T18:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+
+        state.update(Some(&playing(0, 0.0)), true);
+        state.update(Some(&playing(20, 20.0)), true);
+        // a change of the settings between two answers takes the times from the last one
+        add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
+        assert_eq!(starts(), [Some(start)]);
+        // and one that changes nothing visible sends nothing
+        add(&state, &mut conn, &[r"F:\Films"]).unwrap();
+        state.update(Some(&playing(21, 21.0)), true);
+        assert!(starts().is_empty());
+
+        // seek forward by 30 s
+        state.update(Some(&playing(22, 52.0)), true);
+        assert_eq!(starts(), [Some(start - 30_000)]);
+
+        // a pause of 100 s
+        state.update(Some(&playing(23, 52.0)), false);
+        state.update(Some(&playing(123, 53.0)), true);
+        assert_eq!(starts(), [Some(start + 70_000)]);
+
+        // another file without a length
+        state.update(Some(&scrobble(r"F:\Anime\a2.mkv")), true);
+        assert_eq!(starts(), [None]);
     }
 
     #[test]

@@ -49,7 +49,7 @@ vidzi/
 │       ├── vlc/                     ← client.rs (HTTP, one window), pipe.rs (named pipe, windows with our script), models.rs (status.json, playlist.json), location.rs (when to ask for the file's address)
 │       ├── mpv/                     ← client.rs (named pipe), models.rs (properties, yt-dlp data), item.rs (memory of the current item)
 │       ├── db/                      ← schema + migrations, queries, filters, paging, CSV import, Discord folders
-│       ├── discord/                 ← presence.rs (pure: what may be shown on Discord), state.rs (the user's choices, what plays), client.rs (own thread, connection to Discord)
+│       ├── discord/                 ← presence.rs (pure: what may be shown on Discord), progress.rs (pure: times for the progress bar, when to send them), state.rs (the user's choices, what plays), client.rs (own thread, connection to Discord)
 │       ├── media_source.rs          ← address → location + source (file/stream/disc); Player
 │       ├── commands.rs              ← everything the window can invoke
 │       ├── status.rs, tray.rs       ← live status → event + tooltip
@@ -94,7 +94,7 @@ The first Rust build takes minutes; later builds are incremental. Installer deta
 
 - **Files** (`<id>` = `me.skic.vidzi`, dev `me.skic.vidzi.dev`): settings `%APPDATA%\<id>\settings.json`, window size and position `%APPDATA%\<id>\.window-state.json` (written at exit), database `%LOCALAPPDATA%\<id>\tracker.db` (unless `dbPath` points elsewhere), logs `%LOCALAPPDATA%\<id>\logs\vidzi.log`. A failed start also writes `startup-error.txt` to the logs directory (or `%TEMP%\vidzi-startup-error.txt` before the directories are known).
 - **`settings.json`** is created with defaults when missing and **read once at startup** — changes need a restart. Keys (camelCase): `dbPath` (optional, null), `percentageRequiredToScrobble` (0.7, range (0, 1]), `liveMinutesRequiredToScrobble` (10, above 0; live broadcasts), `vlcPassword` ("password"), `saveDate` (true), `vlcPort` (number, 9080), `logLevel` (`off`/`error`/`warn`/`info`/`debug`/`trace`, default `warn`).
-- **Discord:** the name or title of the playing file is shown there, only for files inside the folders chosen in the window. The folders and the switch ("Show on Discord", also in the tray) are in the database, not in `settings.json`, and changes work at once.
+- **Discord:** the name or title of the playing file is shown there, with a progress bar (Discord also gets the start and end time of the file), only for files inside the folders chosen in the window. The folders and the switch ("Show on Discord", also in the tray) are in the database, not in `settings.json`, and changes work at once.
 - **Autostart** is chosen on the last page of the installer (`src-tauri/windows/installer-hooks.nsh`), which writes or deletes `Vidzi` in `HKCU\…\CurrentVersion\Run`. The app itself never touches it.
 - **VLC** must run with its HTTP interface enabled (Preferences → All → Interface → Main interfaces → Web, with a Lua HTTP password) on `vlcPort`. That covers one window; several need the script `vlc/vidzi.lua` ([vlc/README.md](vlc/README.md)).
 - **mpv** needs the line `input-ipc-server=vidzi-mpv-main` in `mpv.conf`, which covers the first window; several need the script `mpv/vidzi-ipc.lua` ([mpv/README.md](mpv/README.md)).

@@ -1,4 +1,4 @@
-//! Shows the text chosen by `presence` on Discord, through the named pipe of the Discord app.
+//! Shows the text chosen by `presence` and the progress bar on Discord, through the named pipe of the Discord app.
 //!
 //! The calls of the `discord-rich-presence` crate wait for Discord without a time limit, so they
 //! run on a thread of their own. Nobody ever waits for that thread: the others only leave a
@@ -8,13 +8,15 @@
 
 use std::collections::HashSet;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use discord_rich_presence::activity::{Activity, ActivityType, StatusDisplayType};
+use discord_rich_presence::activity::{Activity, ActivityType, StatusDisplayType, Timestamps};
 use discord_rich_presence::error::Error as PipeError;
 use discord_rich_presence::{DiscordIpc, DiscordIpcClient};
 use serde_json::{Value, json};
 use thiserror::Error;
+
+use super::progress::{Sent, Shown};
 
 /// Vidzi in the Discord Developer Portal. Public, not a secret.
 const CLIENT_ID: &str = "1587787546350321666";
@@ -28,12 +30,12 @@ const OPCODE_FRAME: u8 = 1;
 const OPCODE_PING: u8 = 3;
 const OPCODE_PONG: u8 = 4;
 
-/// The other end of the thread: passes the text on to it.
+/// The other end of the thread: passes on to it what to show.
 pub struct DiscordPresence {
     /// `None` = the thread could not be started, or the app is closing.
-    sender: Option<Sender<Option<String>>>,
+    sender: Option<Sender<Option<Shown>>>,
     /// What the thread was told last, so that it hears only about changes.
-    last: Option<String>,
+    sent: Sent,
 }
 
 impl DiscordPresence {
@@ -41,21 +43,19 @@ impl DiscordPresence {
     pub fn start() -> Self {
         Self {
             sender: start_thread(),
-            last: None,
+            sent: Sent::default(),
         }
     }
 
     /// `None` = show nothing. Never waits.
-    pub fn show(&mut self, text: Option<String>) {
+    pub fn show(&mut self, wanted: Option<Shown>, now: Instant) {
         let Some(sender) = &self.sender else {
             return;
         };
-        if text == self.last {
-            return;
+        if self.sent.accept(&wanted, now) {
+            // Fails only when the thread is gone, and it ends only after this sender.
+            let _ = sender.send(wanted);
         }
-        // Fails only when the thread is gone, and it ends only after this sender.
-        let _ = sender.send(text.clone());
-        self.last = text;
     }
 
     /// Dropping the sender ends the thread. Nobody waits for that.
@@ -65,17 +65,17 @@ impl DiscordPresence {
 
     /// Without the thread: the test holds the end that it would listen to.
     #[cfg(test)]
-    pub fn for_test() -> (Self, Receiver<Option<String>>) {
+    pub fn for_test() -> (Self, Receiver<Option<Shown>>) {
         let (sender, receiver) = mpsc::channel();
         let presence = Self {
             sender: Some(sender),
-            last: None,
+            sent: Sent::default(),
         };
         (presence, receiver)
     }
 }
 
-fn start_thread() -> Option<Sender<Option<String>>> {
+fn start_thread() -> Option<Sender<Option<Shown>>> {
     let (sender, receiver) = mpsc::channel();
     // `move` gives the receiver to the thread, which may outlive this function.
     let thread = std::thread::Builder::new()
@@ -91,24 +91,24 @@ fn start_thread() -> Option<Sender<Option<String>>> {
 }
 
 /// The thread. Ends after [`DiscordPresence::stop`]; the connection is dropped with it.
-fn run(receiver: &Receiver<Option<String>>) {
+fn run(receiver: &Receiver<Option<Shown>>) {
     let mut wanted = None;
     let mut link = DiscordLink::default();
     loop {
         match receiver.recv_timeout(CHECK_INTERVAL) {
-            Ok(text) => wanted = newest(text, receiver),
+            Ok(shown) => wanted = newest(shown, receiver),
             // Nothing new: time to check the connection, or to try again.
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
-        link.show(wanted.as_deref());
+        link.show(wanted.as_ref());
     }
 }
 
 /// The last of the waiting messages. The older ones are out of date, e.g. after Discord did not
 /// answer for a while.
-fn newest(text: Option<String>, receiver: &Receiver<Option<String>>) -> Option<String> {
-    receiver.try_iter().last().unwrap_or(text)
+fn newest(shown: Option<Shown>, receiver: &Receiver<Option<Shown>>) -> Option<Shown> {
+    receiver.try_iter().last().unwrap_or(shown)
 }
 
 /// The connection to Discord and what is known about it.
@@ -121,46 +121,46 @@ struct DiscordLink {
 
 struct Connection {
     client: DiscordIpcClient,
-    /// The text Discord has accepted.
-    shown: String,
+    /// What Discord has accepted.
+    shown: Shown,
 }
 
 impl DiscordLink {
     /// `None` = show nothing.
-    fn show(&mut self, wanted: Option<&str>) {
-        let Some(text) = wanted else {
+    fn show(&mut self, wanted: Option<&Shown>) {
+        let Some(wanted) = wanted else {
             // Dropping the connection closes the pipe, and Discord then removes the activity.
             // Nothing is sent first, because sending could wait for Discord.
             self.connection = None;
             return;
         };
-        if let Err(problem) = self.try_show(text) {
+        if let Err(problem) = self.try_show(wanted) {
             self.log(&problem);
         }
     }
 
     /// The connection is taken out of `self` and put back only when all went well, so every `?`
     /// drops (closes) it, and the next attempt starts with a new one.
-    fn try_show(&mut self, text: &str) -> Result<(), Problem> {
+    fn try_show(&mut self, wanted: &Shown) -> Result<(), Problem> {
         let client = match self.connection.take() {
-            Some(mut connection) if connection.shown == text => {
+            Some(mut connection) if connection.shown == *wanted => {
                 ping(&mut connection.client)?;
                 connection.client
             }
             Some(mut connection) => {
-                set_activity(&mut connection.client, text)?;
+                set_activity(&mut connection.client, wanted)?;
                 connection.client
             }
             None => {
                 let mut client = connect()?;
-                set_activity(&mut client, text)?;
+                set_activity(&mut client, wanted)?;
                 log::debug!("Connected to Discord");
                 client
             }
         };
         self.connection = Some(Connection {
             client,
-            shown: text.to_string(),
+            shown: wanted.clone(),
         });
         Ok(())
     }
@@ -176,7 +176,7 @@ impl DiscordLink {
     }
 }
 
-/// Why the text is not shown. Holds only what may go to the log.
+/// Why nothing is shown. Holds only what may go to the log.
 #[derive(Debug, Error)]
 enum Problem {
     /// Discord is not running, or it was closed. These errors of the crate have fixed texts.
@@ -209,8 +209,8 @@ fn connect() -> Result<DiscordIpcClient, Problem> {
     Ok(client)
 }
 
-fn set_activity(client: &mut DiscordIpcClient, text: &str) -> Result<(), Problem> {
-    client.set_activity(activity(text))?;
+fn set_activity(client: &mut DiscordIpcClient, shown: &Shown) -> Result<(), Problem> {
+    client.set_activity(activity(shown))?;
     // The crate leaves the answer in the pipe, where the next `recv` would take it for its own.
     let (opcode, data) = client.recv()?;
     check_answer(OPCODE_FRAME, opcode, &data)
@@ -223,13 +223,19 @@ fn ping(client: &mut DiscordIpcClient) -> Result<(), Problem> {
     check_answer(OPCODE_PONG, opcode, &data)
 }
 
-/// `'_`: the activity borrows `text` instead of copying it.
-fn activity(text: &str) -> Activity<'_> {
-    Activity::new()
+/// `'_`: the activity borrows the text from `shown` instead of copying it.
+fn activity(shown: &Shown) -> Activity<'_> {
+    let activity = Activity::new()
         .activity_type(ActivityType::Watching)
         // The short status on the list of people shows the text too, not "Vidzi".
         .status_display_type(StatusDisplayType::Details)
-        .details(text)
+        .details(shown.text.as_str());
+    // With both times Discord draws a bar. Without them it counts the time since the activity
+    // appeared.
+    match shown.times {
+        Some(times) => activity.timestamps(Timestamps::new().start(times.start).end(times.end)),
+        None => activity,
+    }
 }
 
 fn check_handshake(opcode: u32, data: &Value) -> Result<(), Problem> {
@@ -269,41 +275,63 @@ fn error_code(data: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::discord::progress::Times;
+
+    fn shown(text: &str) -> Option<Shown> {
+        Some(Shown {
+            text: text.to_string(),
+            location: Some(r"F:\Anime\a1.mkv".to_string()),
+            times: None,
+        })
+    }
 
     #[test]
     fn thread_hears_only_about_changes() {
         let (mut presence, receiver) = DiscordPresence::for_test();
-        let text = |text: &str| Some(text.to_string());
-        for shown in [
+        for wanted in [
             None,
-            text("a1"),
-            text("a1"),
-            text("a2"),
+            shown("a1"),
+            shown("a1"),
+            shown("a2"),
             None,
             None,
-            text("a2"),
+            shown("a2"),
         ] {
-            presence.show(shown);
+            presence.show(wanted, Instant::now());
         }
-        let sent: Vec<Option<String>> = receiver.try_iter().collect();
-        assert_eq!(sent, [text("a1"), text("a2"), None, text("a2")]);
+        let sent: Vec<Option<Shown>> = receiver.try_iter().collect();
+        assert_eq!(sent, [shown("a1"), shown("a2"), None, shown("a2")]);
     }
 
     #[test]
     fn only_the_newest_message_counts() {
         let (sender, receiver) = mpsc::channel();
-        let first = Some("a1".to_string());
+        let first = shown("a1");
         assert_eq!(newest(first.clone(), &receiver), first);
-        sender.send(Some("a2".to_string())).unwrap();
+        sender.send(shown("a2")).unwrap();
         sender.send(None).unwrap();
         assert_eq!(newest(first, &receiver), None);
     }
 
     #[test]
-    fn activity_has_nothing_but_the_text() {
+    fn activity_has_nothing_but_the_text_and_the_times() {
+        let mut shown = shown("Episode 1").unwrap();
         assert_eq!(
-            serde_json::to_value(activity("Episode 1")).unwrap(),
+            serde_json::to_value(activity(&shown)).unwrap(),
             json!({ "type": 3, "status_display_type": 2, "details": "Episode 1" })
+        );
+        shown.times = Some(Times {
+            start: 1_000,
+            end: 91_000,
+        });
+        assert_eq!(
+            serde_json::to_value(activity(&shown)).unwrap(),
+            json!({
+                "type": 3,
+                "status_display_type": 2,
+                "details": "Episode 1",
+                "timestamps": { "start": 1_000, "end": 91_000 }
+            })
         );
     }
 

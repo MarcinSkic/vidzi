@@ -126,6 +126,8 @@ The heart of the app and the most delicate code. `Engine::step(poll, now, settin
 
 `played_at` is the start of the play, or NULL when `saveDate` is off.
 
+**The position** in `StatusUpdate` (seconds, reported length, and the time of the answer they came with) is only for Discord: it counts for nothing here and does not reach `Status`. An answer without one (`TimedOut`, `Loading`, no length) keeps the last one of the same scrobble. There is none for a live broadcast or while the length is only estimated.
+
 ## Sources and the loop — `scrobbler/sources.rs`, `tracker.rs`, `service.rs`
 
 **Tasks** (`sources::start`): for VLC one that polls the HTTP interface, one that accepts windows on the pipe and one per connected window; for mpv one that lists the pipes every second and one per window; and one that counts the running players. A slow or closed player therefore delays nobody else. Each poller ticks once a second and skips missed ticks (`MissedTickBehavior::Delay`), because the engine takes one poll as one second. The tasks of VLC windows have no clock: the script sends once a second.
@@ -186,21 +188,27 @@ The tray has a "Show window" / "Show on Discord" (with a check mark) / "Check fo
 
 ## Discord — `discord/`
 
-While the main scrobble plays, Discord shows its file name or title (#22, #33). The rule for every doubt is to send nothing.
+While the main scrobble plays, Discord shows its file name or title (#22, #33) with a progress bar (#34). The rule for every doubt is to send nothing.
 
 **What may be sent** (`presence.rs`, pure): only for a `source` of `file` with a `location` inside one of the chosen folders (whole folder names are compared, without letter case) and only when switched on. The deepest matching folder says what: the file name without its extension, cut out of `location`, or the title. The title counts only when `file_name` is the last part of `location`, because over HTTP VLC gives the title and the path in two answers, which may be about different files. Without a title nothing is sent, neither the file name nor what a folder above would show. Never the folder or the address. A path with `.` or `..`, a device path (`\\?\…`) and a name without an extension (it may be a folder) give nothing in both modes. Only the main scrobble counts: when it may not be shown, a safe one in another window is not shown instead.
 
-**The state** (`state.rs`): `DiscordState` holds the user's choices, the playing scrobble and the sender to the thread behind one lock. So a change is applied to what plays at once, without waiting for an event of the players: a poll of a VLC that hangs takes 5 s. `db/discord.rs` reads and writes the tables `discord_folders` (`path`, `shown_text` = `file_name` or `title`) and `discord_settings` (one row, `enabled`); folders are compared in Rust, by the rules of `presence.rs`, because `NOCASE` knows only ASCII.
+**The state** (`state.rs`): `DiscordState` holds the user's choices, the status of the playing scrobble and the sender to the thread behind one lock. So a change is applied to what plays at once, without waiting for an event of the players: a poll of a VLC that hangs takes 5 s. `db/discord.rs` reads and writes the tables `discord_folders` (`path`, `shown_text` = `file_name` or `title`) and `discord_settings` (one row, `enabled`); folders are compared in Rust, by the rules of `presence.rs`, because `NOCASE` knows only ASCII.
 
 - A change goes to the database first, then to memory. Folder changes update both while holding the app's connection, so the order is the same in both.
 - **Switching off** works in memory at once, also when the save fails; the error is returned and "off" lasts until the next start. Requests are numbered and only the newest is written and applied, so "on" never overrides a later "off".
 - Then `announce` sends `discord-changed` and sets the check mark in the tray, also after a failed switch, because Windows turns the mark over by itself.
 - The error for an unusable folder names its path, so it is for the window only, not for the log.
 
-**The thread** (`client.rs`): the calls of `discord-rich-presence` block without a time limit, so they run on a `std::thread`, which gets only changes of the text through a channel. Nobody waits for it, also at exit. It connects only when there is something to show.
+**The progress bar** (`progress.rs`, pure): Discord gets the moments of the start and the end of the file and moves the bar by itself. `Times` counts them from the moment of the player's answer, which the engine keeps with the position, so neither a locked database nor a change of the settings between two answers moves the bar. Without a position there are no times and no bar.
+
+- `Sent` decides what is worth sending. Another text, another file (by `location`, which is only compared, never sent), or nothing to show goes at once. For the same file with the same text, only a correction: the start differs by more than 3 s (a seek, a loop, a stall, a speed other than 1×), the length by at least 1 s, or the bar appears or disappears.
+- At most one correction per 5 s, because Discord takes about 5 updates in 20 s. One that comes too soon is not remembered as sent, so the next event of the players finds the difference again.
+- A pause removes the activity, so after it everything is sent anew.
+
+**The thread** (`client.rs`): the calls of `discord-rich-presence` block without a time limit, so they run on a `std::thread`, which gets only what `Sent` lets through, over a channel. Nobody waits for it, also at exit. It connects only when there is something to show.
 
 - Text → connect if needed, send, read the answer. No text → close the connection, which removes the activity.
-- Every 15 s without news: a ping, or another attempt to connect. Any error drops the connection until the next round.
+- Every 15 s without news: a ping, or another attempt to connect, which sends the same times, as they do not get old. Any error drops the connection until the next round.
 - The handshake is sent by hand, because the crate's `connect` does not notice a refused application id; and the answer to `set_activity` has to be read by us.
 - Log: Discord not running is `debug`, a refusal is one `warn` per cause. Only codes are logged, never the text or Discord's message, which could quote it.
 - If Discord hangs in the middle of a call, the last text stays until Discord answers or either app ends.

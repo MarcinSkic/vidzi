@@ -224,6 +224,7 @@ impl StatusState {
 mod tests {
     use super::*;
     use crate::db::scrobbles::Scrobble;
+    use crate::scrobbler::engine::PlaybackPosition;
 
     fn update(message: &str) -> StatusUpdate {
         StatusUpdate {
@@ -232,6 +233,7 @@ mod tests {
             scrobble_duration: 12.0,
             total_duration: Some(90.0),
             current_scrobble_saved: true,
+            position: None,
         }
     }
 
@@ -389,6 +391,21 @@ mod tests {
             &queue,
             Vec::new()
         ));
+    }
+
+    /// It changes with every answer, also when nothing in the window does.
+    #[test]
+    fn position_alone_is_not_reported() {
+        let queue = WriteQueue::new();
+        let mut live = LiveStatus::new(Vec::new(), 0.7);
+        let mut playing = update("Measuring the file length");
+        assert!(live.apply(Some(&playing), Vec::new(), &queue, Vec::new()));
+        playing.position = Some(PlaybackPosition {
+            at: crate::time::parse_utc("2026-12-30T18:00:00Z").unwrap(),
+            seconds: 12.0,
+            length: 90.0,
+        });
+        assert!(!live.apply(Some(&playing), Vec::new(), &queue, Vec::new()));
     }
 
     #[test]

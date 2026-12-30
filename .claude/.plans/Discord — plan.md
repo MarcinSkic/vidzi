@@ -101,3 +101,27 @@ Kolejny commit na `feat/discord-presence`, bez nowych crate'ów i paczek npm.
 - Dokumentacja (`CLAUDE.md`, wzorce, konwencje frontendu), obaj recenzenci, pełne testy, zgoda na commit.
 - **Do sprawdzenia ręcznie:** dodanie folderu podczas grania, zmianę nazwa / tytuł, usunięcie, wyłącznik w trayu i w oknie (mają się zgadzać), stan po restarcie, filtry po powrocie na Statistics, oba motywy.
 - **Poza zakresem:** pasek czasu (#34), AniList i prawy przycisk (#35), stan połączenia z Discordem w oknie.
+
+---
+
+# Część 3: postęp na Discordzie (#34)
+
+> Zaakceptowana 2026-12-30. Tylko Rust, bez nowych zależności, migracji i zmian w oknie.
+
+## Zachowanie
+- Pasek czasu zgodny z pozycją w pliku. Discord dostaje godzinę początku i końca (`timestamps.start` / `end`, ms) i sam przesuwa pasek.
+- Aktualizacja: zmiana tekstu od razu; te same teksty, ale początek różny o ponad 3 s → poprawka, najwyżej raz na 5 s. Poza tym nic nie jest wysyłane.
+- Pauza nadal usuwa aktywność; po wznowieniu czasy liczone są od nowa.
+- Transmisja na żywo albo długość nieznana → bez paska, licznik Discorda jak dotąd. Tylko długość podana przez odtwarzacz, nigdy nasz szacunek.
+- Prędkość inna niż 1× świadomie pominięta: pasek jest co jakiś czas poprawiany.
+
+## Kroki
+1. Próba na żywym Discordzie: pasek i jego aktualizacje.
+2. `scrobbler/engine.rs`: `StatusUpdate` dostaje pozycję w sekundach i podaną długość, `None`, gdy nieznane albo na żywo. Liczenie scrobbli bez zmian. Te pola nie trafiają do okna.
+3. `discord/progress.rs`, czyste, zegar jako argument: czasy początku i końca oraz decyzja, czy wysłać poprawkę.
+4. `discord/state.rs`, `client.rs`: razem z tekstem idą czasy. Odpowiedź bez pozycji (`TimedOut`, `Loading`) nie zmienia czasów.
+5. Testy: zwykłe granie bez poprawek, przewinięcie w obie strony, wznowienie po pauzie, zapętlenie, nowy plik, transmisja, brak długości, limit 5 s, ponowne połączenie.
+6. Dokumentacja (`architectural_patterns.md`), `rust-code-reviewer`, testy.
+
+## Do sprawdzenia ręcznie
+Pasek w mpv i VLC, przewinięcie, pauza i wznowienie, zapętlenie, następny plik, radio lub transmisja, restart Discorda w trakcie.

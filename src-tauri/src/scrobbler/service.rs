@@ -139,11 +139,7 @@ async fn run(
         // Before the save, unlike the status below: a locked database can hold the save up for a
         // second, and Discord must not go on showing a file that is paused or closed by now. It
         // shows nothing about the save, so it has no reason to wait for it.
-        let shown = tracker.shown();
-        let scrobble = shown
-            .as_ref()
-            .and_then(|status| status.current_scrobble.as_ref());
-        discord.update(scrobble, tracker.shown_is_playing());
+        discord.update(tracker.shown().as_ref(), tracker.shown_is_playing());
         // Saves first, then shows the status, so that the ✓ and the warning already reflect how
         // the save went. VLC reports every second, also when it is closed, so there is always a
         // next round that retries the waiting writes.
