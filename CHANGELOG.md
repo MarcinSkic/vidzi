@@ -1,5 +1,32 @@
 <div align="right">
 
+## v1.3.0 (2026-12-30)
+
+</div>
+
+## Updates from the app
+
+- Vidzi looks for a new version on GitHub when it starts and once a day. You can also choose "Check for updates" in the tray menu
+- An update is installed only when you click "Install update" in the tray menu or "Install and restart" in the window. The current scrobble is saved first, and Vidzi starts again by itself
+- Autostart, settings and history stay as they are
+- **Versions up to 1.2.0 cannot update themselves**, so install this one by hand
+
+## Chart by date
+
+- A new chart shows plays or watched time per year, month or day. Click a bar to see only the scrobbles from that period
+- The "Plays / Time" switch changes the chart and the bars in Files, together with the sorting of Files
+- Files has bars that make it easy to compare rows
+- History has a heading for each day
+- The window is wider by default, so the chart fits beside the table; in a narrow window it is folded above it
+
+## Fixes
+
+- The history is up to date right after you open the window from the tray
+
+**Full Changelog**: https://github.com/MarcinSkic/vidzi/compare/v1.2.0...v1.3.0
+
+<div align="right">
+
 ## v1.2.0 (2026-12-21)
 
 </div>
