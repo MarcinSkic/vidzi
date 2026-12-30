@@ -1,7 +1,7 @@
-//! Shows the text from `presence` on Discord, through the named pipe of the Discord app.
+//! Shows the text chosen by `presence` on Discord, through the named pipe of the Discord app.
 //!
 //! The calls of the `discord-rich-presence` crate wait for Discord without a time limit, so they
-//! run on a thread of their own. Nobody ever waits for that thread: the scrobbler only leaves a
+//! run on a thread of their own. Nobody ever waits for that thread: the others only leave a
 //! message for it, and when the app exits, Windows closes the pipe, which removes the activity.
 //!
 //! The log never gets the text, nor what Discord wrote back (it could quote the text): only codes.
@@ -16,9 +16,6 @@ use discord_rich_presence::{DiscordIpc, DiscordIpcClient};
 use serde_json::{Value, json};
 use thiserror::Error;
 
-use super::presence::presence_text;
-use crate::db::scrobbles::ScrobbleModel;
-
 /// Vidzi in the Discord Developer Portal. Public, not a secret.
 const CLIENT_ID: &str = "1587787546350321666";
 
@@ -31,42 +28,50 @@ const OPCODE_FRAME: u8 = 1;
 const OPCODE_PING: u8 = 3;
 const OPCODE_PONG: u8 = 4;
 
-/// The scrobbler's end: decides what may be shown and passes it on to the thread.
+/// The other end of the thread: passes the text on to it.
 pub struct DiscordPresence {
-    safe_folders: Vec<String>,
-    /// `None` = the feature is off.
+    /// `None` = the thread could not be started, or the app is closing.
     sender: Option<Sender<Option<String>>>,
     /// What the thread was told last, so that it hears only about changes.
     last: Option<String>,
 }
 
 impl DiscordPresence {
-    /// Without safe folders there is nothing to show, so there is no thread and no connection.
-    pub fn start(safe_folders: Vec<String>) -> Self {
-        let sender = if safe_folders.is_empty() {
-            None
-        } else {
-            start_thread()
-        };
+    /// Starts the thread. It connects to Discord only when there is something to show.
+    pub fn start() -> Self {
         Self {
-            safe_folders,
-            sender,
+            sender: start_thread(),
             last: None,
         }
     }
 
-    /// Called after every event of the players. Never waits.
-    pub fn update(&mut self, scrobble: Option<&ScrobbleModel>, is_playing: bool) {
+    /// `None` = show nothing. Never waits.
+    pub fn show(&mut self, text: Option<String>) {
         let Some(sender) = &self.sender else {
             return;
         };
-        let text = presence_text(scrobble, is_playing, &self.safe_folders);
         if text == self.last {
             return;
         }
         // Fails only when the thread is gone, and it ends only after this sender.
         let _ = sender.send(text.clone());
         self.last = text;
+    }
+
+    /// Dropping the sender ends the thread. Nobody waits for that.
+    pub fn stop(&mut self) {
+        self.sender = None;
+    }
+
+    /// Without the thread: the test holds the end that it would listen to.
+    #[cfg(test)]
+    pub fn for_test() -> (Self, Receiver<Option<String>>) {
+        let (sender, receiver) = mpsc::channel();
+        let presence = Self {
+            sender: Some(sender),
+            last: None,
+        };
+        (presence, receiver)
     }
 }
 
@@ -85,8 +90,7 @@ fn start_thread() -> Option<Sender<Option<String>>> {
     }
 }
 
-/// The thread. Ends when the scrobbler drops its [`DiscordPresence`]; the connection is dropped
-/// with it.
+/// The thread. Ends after [`DiscordPresence::stop`]; the connection is dropped with it.
 fn run(receiver: &Receiver<Option<String>>) {
     let mut wanted = None;
     let mut link = DiscordLink::default();
@@ -265,56 +269,23 @@ fn error_code(data: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media_source::SourceKind;
-
-    fn scrobble(location: &str) -> ScrobbleModel {
-        ScrobbleModel {
-            id: "0a1b2c3d-0000-0000-0000-000000000001".into(),
-            file_name: "name.mkv".into(),
-            title: Some("Title".into()),
-            in_repeat: false,
-            video_duration: None,
-            scrobble_duration: None,
-            played_at: None,
-            created_at: "2026-12-01T12:16:00.000Z".into(),
-            source: Some(SourceKind::File),
-            location: Some(location.into()),
-            live: None,
-            player: None,
-        }
-    }
-
-    #[test]
-    fn without_safe_folders_there_is_no_thread() {
-        let mut presence = DiscordPresence::start(Vec::new());
-        assert!(presence.sender.is_none());
-        presence.update(Some(&scrobble(r"F:\Anime\a1.mkv")), true);
-        assert_eq!(presence.last, None);
-    }
 
     #[test]
     fn thread_hears_only_about_changes() {
-        // Built by hand, so that the test holds the other end instead of the real thread.
-        let (sender, receiver) = mpsc::channel();
-        let mut presence = DiscordPresence {
-            safe_folders: vec![r"F:\Anime".to_string()],
-            sender: Some(sender),
-            last: None,
-        };
-        let first = scrobble(r"F:\Anime\a1.mkv");
-        let second = scrobble(r"F:\Anime\a2.mkv");
-        let private = scrobble(r"F:\Private\a3.mkv");
-        presence.update(None, false);
-        for _ in 0..3 {
-            presence.update(Some(&first), true);
-        }
-        presence.update(Some(&second), true);
-        presence.update(Some(&second), false);
-        presence.update(Some(&private), true);
-        presence.update(Some(&second), true);
-
-        let sent: Vec<Option<String>> = receiver.try_iter().collect();
+        let (mut presence, receiver) = DiscordPresence::for_test();
         let text = |text: &str| Some(text.to_string());
+        for shown in [
+            None,
+            text("a1"),
+            text("a1"),
+            text("a2"),
+            None,
+            None,
+            text("a2"),
+        ] {
+            presence.show(shown);
+        }
+        let sent: Vec<Option<String>> = receiver.try_iter().collect();
         assert_eq!(sent, [text("a1"), text("a2"), None, text("a2")]);
     }
 

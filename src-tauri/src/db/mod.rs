@@ -3,6 +3,7 @@
 //! Schema changes = a new `M::up` appended to `MIGRATION_STEPS`; existing entries are never edited.
 
 pub mod csv_import;
+pub mod discord;
 pub mod filters;
 pub mod paging;
 pub mod scrobbles;
@@ -55,6 +56,18 @@ const MIGRATION_STEPS: &[M] = &[
         ALTER TABLE scrobbles ADD COLUMN location TEXT;
         ALTER TABLE scrobbles ADD COLUMN live     INTEGER CHECK (live IN (0, 1));
         ALTER TABLE scrobbles ADD COLUMN player   TEXT CHECK (player IN ('vlc', 'mpv'));",
+    ),
+    // v3 (#33) — what may be shown on Discord. `discord_settings` always has one row.
+    M::up(
+        "CREATE TABLE discord_folders (
+            path       TEXT PRIMARY KEY NOT NULL,
+            shown_text TEXT NOT NULL CHECK (shown_text IN ('file_name', 'title'))
+        );
+        CREATE TABLE discord_settings (
+            id      INTEGER PRIMARY KEY NOT NULL CHECK (id = 1),
+            enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1))
+        );
+        INSERT INTO discord_settings (id) VALUES (1);",
     ),
 ];
 
@@ -195,7 +208,7 @@ mod tests {
     #[test]
     fn fresh_database_gets_the_newest_schema() {
         let conn = open_in_memory();
-        assert_eq!(user_version(&conn), 2);
+        assert_eq!(user_version(&conn), 3);
 
         let columns: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info('scrobbles') ORDER BY cid")
@@ -294,7 +307,7 @@ mod tests {
         assert_eq!(user_version(&conn), 1);
 
         migrate(&mut conn).unwrap();
-        assert_eq!(user_version(&conn), 2);
+        assert_eq!(user_version(&conn), 3);
         let rows = scrobbles::list(&conn, &filters::Filters::default()).unwrap();
         let a = scrobbles::ScrobbleModel {
             id: "0a1b2c3d-0000-0000-0000-000000000001".into(),
@@ -322,6 +335,39 @@ mod tests {
             ..a.clone()
         };
         assert_eq!(rows, vec![a, b]);
+    }
+
+    #[test]
+    fn migration_from_v2_keeps_the_rows_and_adds_the_discord_tables() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        MIGRATIONS.to_version(&mut conn, 2).unwrap();
+        conn.execute_batch(
+            r"INSERT INTO scrobbles VALUES
+                ('0a1b2c3d-0000-0000-0000-000000000001', 'a.mkv', 'A', '2026-12-01T12:15:01.000Z',
+                 '2026-12-01T12:16:00.000Z', 91.0, 90.0, 1, 'file', 'F:\a.mkv', 0, 'mpv');",
+        )
+        .unwrap();
+        let before = scrobbles::list(&conn, &filters::Filters::default()).unwrap();
+
+        migrate(&mut conn).unwrap();
+        assert_eq!(user_version(&conn), 3);
+        let after = scrobbles::list(&conn, &filters::Filters::default()).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after, before);
+        let config = discord::load(&conn).unwrap();
+        assert!(config.enabled && config.folders.is_empty());
+    }
+
+    #[test]
+    fn discord_tables_accept_only_known_values() {
+        let conn = open_in_memory();
+        for sql in [
+            "INSERT INTO discord_folders VALUES ('F:', 'fileName')",
+            "INSERT INTO discord_settings VALUES (2, 1)",
+            "UPDATE discord_settings SET enabled = 2",
+        ] {
+            assert!(conn.execute(sql, []).is_err(), "{sql}");
+        }
     }
 
     /// Minimal shape of a VLC Tracker (the old version) database: the EF history table is enough

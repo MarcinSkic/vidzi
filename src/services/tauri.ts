@@ -3,6 +3,7 @@
 // command errors (a rejected promise with the `AppError` message) propagate to the caller.
 
 import type { UnlistenFn } from '@tauri-apps/api/event'
+import type { DiscordConfig, ShownText } from '@/types/discord'
 import type { FilesSort, Filters, HistorySort, PageRequest, Period } from '@/types/query'
 import type { FilesPage, ScrobblesByPeriod, ScrobblesPage, TotalTime } from '@/types/scrobbles'
 import type { Status } from '@/types/status'
@@ -14,6 +15,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
 import { error as logErrorToFile } from '@tauri-apps/plugin-log'
 import { z } from 'zod'
+import { discordConfigSchema } from '@/types/discord'
 import { filesPageSchema, scrobblesByPeriodSchema, scrobblesPageSchema, totalTimeSchema } from '@/types/scrobbles'
 import { statusSchema } from '@/types/status'
 import { updateStatusSchema } from '@/types/update'
@@ -22,6 +24,7 @@ const STATUS_CHANGED_EVENT = 'status-changed'
 const SCROBBLES_CHANGED_EVENT = 'scrobbles-changed'
 const WINDOW_SHOWN_EVENT = 'window-shown'
 const UPDATE_CHANGED_EVENT = 'update-changed'
+const DISCORD_CHANGED_EVENT = 'discord-changed'
 
 /** The product name: "Vidzi", or "Vidzi (dev)" in development. */
 export async function getAppName(): Promise<string> {
@@ -39,6 +42,30 @@ export async function getUpdateStatus(): Promise<UpdateStatus> {
 /** Resolves as soon as it has started; the outcome comes through `onUpdateChanged`. */
 export async function installUpdate(): Promise<void> {
   await invoke('install_update')
+}
+
+export async function getDiscordConfig(): Promise<DiscordConfig> {
+  return discordConfigSchema.parse(await invoke<unknown>('get_discord_config'))
+}
+
+// The four changes return nothing; the new state comes through `onDiscordChanged`.
+
+/** Off works at once, even when this rejects because it could not be saved. */
+export async function setDiscordEnabled(enabled: boolean): Promise<void> {
+  await invoke('set_discord_enabled', { enabled })
+}
+
+/** All or nothing. A rejection quotes the folder, so its message must not be logged. */
+export async function addDiscordFolders(paths: string[]): Promise<void> {
+  await invoke('add_discord_folders', { paths })
+}
+
+export async function setDiscordFolderText(path: string, shownText: ShownText): Promise<void> {
+  await invoke('set_discord_folder_text', { path, shownText })
+}
+
+export async function removeDiscordFolder(path: string): Promise<void> {
+  await invoke('remove_discord_folder', { path })
 }
 
 export async function getScrobbles(filters: Filters, page: PageRequest, sort: HistorySort | null): Promise<ScrobblesPage> {
@@ -94,6 +121,15 @@ export async function pickCsvFile(folder: string | null): Promise<string | null>
   })
 }
 
+/** The native dialog for choosing one or more folders; `null` when the user cancels. */
+export async function pickFolders(): Promise<string[] | null> {
+  return open({
+    title: 'Add folders shown on Discord',
+    multiple: true,
+    directory: true,
+  })
+}
+
 /** Payloads that fail to parse are logged and dropped — the next status comes within a second. */
 export function onStatusChanged(handler: (status: Status) => void): Promise<UnlistenFn> {
   return listen<unknown>(STATUS_CHANGED_EVENT, (event) => {
@@ -112,6 +148,16 @@ export function onUpdateChanged(handler: (status: UpdateStatus) => void): Promis
       handler(parsed.data)
     else
       logError(`Invalid ${UPDATE_CHANGED_EVENT} payload: ${parsed.error.message}`)
+  })
+}
+
+export function onDiscordChanged(handler: (config: DiscordConfig) => void): Promise<UnlistenFn> {
+  return listen<unknown>(DISCORD_CHANGED_EVENT, (event) => {
+    const parsed = discordConfigSchema.safeParse(event.payload)
+    if (parsed.success)
+      handler(parsed.data)
+    else
+      logError(`Invalid ${DISCORD_CHANGED_EVENT} payload: ${parsed.error.message}`)
   })
 }
 

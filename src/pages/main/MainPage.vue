@@ -10,12 +10,14 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { errorMessage } from '@/lib/errors'
 import { formatLocalDay } from '@/lib/time'
 import { getAppName, logError, openDataDir, openLogDir } from '@/services/tauri'
+import { useDiscordStore } from '@/stores/discord'
 import { useStatsStore } from '@/stores/stats'
 import { useStatusStore } from '@/stores/status'
 import { useUpdateStore } from '@/stores/update'
 import { filesColumns, historyColumns } from './columns'
 import CsvImportButton from './CsvImportButton.vue'
 import DataTable from './DataTable.vue'
+import DiscordTab from './DiscordTab.vue'
 import FiltersForm from './FiltersForm.vue'
 import MeasureSwitch from './MeasureSwitch.vue'
 import PeriodChart from './PeriodChart.vue'
@@ -27,6 +29,7 @@ import UpdateAlert from './UpdateAlert.vue'
 const statusStore = useStatusStore()
 const stats = useStatsStore()
 const updateStore = useUpdateStore()
+const discordStore = useDiscordStore()
 
 const appName = ref('Vidzi')
 const filtersForm = useTemplateRef('filtersForm')
@@ -40,6 +43,7 @@ onMounted(() => {
   void statusStore.start()
   void stats.start()
   void updateStore.start()
+  void discordStore.start()
 })
 
 async function loadAppName(): Promise<void> {
@@ -109,57 +113,75 @@ function onFilesSorting(next: SortingState): void {
 
     <StatusCard />
 
-    <FiltersForm ref="filtersForm" />
+    <!-- Hidden, not unmounted: the filters, sorting and pages stay when the user comes back. -->
+    <Tabs default-value="statistics" :unmount-on-hide="false">
+      <TabsList>
+        <TabsTrigger value="statistics">
+          Statistics
+        </TabsTrigger>
+        <TabsTrigger value="discord">
+          Discord
+        </TabsTrigger>
+      </TabsList>
+      <TabsContent value="statistics" class="mt-4">
+        <div class="flex flex-col gap-4">
+          <FiltersForm ref="filtersForm" />
 
-    <Alert v-if="stats.loadError" variant="destructive">
-      <AlertDescription>{{ stats.loadError }}</AlertDescription>
-    </Alert>
+          <Alert v-if="stats.loadError" variant="destructive">
+            <AlertDescription>{{ stats.loadError }}</AlertDescription>
+          </Alert>
 
-    <div class="flex flex-wrap items-center justify-between gap-x-8 gap-y-2">
-      <TotalTime />
-      <MeasureSwitch />
-    </div>
+          <div class="flex flex-wrap items-center justify-between gap-x-8 gap-y-2">
+            <TotalTime />
+            <MeasureSwitch />
+          </div>
 
-    <!-- `wide`: the table is at most 1152px wide and the chart is to the right of it. -->
-    <div class="grid grid-cols-[minmax(0,1fr)] gap-4 wide:grid-cols-[minmax(0,1fr)_400px] wide:items-start wide:gap-6">
-      <PeriodChart class="wide:order-2" @select="onPeriodSelected" />
-      <Tabs default-value="history">
-        <TabsList>
-          <TabsTrigger value="history">
-            History
-          </TabsTrigger>
-          <TabsTrigger value="files">
-            Files
-          </TabsTrigger>
-        </TabsList>
-        <TabsContent value="history">
-          <DataTable
-            :columns="historyColumns"
-            :data="stats.history.items"
-            :total="stats.history.total"
-            :pagination="stats.historyPagination"
-            :sorting="stats.historySorting"
-            :is-loading="stats.isLoading"
-            rows-label="scrobbles"
-            :group-label="isHistoryByDay ? row => formatLocalDay(row.playedAt) : undefined"
-            @update:pagination="onHistoryPagination"
-            @update:sorting="onHistorySorting"
-          />
-        </TabsContent>
-        <TabsContent value="files">
-          <DataTable
-            :columns="filesColumnsWithBars"
-            :data="stats.files.items"
-            :total="stats.files.total"
-            :pagination="stats.filesPagination"
-            :sorting="stats.filesSorting"
-            :is-loading="stats.isLoading"
-            rows-label="files"
-            @update:pagination="onFilesPagination"
-            @update:sorting="onFilesSorting"
-          />
-        </TabsContent>
-      </Tabs>
-    </div>
+          <!-- `wide`: the table is at most 1152px wide and the chart is to the right of it. -->
+          <div class="grid grid-cols-[minmax(0,1fr)] gap-4 wide:grid-cols-[minmax(0,1fr)_400px] wide:items-start wide:gap-6">
+            <PeriodChart class="wide:order-2" @select="onPeriodSelected" />
+            <Tabs default-value="history">
+              <TabsList>
+                <TabsTrigger value="history">
+                  History
+                </TabsTrigger>
+                <TabsTrigger value="files">
+                  Files
+                </TabsTrigger>
+              </TabsList>
+              <TabsContent value="history">
+                <DataTable
+                  :columns="historyColumns"
+                  :data="stats.history.items"
+                  :total="stats.history.total"
+                  :pagination="stats.historyPagination"
+                  :sorting="stats.historySorting"
+                  :is-loading="stats.isLoading"
+                  rows-label="scrobbles"
+                  :group-label="isHistoryByDay ? row => formatLocalDay(row.playedAt) : undefined"
+                  @update:pagination="onHistoryPagination"
+                  @update:sorting="onHistorySorting"
+                />
+              </TabsContent>
+              <TabsContent value="files">
+                <DataTable
+                  :columns="filesColumnsWithBars"
+                  :data="stats.files.items"
+                  :total="stats.files.total"
+                  :pagination="stats.filesPagination"
+                  :sorting="stats.filesSorting"
+                  :is-loading="stats.isLoading"
+                  rows-label="files"
+                  @update:pagination="onFilesPagination"
+                  @update:sorting="onFilesSorting"
+                />
+              </TabsContent>
+            </Tabs>
+          </div>
+        </div>
+      </TabsContent>
+      <TabsContent value="discord" class="mt-4">
+        <DiscordTab />
+      </TabsContent>
+    </Tabs>
   </main>
 </template>

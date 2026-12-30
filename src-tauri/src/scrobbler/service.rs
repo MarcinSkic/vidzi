@@ -18,7 +18,7 @@ use super::sources;
 use super::tracker::{Event, Tracker};
 use super::write_queue::{PendingWrite, WriteQueue};
 use crate::db::{self, with_db};
-use crate::discord::client::DiscordPresence;
+use crate::discord::state::DiscordState;
 use crate::error::AppError;
 use crate::settings::Settings;
 use crate::status::StatusState;
@@ -70,6 +70,7 @@ pub fn start(
     app: &AppHandle,
     settings: &Settings,
     status: StatusState,
+    discord: DiscordState,
 ) -> Result<ScrobblerHandle, AppError> {
     let vlc = VlcClient::new(settings.vlc_port, settings.vlc_password.clone())?;
     let engine_settings = EngineSettings {
@@ -77,17 +78,16 @@ pub fn start(
         live_minutes_required_to_scrobble: settings.live_minutes_required_to_scrobble,
         save_date: settings.save_date,
     };
-    let discord = DiscordPresence::start(settings.discord_safe_folders.clone());
     let (cancel_tx, cancel_rx) = oneshot::channel();
     let (done_tx, done_rx) = oneshot::channel();
 
     // The task may outlive this function, so it must own everything it uses: `move` moves
-    // the clients, settings, status and channel ends into it, and the `AppHandle` is cloned
+    // the client, settings, both states and channel ends into it, and the `AppHandle` is cloned
     // (a cheap handle to the same app).
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let events = sources::start(vlc);
-        run(&app, events, engine_settings, &status, discord, cancel_rx).await;
+        run(&app, events, engine_settings, &status, &discord, cancel_rx).await;
         // Nobody listening (exit gave up waiting) is fine.
         let _ = done_tx.send(());
     });
@@ -115,7 +115,7 @@ async fn run(
     mut events: UnboundedReceiver<Event>,
     settings: EngineSettings,
     status: &StatusState,
-    mut discord: DiscordPresence,
+    discord: &DiscordState,
     mut cancel: oneshot::Receiver<()>,
 ) {
     let mut tracker = Tracker::new(settings);
@@ -158,7 +158,7 @@ async fn run(
     }
     // Tells the Discord thread to end, before the last save, which may take a while. Not waited
     // for: if Discord hangs, the end of the process closes the connection anyway.
-    drop(discord);
+    discord.stop();
 
     log::info!("Scrobbler stopping, flushing the current scrobbles");
     tracker.finish(&mut events);

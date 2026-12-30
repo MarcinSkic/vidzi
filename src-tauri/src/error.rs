@@ -54,6 +54,20 @@ pub enum AppError {
     )]
     LegacySchema,
 
+    /// Shown in the window only: the path of a user must not get into the log.
+    #[error(
+        "cannot use the folder \"{0}\": it must be a full path (a drive such as F:\\Anime, or \\\\server\\share) without \".\" and \"..\", and no name in it may end with a space or a dot"
+    )]
+    InvalidDiscordFolder(String),
+
+    #[error("this folder is no longer on the list")]
+    DiscordFolderNotFound,
+
+    #[error(
+        "Discord is off, but this could not be saved, so it may be on again after a restart: {0}"
+    )]
+    DiscordOffNotSaved(String),
+
     /// Building the HTTP client for VLC failed.
     #[error("HTTP client error: {0}")]
     Http(#[from] reqwest::Error),

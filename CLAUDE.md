@@ -8,7 +8,7 @@ GitHub repo: `MarcinSkic/vidzi`. The predecessor, VLC Tracker (C#/.NET), exists 
 
 ## Hard rules
 
-- **Own schema, append-only migrations** (D6): one `scrobbles` table (snake_case, `id` = lowercase UUID, times as UTC RFC 3339 text with milliseconds and `Z`, e.g. `2026-12-01T12:15:01.192Z`, formatted only by `time::format_utc`). Schema changes = append a new `M::up` to `MIGRATION_STEPS` in `src-tauri/src/db/mod.rs` — never edit an existing one. The app refuses a database in the old EF format (VLC Tracker) and never reads or converts it.
+- **Own schema, append-only migrations** (D6): the table `scrobbles` (snake_case, `id` = lowercase UUID, times as UTC RFC 3339 text with milliseconds and `Z`, e.g. `2026-12-01T12:15:01.192Z`, formatted only by `time::format_utc`), and `discord_folders` and `discord_settings` with what the user chose in the window about Discord. Schema changes = append a new `M::up` to `MIGRATION_STEPS` in `src-tauri/src/db/mod.rs` — never edit an existing one. The app refuses a database in the old EF format (VLC Tracker) and never reads or converts it.
 - **Never write to the real database in development** (D7). All directories are the standard Tauri ones of the app's identifier; `pnpm tauri:dev` runs with `me.skic.vidzi.dev`, so development has its own. A debug build with the release identifier (plain `cargo run` / `target\debug\vidzi.exe`) refuses to start. Do not run the bare release exe during development either.
 - **`settings.json` belongs to the user** (D8): a typed serde struct (not `tauri-plugin-store`), camelCase keys. An invalid file (syntax, type, unknown value, out of range) makes the app refuse to start, with the file and reason in `startup-error.txt` and the log; an existing file is never rewritten. Unknown keys are only warnings.
 - **Rust ↔ Vue contract** (D4): Tauri commands (`invoke`) and events (`emit`/`listen`); serde with `rename_all = "camelCase"`; the frontend parses every response with a Zod schema. A change on one side includes the other.
@@ -31,7 +31,7 @@ vidzi/
 ├── src/                             ← Vue 3 frontend (main.ts, App.vue)
 │   ├── types/                       ← Zod schemas of the Rust contract
 │   ├── services/tauri.ts            ← the only place calling invoke/listen
-│   ├── stores/                      ← Pinia: status (events), stats (filters + data), update (events), theme (System / Light / Dark)
+│   ├── stores/                      ← Pinia: status (events), stats (filters + data), update (events), discord (events), theme (System / Light / Dark)
 │   ├── composables/                 ← useLiveRefresh
 │   ├── lib/                         ← pure helpers: cn, time, filters, sorting, errors, storage, chart (periods, scale, measure)
 │   ├── components/ui/               ← shadcn-vue (generated)
@@ -48,8 +48,8 @@ vidzi/
 │       ├── processes.rs             ← how many players run (tasklist)
 │       ├── vlc/                     ← client.rs (HTTP, one window), pipe.rs (named pipe, windows with our script), models.rs (status.json, playlist.json), location.rs (when to ask for the file's address)
 │       ├── mpv/                     ← client.rs (named pipe), models.rs (properties, yt-dlp data), item.rs (memory of the current item)
-│       ├── db/                      ← schema + migrations, queries, filters, paging, CSV import
-│       ├── discord/                 ← presence.rs (pure: what may be shown on Discord), client.rs (own thread, connection to Discord)
+│       ├── db/                      ← schema + migrations, queries, filters, paging, CSV import, Discord folders
+│       ├── discord/                 ← presence.rs (pure: what may be shown on Discord), state.rs (the user's choices, what plays), client.rs (own thread, connection to Discord)
 │       ├── media_source.rs          ← address → location + source (file/stream/disc); Player
 │       ├── commands.rs              ← everything the window can invoke
 │       ├── status.rs, tray.rs       ← live status → event + tooltip
@@ -93,7 +93,8 @@ The first Rust build takes minutes; later builds are incremental. Installer deta
 ## Runtime
 
 - **Files** (`<id>` = `me.skic.vidzi`, dev `me.skic.vidzi.dev`): settings `%APPDATA%\<id>\settings.json`, window size and position `%APPDATA%\<id>\.window-state.json` (written at exit), database `%LOCALAPPDATA%\<id>\tracker.db` (unless `dbPath` points elsewhere), logs `%LOCALAPPDATA%\<id>\logs\vidzi.log`. A failed start also writes `startup-error.txt` to the logs directory (or `%TEMP%\vidzi-startup-error.txt` before the directories are known).
-- **`settings.json`** is created with defaults when missing and **read once at startup** — changes need a restart. Keys (camelCase): `dbPath` (optional, null), `percentageRequiredToScrobble` (0.7, range (0, 1]), `liveMinutesRequiredToScrobble` (10, above 0; live broadcasts), `vlcPassword` ("password"), `saveDate` (true), `vlcPort` (number, 9080), `logLevel` (`off`/`error`/`warn`/`info`/`debug`/`trace`, default `warn`), `discordSafeFolders` (list of full paths, empty = off; only files inside them are shown on Discord).
+- **`settings.json`** is created with defaults when missing and **read once at startup** — changes need a restart. Keys (camelCase): `dbPath` (optional, null), `percentageRequiredToScrobble` (0.7, range (0, 1]), `liveMinutesRequiredToScrobble` (10, above 0; live broadcasts), `vlcPassword` ("password"), `saveDate` (true), `vlcPort` (number, 9080), `logLevel` (`off`/`error`/`warn`/`info`/`debug`/`trace`, default `warn`).
+- **Discord:** the name or title of the playing file is shown there, only for files inside the folders chosen in the window. The folders and the switch ("Show on Discord", also in the tray) are in the database, not in `settings.json`, and changes work at once.
 - **Autostart** is chosen on the last page of the installer (`src-tauri/windows/installer-hooks.nsh`), which writes or deletes `Vidzi` in `HKCU\…\CurrentVersion\Run`. The app itself never touches it.
 - **VLC** must run with its HTTP interface enabled (Preferences → All → Interface → Main interfaces → Web, with a Lua HTTP password) on `vlcPort`. That covers one window; several need the script `vlc/vidzi.lua` ([vlc/README.md](vlc/README.md)).
 - **mpv** needs the line `input-ipc-server=vidzi-mpv-main` in `mpv.conf`, which covers the first window; several need the script `mpv/vidzi-ipc.lua` ([mpv/README.md](mpv/README.md)).

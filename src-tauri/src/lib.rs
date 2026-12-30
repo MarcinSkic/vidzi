@@ -29,6 +29,8 @@ use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
 use tauri_plugin_window_state::StateFlags;
 use tokio::sync::oneshot;
 
+use crate::discord::client::DiscordPresence;
+use crate::discord::state::DiscordState;
 use crate::paths::AppDirs;
 use crate::scrobbler::service::ScrobblerHandle;
 use crate::settings::{LogLevel, Settings};
@@ -77,6 +79,11 @@ pub fn run() {
             commands::open_log_dir,
             commands::get_update_status,
             commands::install_update,
+            commands::get_discord_config,
+            commands::set_discord_enabled,
+            commands::add_discord_folders,
+            commands::set_discord_folder_text,
+            commands::remove_discord_folder,
         ])
         // `setup` runs once, after the plugins above, when the event loop starts.
         // Tauri turns an `Err` returned from here into a panic, so instead we report the
@@ -160,7 +167,7 @@ pub(crate) async fn wait_for_scrobbler(done: oneshot::Receiver<()>) {
 }
 
 /// Start-up work, in order: dev check → directories → settings → logging → database →
-/// status → tray → scrobbler → window → updates. Settings come before logging because they
+/// status → Discord → tray → scrobbler → window → updates. Settings come before logging because they
 /// decide the log level. A failure before the scrobbler leaves no poller running. The window
 /// comes after all state: nothing (not even WebView2's cache) is created before the dev check,
 /// and every command the page can call finds its state already managed.
@@ -198,6 +205,9 @@ fn init(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|error| format!("cannot open database {}: {error}", db_path.display()))?;
     log::info!("Database: {}", db_path.display());
 
+    // Before the connection moves into the app state.
+    let discord_config = db::discord::load(&conn)?;
+
     // `manage` hands the value over to Tauri (it moves in); commands get it back later
     // through `State<…>`. `Mutex` because commands may run on several threads at once.
     app.manage(Mutex::new(conn));
@@ -207,6 +217,9 @@ fn init(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
         loaded.settings.percentage_required_to_scrobble,
     );
     app.manage(status.clone());
+    // Before the tray, whose menu shows it.
+    let discord = DiscordState::new(discord_config, DiscordPresence::start());
+    app.manage(discord.clone());
     // The product name (not hard-coded): "Vidzi (dev)" in dev, and the name may change.
     let tooltip = tray::tooltip_text(&app.package_info().name, &status.snapshot());
     // Before the tray, whose menu shows it.
@@ -214,7 +227,7 @@ fn init(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     // Only in release builds: development must not offer to replace itself with a release.
     let has_updater = !cfg!(debug_assertions);
     tray::create(app, &tooltip, has_updater)?;
-    let scrobbler = scrobbler::service::start(app.handle(), &loaded.settings, status)?;
+    let scrobbler = scrobbler::service::start(app.handle(), &loaded.settings, status, discord)?;
     app.manage(scrobbler);
     app.manage(loaded);
 

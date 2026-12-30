@@ -14,7 +14,7 @@ One process: a Tauri app with a tray icon, one window (hidden until asked for) a
 2. `AppDirs::resolve` — the config, data and log directories, created if missing.
 3. `settings::load`, then the log plugin (the settings decide its level).
 4. `db::open` — refuses an old database, runs migrations.
-5. `StatusState`, then `tray::create`.
+5. `StatusState`, `DiscordState` (reads its tables, starts the Discord thread), then `tray::create`, whose menu shows both states.
 6. `scrobbler::service::start` — nothing polls if an earlier step failed.
 7. Removal of stale start-up error files, the window-state plugin, then the window (`"create": false` in `tauri.conf.json`, built by `create_main_window`). It comes after the rest, so every command finds its state.
 8. `updater::start`, in release builds only.
@@ -180,16 +180,24 @@ The exception for the script is there because a helper process counts as a windo
 | `scrobbles-changed` | none | after an insert, a watched-time update or a CSV import that added rows |
 | `window-shown` | none | after `show_main_window` (tray, second launch); focus alone is not enough, because WebView2 can hold it before the window is first shown |
 | `update-changed` | the whole `UpdateStatus` | when the state of updates changes |
+| `discord-changed` | the whole `DiscordConfig` | after a change of the switch or the folders, from the window or the tray |
 
-The tray has a "Show window" / "Check for updates" (or "Install update X.Y.Z") / "Quit" menu (right button only), shows the window on a left double click, and has a tooltip: the product name; the message, with ✓ once the current scrobble is saved; its title or file name; `+N more` when there are other scrobbles. Windows allows 127 UTF-16 units, so `tooltip_text` cuts the title, never the other lines. The window's `StatusCard` hides the progress message while the bar with the threshold shows the same (`pages/main/statusMessages.ts` matches the texts). The tray lives on the main thread: `refresh_tooltip` queues the work with `run_on_main_thread` instead of waiting, and reads the status there, so the newest one wins.
+The tray has a "Show window" / "Show on Discord" (with a check mark) / "Check for updates" (or "Install update X.Y.Z") / "Quit" menu (right button only), shows the window on a left double click, and has a tooltip: the product name; the message, with ✓ once the current scrobble is saved; its title or file name; `+N more` when there are other scrobbles. Windows allows 127 UTF-16 units, so `tooltip_text` cuts the title, never the other lines. The window's `StatusCard` hides the progress message while the bar with the threshold shows the same (`pages/main/statusMessages.ts` matches the texts). The tray lives on the main thread: `refresh_tooltip` queues the work with `run_on_main_thread` instead of waiting, and reads the status there, so the newest one wins.
 
 ## Discord — `discord/`
 
-While the main scrobble plays, Discord shows its file name (#22). The rule for every doubt is to send nothing.
+While the main scrobble plays, Discord shows its file name or title (#22, #33). The rule for every doubt is to send nothing.
 
-**What may be sent** (`presence.rs`, pure): only the file name without its extension, cut out of `location`, and only when `source` is `file` and the path is inside one of `discordSafeFolders` (whole folder names are compared, without letter case). Never the title, the folder or the address. A path with `.` or `..`, a device path (`\\?\…`) and a name without an extension (it may be a folder) give nothing. Only the main scrobble counts: when it may not be shown, a safe one in another window is not shown instead. `settings.rs` checks the folders with the same `path_parts`, and also refuses names ending with a space or a dot, which would never match.
+**What may be sent** (`presence.rs`, pure): only for a `source` of `file` with a `location` inside one of the chosen folders (whole folder names are compared, without letter case) and only when switched on. The deepest matching folder says what: the file name without its extension, cut out of `location`, or the title. The title counts only when `file_name` is the last part of `location`, because over HTTP VLC gives the title and the path in two answers, which may be about different files. Without a title nothing is sent, neither the file name nor what a folder above would show. Never the folder or the address. A path with `.` or `..`, a device path (`\\?\…`) and a name without an extension (it may be a folder) give nothing in both modes. Only the main scrobble counts: when it may not be shown, a safe one in another window is not shown instead.
 
-**The thread** (`client.rs`): the calls of `discord-rich-presence` block without a time limit, so they run on a `std::thread`, which gets only changes of the text through a channel. Nobody waits for it, also at exit. Without safe folders there is no thread.
+**The state** (`state.rs`): `DiscordState` holds the user's choices, the playing scrobble and the sender to the thread behind one lock. So a change is applied to what plays at once, without waiting for an event of the players: a poll of a VLC that hangs takes 5 s. `db/discord.rs` reads and writes the tables `discord_folders` (`path`, `shown_text` = `file_name` or `title`) and `discord_settings` (one row, `enabled`); folders are compared in Rust, by the rules of `presence.rs`, because `NOCASE` knows only ASCII.
+
+- A change goes to the database first, then to memory. Folder changes update both while holding the app's connection, so the order is the same in both.
+- **Switching off** works in memory at once, also when the save fails; the error is returned and "off" lasts until the next start. Requests are numbered and only the newest is written and applied, so "on" never overrides a later "off".
+- Then `announce` sends `discord-changed` and sets the check mark in the tray, also after a failed switch, because Windows turns the mark over by itself.
+- The error for an unusable folder names its path, so it is for the window only, not for the log.
+
+**The thread** (`client.rs`): the calls of `discord-rich-presence` block without a time limit, so they run on a `std::thread`, which gets only changes of the text through a channel. Nobody waits for it, also at exit. It connects only when there is something to show.
 
 - Text → connect if needed, send, read the answer. No text → close the connection, which removes the activity.
 - Every 15 s without news: a ping, or another attempt to connect. Any error drops the connection until the next round.
@@ -221,12 +229,14 @@ While the main scrobble plays, Discord shows its file name (#22). The rule for e
 | `open_data_dir`, `open_log_dir` | nothing; open Explorer on the folder of the database in use / the logs |
 | `get_update_status` | `UpdateStatus` |
 | `install_update` | nothing, at once; the outcome comes as `update-changed` |
+| `get_discord_config` | `DiscordConfig` |
+| `set_discord_enabled(enabled)`, `add_discord_folders(paths)`, `set_discord_folder_text(path, shownText)`, `remove_discord_folder(path)` | nothing; the new state comes as `discord-changed` |
 
 Commands are thin; logic belongs in `db/`. Database commands are `async` and go through `db::with_db`, because a plain `fn` command runs on the main thread. Those that can fail return `Result<T, AppError>`; `AppError` (`error.rs`) serializes to its message text.
 
 ## Persistence — `db/mod.rs`, `db/scrobbles.rs`, `time.rs`
 
-One table, `scrobbles`, with indexes on `file_name` and `played_at`:
+The table `scrobbles`, with indexes on `file_name` and `played_at`:
 
 | Column | Meaning |
 |---|---|
@@ -242,7 +252,7 @@ One table, `scrobbles`, with indexes on `file_name` and `played_at`:
 | `live` | 0 or 1, from yt-dlp through mpv; otherwise NULL, so always for files, VLC and the CSV |
 | `player` | `vlc` or `mpv`; NULL for the CSV |
 
-The last four came with v2 of the schema and are NULL in all rows from before it.
+The last four came with v2 of the schema and are NULL in all rows from before it. v3 added the two tables of Discord (above).
 
 - **Times** are UTC RFC 3339 text with milliseconds and `Z`, written only by `time::format_utc`. The width is fixed, so text order is time order — range filters and sorting rely on it.
 - **Migrations:** `MIGRATION_STEPS`, run by `rusqlite_migration`, which counts them in `PRAGMA user_version`. Only ever append an `M::up`.
