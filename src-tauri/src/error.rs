@@ -63,12 +63,43 @@ pub enum AppError {
     #[error("this folder is no longer on the list")]
     DiscordFolderNotFound,
 
+    #[error("choose the AniList entry of this folder first")]
+    DiscordFolderWithoutAnilist,
+
+    #[error(
+        "the episode pattern needs a group in round brackets around the number, e.g. \"E(\\d+)\""
+    )]
+    EpisodeRegexWithoutGroup,
+
+    #[error(
+        "this is not a link to an anime on AniList (it should look like https://anilist.co/anime/101633)"
+    )]
+    InvalidAnilistLink,
+
+    #[error("there is no such anime on AniList")]
+    AnilistNotFound,
+
+    #[error("too many requests to AniList, try again in a minute")]
+    AnilistTooManyRequests,
+
+    #[error("cannot reach AniList")]
+    AnilistUnreachable,
+
+    #[error("unexpected answer from AniList")]
+    AnilistUnexpectedAnswer,
+
+    /// What the window wants to save, see `AnilistEntry::validated`.
+    #[error(
+        "invalid AniList entry: Discord needs a title of at least 2 characters, and the cover has to come from AniList"
+    )]
+    InvalidAnilistEntry,
+
     #[error(
         "Discord is off, but this could not be saved, so it may be on again after a restart: {0}"
     )]
     DiscordOffNotSaved(String),
 
-    /// Building the HTTP client for VLC failed.
+    /// Building the HTTP client (for VLC or AniList) failed.
     #[error("HTTP client error: {0}")]
     Http(#[from] reqwest::Error),
 

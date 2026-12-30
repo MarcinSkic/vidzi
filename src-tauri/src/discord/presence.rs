@@ -1,26 +1,55 @@
 //! Decides what Discord may show. This is about privacy, so there is one rule for every doubt:
 //! show nothing. Pure: no I/O, and the disk is never asked whether a path exists.
 
+use super::episode::EpisodeFinder;
 use crate::db::discord::{DiscordConfig, ShownText};
 use crate::db::scrobbles::ScrobbleModel;
 use crate::media_source::SourceKind;
 use crate::text::{cut_to_utf16, utf16_len};
 
 /// Discord refuses a shorter or a longer text. Counted in UTF-16 code units.
-const TEXT_MIN_UTF16: usize = 2;
+pub const TEXT_MIN_UTF16: usize = 2;
 const TEXT_MAX_UTF16: usize = 128;
 
 /// Characters that no file or folder name on Windows contains. A path with one of them is
 /// something else, e.g. `\\?\F:\…` or `a.mkv:stream`.
 const FORBIDDEN_IN_NAMES: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
 
-/// The text for Discord while `playing` plays: its file name without the extension, or its title,
-/// as chosen for its folder. Only for a file inside one of the folders (or their subfolders).
-/// `None` = show nothing.
+/// What Discord shows about a file, apart from the progress bar. No `Debug`, so that the names
+/// cannot get to the log by mistake.
+#[derive(Clone, PartialEq)]
+#[cfg_attr(test, derive(Debug))]
+pub struct Content {
+    /// The first line.
+    pub text: String,
+    /// The second line: `Episode 2`.
+    pub state: Option<String>,
+    /// The address of the picture.
+    pub cover_url: Option<String>,
+}
+
+impl Content {
+    pub fn only_text(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            state: None,
+            cover_url: None,
+        }
+    }
+}
+
+/// What to show on Discord while `playing` plays: its file name without the extension, its title,
+/// or the AniList entry with the number of the episode, as chosen for its folder. Only for a file
+/// inside one of the folders (or their subfolders). `None` = show nothing.
 ///
-/// The name is cut out of `location`, the same text that was checked against the folders, not
-/// taken from `file_name`, which says nothing about where the file is.
-pub fn presence_text(playing: Option<&ScrobbleModel>, config: &DiscordConfig) -> Option<String> {
+/// The name, also the one searched for the number, is cut out of `location`, the same text that was
+/// checked against the folders. It is not taken from `file_name`, which says nothing about where
+/// the file is.
+pub fn presence_content(
+    playing: Option<&ScrobbleModel>,
+    config: &DiscordConfig,
+    episodes: &mut EpisodeFinder,
+) -> Option<Content> {
     let scrobble = playing?;
     if !config.enabled || scrobble.source != Some(SourceKind::File) {
         return None;
@@ -42,12 +71,9 @@ pub fn presence_text(playing: Option<&ScrobbleModel>, config: &DiscordConfig) ->
     // A name without an extension may also be a folder that the player has opened, so there is no
     // file to talk about, not even by its title.
     let full_name = file.last()?;
-    let (name, extension) = full_name.rsplit_once('.')?;
-    if name.trim().is_empty() || extension.is_empty() {
-        return None;
-    }
-    let text = match folder.shown_text {
-        ShownText::FileName => name,
+    let (name, _) = name_and_extension(full_name)?;
+    match folder.shown_text {
+        ShownText::FileName => Some(Content::only_text(&fit_text(name)?)),
         ShownText::Title => {
             // The title may belong to another file than the location that was checked: the web
             // interface of VLC gives the title and the file name in one answer and the path in
@@ -56,9 +82,32 @@ pub fn presence_text(playing: Option<&ScrobbleModel>, config: &DiscordConfig) ->
                 return None;
             }
             // Never the file name instead: the user chose not to show it.
-            scrobble.title.as_deref()?
+            Some(Content::only_text(&fit_text(scrobble.title.as_deref()?)?))
         }
-    };
+        ShownText::Anilist => {
+            // Without an entry nothing, for the same reason.
+            let entry = folder.anilist.as_ref()?;
+            let episode = episodes.find(&folder.episode_regex, name);
+            Some(Content {
+                text: fit_text(&entry.title)?,
+                state: episode.map(|number| format!("Episode {number}")),
+                cover_url: entry.cover_url.clone(),
+            })
+        }
+    }
+}
+
+/// `Episode 1.mkv` → `Episode 1` and `mkv`. `None` when either would be empty.
+pub fn name_and_extension(full_name: &str) -> Option<(&str, &str)> {
+    let (name, extension) = full_name.rsplit_once('.')?;
+    if name.trim().is_empty() || extension.is_empty() {
+        return None;
+    }
+    Some((name, extension))
+}
+
+/// The text within the limits of Discord, `None` when it is too short.
+fn fit_text(text: &str) -> Option<String> {
     let text = text.trim();
     if utf16_len(text) < TEXT_MIN_UTF16 {
         return None;
@@ -158,9 +207,12 @@ fn is_plain_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::anilist::AnilistEntry;
     use crate::db::discord::DiscordFolder;
+    use crate::discord::episode::DEFAULT_PATTERN;
 
     const TITLE: &str = "Secret title";
+    const COVER: &str = "https://s4.anilist.co/a.jpg";
 
     fn scrobble(location: Option<&str>, source: Option<SourceKind>) -> ScrobbleModel {
         ScrobbleModel {
@@ -179,17 +231,31 @@ mod tests {
         }
     }
 
+    fn folder(path: &str, shown_text: ShownText) -> DiscordFolder {
+        DiscordFolder {
+            path: path.to_string(),
+            shown_text,
+            anilist: None,
+            episode_regex: DEFAULT_PATTERN.to_string(),
+        }
+    }
+
     fn config(folders: &[(&str, ShownText)]) -> DiscordConfig {
         DiscordConfig {
             enabled: true,
             folders: folders
                 .iter()
-                .map(|(path, shown_text)| DiscordFolder {
-                    path: path.to_string(),
-                    shown_text: *shown_text,
-                })
+                .map(|(path, shown_text)| folder(path, *shown_text))
                 .collect(),
+            default_episode_regex: DEFAULT_PATTERN.to_string(),
         }
+    }
+
+    /// Only the text, which is all there is without AniList.
+    fn presence_text(playing: Option<&ScrobbleModel>, config: &DiscordConfig) -> Option<String> {
+        let content = presence_content(playing, config, &mut EpisodeFinder::default())?;
+        assert_eq!(content, Content::only_text(&content.text));
+        Some(content.text)
     }
 
     /// The text for a playing file with one safe folder.
@@ -299,7 +365,7 @@ mod tests {
 
     #[test]
     fn only_files_with_a_known_path_are_shown() {
-        for shown_text in [ShownText::FileName, ShownText::Title] {
+        for shown_text in [ShownText::FileName, ShownText::Title, ShownText::Anilist] {
             let config = config(&[(r"F:\Anime", shown_text)]);
             let path = Some(r"F:\Anime\a1.mkv");
             for scrobble in [
@@ -407,6 +473,134 @@ mod tests {
         // not the file name that the folder above would show
         scrobble.title = None;
         assert_eq!(text(&scrobble, &inner_title), None);
+    }
+
+    fn anilist_folder(path: &str, title: &str) -> DiscordFolder {
+        DiscordFolder {
+            anilist: Some(AnilistEntry {
+                id: 1,
+                title: title.to_string(),
+                cover_url: Some(COVER.to_string()),
+            }),
+            ..folder(path, ShownText::Anilist)
+        }
+    }
+
+    fn content(location: &str, config: &DiscordConfig) -> Option<Content> {
+        let scrobble = scrobble(Some(location), Some(SourceKind::File));
+        presence_content(Some(&scrobble), config, &mut EpisodeFinder::default())
+    }
+
+    #[test]
+    fn anilist_mode_shows_the_entry_and_the_episode() {
+        let mut config = config(&[]);
+        config.folders = vec![anilist_folder(r"F:\Anime\Show", " Season 2 ")];
+        let expected = |state: Option<&str>| {
+            Some(Content {
+                text: "Season 2".to_string(),
+                state: state.map(str::to_string),
+                cover_url: Some(COVER.to_string()),
+            })
+        };
+        assert_eq!(
+            content(r"F:\Anime\Show\[A] Show - 02 [BD].mkv", &config),
+            expected(Some("Episode 2"))
+        );
+        assert_eq!(
+            content(r"F:\Anime\Show\Show OP.mkv", &config),
+            expected(None)
+        );
+        // only the name of the file counts, not the folders above it
+        assert_eq!(
+            content(r"F:\Anime\Show\X - 07\a1.mkv", &config),
+            expected(None)
+        );
+
+        config.folders[0].episode_regex = r"^(\d+)".to_string();
+        assert_eq!(
+            content(r"F:\Anime\Show\15 Show - 02.mkv", &config),
+            expected(Some("Episode 15"))
+        );
+        config.folders[0].episode_regex = String::new();
+        assert_eq!(
+            content(r"F:\Anime\Show\Show - 02.mkv", &config),
+            expected(None)
+        );
+
+        let entry = config.folders[0].anilist.as_mut().unwrap();
+        entry.cover_url = None;
+        entry.title = "x".repeat(129);
+        let shown = content(r"F:\Anime\Show\Show - 02.mkv", &config).unwrap();
+        assert_eq!(shown.text, format!("{}…", "x".repeat(127)));
+        assert_eq!(shown.cover_url, None);
+    }
+
+    #[test]
+    fn anilist_mode_without_an_entry_or_a_title_shows_nothing() {
+        let file = r"F:\Anime\Show\Show - 02.mkv";
+        assert_eq!(
+            content(file, &config(&[(r"F:\Anime", ShownText::Anilist)])),
+            None
+        );
+        for title in ["", "  ", "x"] {
+            let mut config = config(&[(r"F:\Anime", ShownText::FileName)]);
+            config.folders.push(anilist_folder(r"F:\Anime\Show", title));
+            assert_eq!(content(file, &config), None, "{title:?}");
+        }
+    }
+
+    #[test]
+    fn anilist_mode_keeps_the_rules_about_the_path() {
+        let mut config = config(&[]);
+        config.folders = vec![anilist_folder(r"F:\Anime", "Season")];
+        assert!(content(r"F:\Anime\a - 02.mkv", &config).is_some());
+        for location in [
+            r"F:\Private\a - 02.mkv",
+            r"F:\Anime2\a - 02.mkv",
+            r"F:\Anime\..\Private\a - 02.mkv",
+            r"F:\Anime\Show - 02",
+            r"F:\Anime\Show - 1.5\",
+        ] {
+            assert_eq!(content(location, &config), None, "{location}");
+        }
+        config.enabled = false;
+        assert_eq!(content(r"F:\Anime\a - 02.mkv", &config), None);
+    }
+
+    /// An entry that the folder keeps for later must not leak into the other modes.
+    #[test]
+    fn entry_is_shown_only_in_anilist_mode() {
+        let mut config = config(&[]);
+        let mut folder = anilist_folder(r"F:\Anime", "Season");
+        folder.shown_text = ShownText::FileName;
+        config.folders = vec![folder];
+        assert_eq!(
+            content(r"F:\Anime\Show - 02.mkv", &config),
+            Some(Content::only_text("Show - 02"))
+        );
+    }
+
+    #[test]
+    fn subfolder_shows_the_season_until_it_has_its_own_setting() {
+        let mut config = config(&[(r"F:\Anime", ShownText::FileName)]);
+        config
+            .folders
+            .push(anilist_folder(r"F:\Anime\Show", "Season"));
+        let ova = r"F:\Anime\Show\OVA\Show OVA - 01.mkv";
+        let shown = content(ova, &config).unwrap();
+        assert_eq!(shown.text, "Season");
+        assert_eq!(shown.state.as_deref(), Some("Episode 1"));
+
+        config
+            .folders
+            .push(anilist_folder(r"F:\Anime\Show\OVA", "The OVA"));
+        assert_eq!(content(ova, &config).unwrap().text, "The OVA");
+
+        config.folders[2] = folder(r"F:\Anime\Show\OVA", ShownText::FileName);
+        assert_eq!(
+            content(ova, &config),
+            Some(Content::only_text("Show OVA - 01"))
+        );
     }
 
     #[test]

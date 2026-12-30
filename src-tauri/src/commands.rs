@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use tauri::{AppHandle, State};
 
+use crate::anilist::{self, AnilistEntry};
 use crate::db::discord::{DiscordConfig, ShownText};
 use crate::db::filters::{self, Filters};
 use crate::db::paging::{PageRequest, PageResult};
@@ -19,6 +20,7 @@ use crate::db::scrobbles::{
     ScrobbleModel, ScrobblesByPeriod, TotalTime,
 };
 use crate::db::{self, csv_import, with_db};
+use crate::discord::preview::EpisodePreview;
 use crate::discord::state::{self, DiscordState};
 use crate::error::AppError;
 use crate::paths::AppDirs;
@@ -66,7 +68,7 @@ pub async fn add_discord_folders(app: AppHandle, paths: Vec<String>) -> Result<(
     state::add_folders(&app, paths).await
 }
 
-/// Whether the files of the folder are shown by their name or by their title.
+/// What is shown for the files of the folder. AniList only when the folder already has an entry.
 #[tauri::command]
 pub async fn set_discord_folder_text(
     app: AppHandle,
@@ -79,6 +81,34 @@ pub async fn set_discord_folder_text(
 #[tauri::command]
 pub async fn remove_discord_folder(app: AppHandle, path: String) -> Result<(), AppError> {
     state::remove_folder(&app, path).await
+}
+
+/// Asks AniList about the anime under `link`, for the form of a folder. Saves nothing.
+#[tauri::command]
+pub async fn fetch_anilist_entry(link: String) -> Result<AnilistEntry, AppError> {
+    anilist::fetch(&link).await
+}
+
+/// Saves the form of a folder and switches the folder to AniList. The title belongs to the entry,
+/// so it changes in all folders with the same one.
+#[tauri::command]
+pub async fn set_discord_folder_anilist(
+    app: AppHandle,
+    path: String,
+    entry: AnilistEntry,
+    episode_regex: String,
+) -> Result<(), AppError> {
+    state::set_folder_anilist(&app, path, entry, episode_regex).await
+}
+
+/// The videos directly in a folder from the list, with the episode numbers that `regex` finds.
+#[tauri::command]
+pub async fn preview_episodes(
+    app: AppHandle,
+    path: String,
+    regex: String,
+) -> Result<EpisodePreview, AppError> {
+    state::preview_episodes(&app, &path, regex).await
 }
 
 /// One page of the history. Without `page`: the first 100 rows; without `sort`: newest first.

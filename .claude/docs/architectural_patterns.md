@@ -188,11 +188,18 @@ The tray has a "Show window" / "Show on Discord" (with a check mark) / "Check fo
 
 ## Discord — `discord/`
 
-While the main scrobble plays, Discord shows its file name or title (#22, #33) with a progress bar (#34). The rule for every doubt is to send nothing.
+While the main scrobble plays, Discord shows its file name, its title (#22, #33) or an AniList entry (#35), with a progress bar (#34). The rule for every doubt is to send nothing.
 
-**What may be sent** (`presence.rs`, pure): only for a `source` of `file` with a `location` inside one of the chosen folders (whole folder names are compared, without letter case) and only when switched on. The deepest matching folder says what: the file name without its extension, cut out of `location`, or the title. The title counts only when `file_name` is the last part of `location`, because over HTTP VLC gives the title and the path in two answers, which may be about different files. Without a title nothing is sent, neither the file name nor what a folder above would show. Never the folder or the address. A path with `.` or `..`, a device path (`\\?\…`) and a name without an extension (it may be a folder) give nothing in both modes. Only the main scrobble counts: when it may not be shown, a safe one in another window is not shown instead.
+**What may be sent** (`presence.rs`, pure): only for a `source` of `file` with a `location` inside one of the chosen folders (whole folder names are compared, without letter case) and only when switched on. The deepest matching folder says what: the file name without its extension, cut out of `location`, the title, or the AniList entry of the folder. The title counts only when `file_name` is the last part of `location`, because over HTTP VLC gives the title and the path in two answers, which may be about different files. Without a title nothing is sent, neither the file name nor what a folder above would show. Never the folder or the address. A path with `.` or `..`, a device path (`\\?\…`) and a name without an extension (it may be a folder) give nothing in both modes. Only the main scrobble counts: when it may not be shown, a safe one in another window is not shown instead.
 
-**The state** (`state.rs`): `DiscordState` holds the user's choices, the status of the playing scrobble and the sender to the thread behind one lock. So a change is applied to what plays at once, without waiting for an event of the players: a poll of a VLC that hangs takes 5 s. `db/discord.rs` reads and writes the tables `discord_folders` (`path`, `shown_text` = `file_name` or `title`) and `discord_settings` (one row, `enabled`); folders are compared in Rust, by the rules of `presence.rs`, because `NOCASE` knows only ASCII.
+**AniList** (`anilist.rs`, `episode.rs`, `preview.rs`): a folder may have an entry with a title and the address of a cover. Discord then gets the title, `Episode N` below it and the cover. A folder set to AniList without an entry or a title shows nothing, never the file name. Subfolders show the entry too, until they are on the list themselves.
+
+- **The question** (`anilist::fetch`) is one POST to `graphql.anilist.co`, only after a click on "Fetch", with nothing but the number from the link. It holds neither the database nor the lock of `DiscordState`, and saves nothing. The title is the English one, else romaji. Only a cover from `anilist.co` or its subdomain is taken, by the same check as when the window sends the entry back to be saved.
+- **Saving** (`set_discord_folder_anilist`) checks the entry and the pattern, then writes the entry and the folder in one transaction. The title corrected by the user belongs to the entry, so it changes in all folders with it. Another mode, or removing the folder, leaves the entry in its table.
+- **The number of the episode** comes from a regex applied to the file name without its extension, cut out of `location`. The first group that caught something counts, if it is a number of up to 4 digits; otherwise there is no second line. An empty pattern means no numbers, and one without a group is refused. `EpisodeFinder` keeps the last compiled pattern, because it is asked at every event of the players.
+- **The preview** reads the names of the videos (by extension) directly in a folder from the list, on a blocking thread, and cuts them like `presence.rs` does.
+
+**The state** (`state.rs`): `DiscordState` holds the user's choices, the status of the playing scrobble and the sender to the thread behind one lock. So a change is applied to what plays at once, without waiting for an event of the players: a poll of a VLC that hangs takes 5 s. `db/discord.rs` reads and writes the tables `discord_folders` (`path`, `shown_text` = `file_name`, `title` or `anilist`, `anilist_id`, `episode_regex`: NULL = the default pattern, empty = no numbers), `anilist_entries` (`id` from AniList, `title`, `cover_url`, `fetched_at` = the last save) and `discord_settings` (one row, `enabled`); folders are compared in Rust, by the rules of `presence.rs`, because `NOCASE` knows only ASCII.
 
 - A change goes to the database first, then to memory. Folder changes update both while holding the app's connection, so the order is the same in both.
 - **Switching off** works in memory at once, also when the save fails; the error is returned and "off" lasts until the next start. Requests are numbered and only the newest is written and applied, so "on" never overrides a later "off".
@@ -201,16 +208,16 @@ While the main scrobble plays, Discord shows its file name or title (#22, #33) w
 
 **The progress bar** (`progress.rs`, pure): Discord gets the moments of the start and the end of the file and moves the bar by itself. `Times` counts them from the moment of the player's answer, which the engine keeps with the position, so neither a locked database nor a change of the settings between two answers moves the bar. Without a position there are no times and no bar.
 
-- `Sent` decides what is worth sending. Another text, another file (by `location`, which is only compared, never sent), or nothing to show goes at once. For the same file with the same text, only a correction: the start differs by more than 3 s (a seek, a loop, a stall, a speed other than 1×), the length by at least 1 s, or the bar appears or disappears.
+- `Sent` decides what is worth sending. Another text, episode or cover, another file (by `location`, which is only compared, never sent), or nothing to show goes at once. For the same file with the same content, only a correction: the start differs by more than 3 s (a seek, a loop, a stall, a speed other than 1×), the length by at least 1 s, or the bar appears or disappears.
 - At most one correction per 5 s, because Discord takes about 5 updates in 20 s. One that comes too soon is not remembered as sent, so the next event of the players finds the difference again.
 - A pause removes the activity, so after it everything is sent anew.
 
 **The thread** (`client.rs`): the calls of `discord-rich-presence` block without a time limit, so they run on a `std::thread`, which gets only what `Sent` lets through, over a channel. Nobody waits for it, also at exit. It connects only when there is something to show.
 
-- Text → connect if needed, send, read the answer. No text → close the connection, which removes the activity.
+- Something to show → connect if needed, send, read the answer. Nothing → close the connection, which removes the activity.
 - Every 15 s without news: a ping, or another attempt to connect, which sends the same times, as they do not get old. Any error drops the connection until the next round.
 - The handshake is sent by hand, because the crate's `connect` does not notice a refused application id; and the answer to `set_activity` has to be read by us.
-- Log: Discord not running is `debug`, a refusal is one `warn` per cause. Only codes are logged, never the text or Discord's message, which could quote it.
+- Log: Discord not running is `debug`, a refusal is one `warn` per cause. Only codes are logged, never the text, the address of the cover or Discord's message, which could quote it.
 - If Discord hangs in the middle of a call, the last text stays until Discord answers or either app ends.
 
 ## Updates — `updater.rs`
@@ -238,7 +245,9 @@ While the main scrobble plays, Discord shows its file name or title (#22, #33) w
 | `get_update_status` | `UpdateStatus` |
 | `install_update` | nothing, at once; the outcome comes as `update-changed` |
 | `get_discord_config` | `DiscordConfig` |
-| `set_discord_enabled(enabled)`, `add_discord_folders(paths)`, `set_discord_folder_text(path, shownText)`, `remove_discord_folder(path)` | nothing; the new state comes as `discord-changed` |
+| `set_discord_enabled(enabled)`, `add_discord_folders(paths)`, `set_discord_folder_text(path, shownText)`, `set_discord_folder_anilist(path, entry, episodeRegex)`, `remove_discord_folder(path)` | nothing; the new state comes as `discord-changed`. `anilist` as `shownText` is an error while the folder has no entry |
+| `fetch_anilist_entry(link)` | `AnilistEntry` from AniList; saves nothing |
+| `preview_episodes(path, regex)` | `EpisodePreview`: the videos directly in the folder, sorted by name, each with the number found or `null` |
 
 Commands are thin; logic belongs in `db/`. Database commands are `async` and go through `db::with_db`, because a plain `fn` command runs on the main thread. Those that can fail return `Result<T, AppError>`; `AppError` (`error.rs`) serializes to its message text.
 
@@ -260,7 +269,7 @@ The table `scrobbles`, with indexes on `file_name` and `played_at`:
 | `live` | 0 or 1, from yt-dlp through mpv; otherwise NULL, so always for files, VLC and the CSV |
 | `player` | `vlc` or `mpv`; NULL for the CSV |
 
-The last four came with v2 of the schema and are NULL in all rows from before it. v3 added the two tables of Discord (above).
+The last four came with v2 of the schema and are NULL in all rows from before it. v3 added the two tables of Discord (above), v4 `anilist_entries` and the columns that use it.
 
 - **Times** are UTC RFC 3339 text with milliseconds and `Z`, written only by `time::format_utc`. The width is fixed, so text order is time order — range filters and sorting rely on it.
 - **Migrations:** `MIGRATION_STEPS`, run by `rusqlite_migration`, which counts them in `PRAGMA user_version`. Only ever append an `M::up`.

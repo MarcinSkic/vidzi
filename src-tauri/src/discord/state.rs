@@ -4,6 +4,7 @@
 //!
 //! Every change is sent to the window as the `discord-changed` event and shown in the tray menu.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -11,8 +12,11 @@ use rusqlite::Connection;
 use tauri::{AppHandle, Emitter, Manager};
 
 use super::client::DiscordPresence;
-use super::presence::presence_text;
+use super::episode::EpisodeFinder;
+use super::presence::{is_same_folder, presence_content};
+use super::preview::{self, EpisodePreview};
 use super::progress::{Shown, Times};
+use crate::anilist::AnilistEntry;
 use crate::db::discord::{self, DiscordConfig, ShownText};
 use crate::db::with_db;
 use crate::error::AppError;
@@ -35,6 +39,7 @@ struct Inner {
     /// The status of the main scrobble, only while it plays.
     playing: Option<StatusUpdate>,
     presence: DiscordPresence,
+    episodes: EpisodeFinder,
     /// Counts the requests to switch on or off, so that an older one can tell that it is out of
     /// date. Not just the value clicked last: after a failed "on", an older "off" that comes to its
     /// turn later could not tell that "on" has already been given up.
@@ -49,11 +54,11 @@ impl Inner {
     }
 
     /// The times come from when the player answered, so they are right whenever this is called.
-    fn shown(&self) -> Option<Shown> {
+    fn shown(&mut self) -> Option<Shown> {
         let status = self.playing.as_ref()?;
         let scrobble = status.current_scrobble.as_ref()?;
         Some(Shown {
-            text: presence_text(Some(scrobble), &self.config)?,
+            content: presence_content(Some(scrobble), &self.config, &mut self.episodes)?,
             location: scrobble.location.clone(),
             times: status.position.as_ref().map(Times::new),
         })
@@ -67,6 +72,7 @@ impl DiscordState {
                 config,
                 playing: None,
                 presence,
+                episodes: EpisodeFinder::default(),
                 enabled_requests: 0,
             })),
             announcing: Arc::new(Mutex::new(())),
@@ -203,6 +209,38 @@ pub async fn set_folder_text(
     .await
 }
 
+/// Saves the entry and the pattern, and shows them for the files of the folder.
+pub async fn set_folder_anilist(
+    app: &AppHandle,
+    path: String,
+    entry: AnilistEntry,
+    episode_regex: String,
+) -> Result<(), AppError> {
+    change_folders(app, move |conn| {
+        discord::set_folder_anilist(conn, &path, entry, &episode_regex)
+    })
+    .await
+}
+
+/// Only for a folder on the list, so that the window cannot look into any other.
+pub async fn preview_episodes(
+    app: &AppHandle,
+    path: &str,
+    pattern: String,
+) -> Result<EpisodePreview, AppError> {
+    let folders = app.state::<DiscordState>().snapshot().folders;
+    let folder = folders
+        .into_iter()
+        .find(|folder| is_same_folder(&folder.path, path))
+        .ok_or(AppError::DiscordFolderNotFound)?;
+    // Reading a folder blocks, for seconds when its disk has to wake up. `move` gives the closure
+    // its own `folder` and `pattern`, because it runs on another thread.
+    tauri::async_runtime::spawn_blocking(move || {
+        preview::preview(Path::new(&folder.path), &pattern)
+    })
+    .await?
+}
+
 pub async fn remove_folder(app: &AppHandle, path: String) -> Result<(), AppError> {
     change_folders(app, move |conn| discord::remove_folder(conn, &path)).await
 }
@@ -281,7 +319,7 @@ mod tests {
     fn sent(receiver: &Receiver<Option<Shown>>) -> Vec<Option<String>> {
         let messages = receiver.try_iter();
         messages
-            .map(|shown| shown.map(|shown| shown.text))
+            .map(|shown| shown.map(|shown| shown.content.text))
             .collect()
     }
 
@@ -333,6 +371,45 @@ mod tests {
         let remove = |conn: &Connection| discord::remove_folder(conn, r"F:\Anime");
         state.save_folders(&mut conn, remove).unwrap();
         assert_eq!(sent(&receiver), [None]);
+        assert_eq!(state.snapshot(), discord::load(&conn).unwrap());
+    }
+
+    #[test]
+    fn anilist_works_at_once_and_a_bad_form_changes_nothing() {
+        let mut conn = open_in_memory();
+        let (state, receiver) = state(&conn);
+        add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
+        state.update(Some(&scrobble(r"F:\Anime\a - 02.mkv")), true);
+        assert_eq!(sent(&receiver), [some("a - 02")]);
+
+        let save = |conn: &mut Connection, title: &str, pattern: &str| {
+            let entry = AnilistEntry {
+                id: 1,
+                title: title.to_string(),
+                cover_url: None,
+            };
+            state.save_folders(conn, |conn| {
+                discord::set_folder_anilist(conn, r"F:\Anime", entry, pattern)
+            })
+        };
+        assert!(save(&mut conn, "Season", "(").is_err());
+        assert!(save(&mut conn, " ", "").is_err());
+        assert!(sent(&receiver).is_empty());
+        assert_eq!(state.snapshot().folders[0].anilist, None);
+
+        let pattern = r"- (\d+)";
+        save(&mut conn, "Season", pattern).unwrap();
+        let shown = receiver.try_recv().unwrap().unwrap();
+        assert_eq!(shown.content.text, "Season");
+        assert_eq!(shown.content.state.as_deref(), Some("Episode 2"));
+        // the next episode
+        state.update(Some(&scrobble(r"F:\Anime\a - 03.mkv")), true);
+        let shown = receiver.try_recv().unwrap().unwrap();
+        assert_eq!(shown.content.state.as_deref(), Some("Episode 3"));
+        // and only another pattern
+        save(&mut conn, "Season", "").unwrap();
+        let shown = receiver.try_recv().unwrap().unwrap();
+        assert_eq!(shown.content.state, None);
         assert_eq!(state.snapshot(), discord::load(&conn).unwrap());
     }
 
