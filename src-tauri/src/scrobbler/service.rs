@@ -18,6 +18,7 @@ use super::sources;
 use super::tracker::{Event, Tracker};
 use super::write_queue::{PendingWrite, WriteQueue};
 use crate::db::{self, with_db};
+use crate::discord::state::DiscordState;
 use crate::error::AppError;
 use crate::settings::Settings;
 use crate::status::StatusState;
@@ -69,6 +70,7 @@ pub fn start(
     app: &AppHandle,
     settings: &Settings,
     status: StatusState,
+    discord: DiscordState,
 ) -> Result<ScrobblerHandle, AppError> {
     let vlc = VlcClient::new(settings.vlc_port, settings.vlc_password.clone())?;
     let engine_settings = EngineSettings {
@@ -80,12 +82,12 @@ pub fn start(
     let (done_tx, done_rx) = oneshot::channel();
 
     // The task may outlive this function, so it must own everything it uses: `move` moves
-    // the client, settings, status and channel ends into it, and the `AppHandle` is cloned
+    // the client, settings, both states and channel ends into it, and the `AppHandle` is cloned
     // (a cheap handle to the same app).
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let events = sources::start(vlc);
-        run(&app, events, engine_settings, &status, cancel_rx).await;
+        run(&app, events, engine_settings, &status, &discord, cancel_rx).await;
         // Nobody listening (exit gave up waiting) is fine.
         let _ = done_tx.send(());
     });
@@ -113,6 +115,7 @@ async fn run(
     mut events: UnboundedReceiver<Event>,
     settings: EngineSettings,
     status: &StatusState,
+    discord: &DiscordState,
     mut cancel: oneshot::Receiver<()>,
 ) {
     let mut tracker = Tracker::new(settings);
@@ -133,6 +136,10 @@ async fn run(
             break;
         };
         tracker.handle(event);
+        // Before the save, unlike the status below: a locked database can hold the save up for a
+        // second, and Discord must not go on showing a file that is paused or closed by now. It
+        // shows nothing about the save, so it has no reason to wait for it.
+        discord.update(tracker.shown().as_ref(), tracker.shown_is_playing());
         // Saves first, then shows the status, so that the ✓ and the warning already reflect how
         // the save went. VLC reports every second, also when it is closed, so there is always a
         // next round that retries the waiting writes.
@@ -145,6 +152,9 @@ async fn run(
             tracker.warnings(),
         );
     }
+    // Tells the Discord thread to end, before the last save, which may take a while. Not waited
+    // for: if Discord hangs, the end of the process closes the connection anyway.
+    discord.stop();
 
     log::info!("Scrobbler stopping, flushing the current scrobbles");
     tracker.finish(&mut events);

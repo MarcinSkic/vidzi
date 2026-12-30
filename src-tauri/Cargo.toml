@@ -53,6 +53,9 @@ uuid = { version = "1", features = ["v4"] }
 # only, so no HTTP/2 and no system proxy (default features would also compile in rustls with a C
 # crypto library). TLS comes in only through tauri-plugin-updater.
 reqwest = { version = "0.13", default-features = false }
+# Shows on Discord what is being watched (#22), through the named pipe of the Discord app. Its calls
+# block without a time limit, so they stay on the thread in `discord/client.rs`.
+discord-rich-presence = "1.2"
 # Already pulled in by Tauri (its async runtime); listed directly for the features Tauri does
 # not enable: `time` (interval, timeout), `macros` (`tokio::select!`). `sync` = oneshot channels,
 # `net` = named pipes (mpv), `io-util` = reading them line by line, `rt` = starting tasks.

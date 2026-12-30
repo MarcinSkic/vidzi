@@ -1,0 +1,425 @@
+//! Decides what Discord may show. This is about privacy, so there is one rule for every doubt:
+//! show nothing. Pure: no I/O, and the disk is never asked whether a path exists.
+
+use crate::db::discord::{DiscordConfig, ShownText};
+use crate::db::scrobbles::ScrobbleModel;
+use crate::media_source::SourceKind;
+use crate::text::{cut_to_utf16, utf16_len};
+
+/// Discord refuses a shorter or a longer text. Counted in UTF-16 code units.
+const TEXT_MIN_UTF16: usize = 2;
+const TEXT_MAX_UTF16: usize = 128;
+
+/// Characters that no file or folder name on Windows contains. A path with one of them is
+/// something else, e.g. `\\?\F:\…` or `a.mkv:stream`.
+const FORBIDDEN_IN_NAMES: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
+
+/// The text for Discord while `playing` plays: its file name without the extension, or its title,
+/// as chosen for its folder. Only for a file inside one of the folders (or their subfolders).
+/// `None` = show nothing.
+///
+/// The name is cut out of `location`, the same text that was checked against the folders, not
+/// taken from `file_name`, which says nothing about where the file is.
+pub fn presence_text(playing: Option<&ScrobbleModel>, config: &DiscordConfig) -> Option<String> {
+    let scrobble = playing?;
+    if !config.enabled || scrobble.source != Some(SourceKind::File) {
+        return None;
+    }
+    let location = scrobble.location.as_deref()?;
+    // The address of a folder, whose name must not be taken for a file name.
+    if location.ends_with(['\\', '/']) {
+        return None;
+    }
+    let file = path_parts(location)?;
+    // With a folder inside another one, the deepest (the one with the most parts) decides, also when
+    // it then shows nothing.
+    let folder = config
+        .folders
+        .iter()
+        .filter(|folder| is_inside(&file, &folder.path))
+        .max_by_key(|folder| path_parts(&folder.path).map(|parts| parts.len()))?;
+
+    // A name without an extension may also be a folder that the player has opened, so there is no
+    // file to talk about, not even by its title.
+    let full_name = file.last()?;
+    let (name, extension) = full_name.rsplit_once('.')?;
+    if name.trim().is_empty() || extension.is_empty() {
+        return None;
+    }
+    let text = match folder.shown_text {
+        ShownText::FileName => name,
+        ShownText::Title => {
+            // The title may belong to another file than the location that was checked: the web
+            // interface of VLC gives the title and the file name in one answer and the path in
+            // another, and the file may change in between. The file name tells whether they agree.
+            if scrobble.file_name.to_lowercase() != full_name.to_lowercase() {
+                return None;
+            }
+            // Never the file name instead: the user chose not to show it.
+            scrobble.title.as_deref()?
+        }
+    };
+    let text = text.trim();
+    if utf16_len(text) < TEXT_MIN_UTF16 {
+        return None;
+    }
+    Some(cut_to_utf16(text, TEXT_MAX_UTF16))
+}
+
+/// Whether the file is somewhere below the folder. Whole parts are compared, so `F:\Anime2` is not
+/// inside `F:\Anime`.
+fn is_inside(file: &[String], folder: &str) -> bool {
+    let Some(folder) = path_parts(folder) else {
+        return false;
+    };
+    file.len() > folder.len() && starts_with(file, &folder)
+}
+
+/// Whether both paths lead to the same folder: letter case, `/` and a final `\` do not matter.
+pub fn is_same_folder(a: &str, b: &str) -> bool {
+    match (path_parts(a), path_parts(b)) {
+        (Some(a), Some(b)) => a.len() == b.len() && starts_with(&a, &b),
+        _ => false,
+    }
+}
+
+/// `path` must not be shorter than `start`: `zip` stops at the end of the shorter list.
+fn starts_with(path: &[String], start: &[String]) -> bool {
+    start
+        .iter()
+        .zip(path)
+        // `to_lowercase` also knows letters such as `Ż`, unlike `eq_ignore_ascii_case`.
+        .all(|(a, b)| a.to_lowercase() == b.to_lowercase())
+}
+
+/// A folder chosen by the user in the form it is stored in: `\` only, and none at the end, except
+/// for a whole drive (`F:\`). `None` when it cannot be used.
+pub fn normalise_folder(path: &str) -> Option<String> {
+    let parts = path_parts(path)?;
+    // Windows drops spaces and dots at the end of a name, so no file would ever be found in such a
+    // folder, and the user would not know why.
+    if parts.iter().any(|part| part.ends_with([' ', '.'])) {
+        return None;
+    }
+    match parts.as_slice() {
+        [drive] => Some(format!(r"{drive}\")),
+        // The first part of a network path is already `\\`.
+        [root, names @ ..] if root == r"\\" => Some(format!("{root}{}", names.join(r"\"))),
+        _ => Some(parts.join(r"\")),
+    }
+}
+
+/// Splits a full Windows path into its parts: `F:\Anime\a.mkv` → `F:`, `Anime`, `a.mkv`, and
+/// `\\nas\films` → `\\`, `nas`, `films`. `/` counts as `\`. `None` for anything else, also for a
+/// path with `.` or `..`, which may lead out of the folder it seems to be in.
+fn path_parts(path: &str) -> Option<Vec<String>> {
+    let path = path.replace('/', "\\");
+    // Empty parts come from a final or a doubled `\`, which Windows ignores.
+    let mut parts: Vec<String> = path
+        .split('\\')
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    let names = if path.starts_with(r"\\") {
+        // At least a server and a share; three `\` are not a network path.
+        if path.starts_with(r"\\\") || parts.len() < 2 {
+            return None;
+        }
+        // Marks a network path, so that it never equals one with a drive.
+        parts.insert(0, r"\\".to_string());
+        // Cannot panic: the line above has just put in the first part.
+        &parts[1..]
+    } else {
+        // `F:` alone or `F:a.mkv` is relative to the current folder of that drive.
+        let (drive, _) = path.split_once('\\')?;
+        if !is_drive(drive) {
+            return None;
+        }
+        // Cannot panic: the drive is not empty, so it is the first part.
+        &parts[1..]
+    };
+    if !names.iter().all(|name| is_plain_name(name)) {
+        return None;
+    }
+    Some(parts)
+}
+
+fn is_drive(text: &str) -> bool {
+    matches!(text.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic())
+}
+
+/// Not `.` or `..`, also when written as `.. ` or `...`: Windows drops dots and spaces at the end
+/// of a name, so it is not clear where those lead.
+fn is_plain_name(name: &str) -> bool {
+    !name.trim_end_matches(['.', ' ']).is_empty() && !name.contains(FORBIDDEN_IN_NAMES)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::discord::DiscordFolder;
+
+    const TITLE: &str = "Secret title";
+
+    fn scrobble(location: Option<&str>, source: Option<SourceKind>) -> ScrobbleModel {
+        ScrobbleModel {
+            id: "0a1b2c3d-0000-0000-0000-000000000001".into(),
+            file_name: "Secret name.mkv".into(),
+            title: Some(TITLE.into()),
+            in_repeat: false,
+            video_duration: Some(90),
+            scrobble_duration: None,
+            played_at: None,
+            created_at: "2026-12-01T12:16:00.000Z".into(),
+            source,
+            location: location.map(str::to_string),
+            live: None,
+            player: None,
+        }
+    }
+
+    fn config(folders: &[(&str, ShownText)]) -> DiscordConfig {
+        DiscordConfig {
+            enabled: true,
+            folders: folders
+                .iter()
+                .map(|(path, shown_text)| DiscordFolder {
+                    path: path.to_string(),
+                    shown_text: *shown_text,
+                })
+                .collect(),
+        }
+    }
+
+    /// The text for a playing file with one safe folder.
+    fn text(location: &str, safe_folder: &str) -> Option<String> {
+        let scrobble = scrobble(Some(location), Some(SourceKind::File));
+        presence_text(
+            Some(&scrobble),
+            &config(&[(safe_folder, ShownText::FileName)]),
+        )
+    }
+
+    #[track_caller]
+    fn check_shown(location: &str, safe_folder: &str, expected: &str) {
+        assert_eq!(
+            text(location, safe_folder).as_deref(),
+            Some(expected),
+            "{location} in {safe_folder}"
+        );
+    }
+
+    #[track_caller]
+    fn check_hidden(location: &str, safe_folder: &str) {
+        assert_eq!(
+            text(location, safe_folder),
+            None,
+            "{location} in {safe_folder}"
+        );
+    }
+
+    #[test]
+    fn file_in_the_folder_or_a_subfolder_is_shown_by_its_name_only() {
+        check_shown(r"F:\Anime\Episode 1.mkv", r"F:\Anime", "Episode 1");
+        check_shown(r"F:\Anime\Show\S01\Ep.01.mkv", r"F:\Anime", "Ep.01");
+    }
+
+    #[test]
+    fn file_name_mode_shows_neither_the_title_nor_file_name() {
+        let shown = text(r"F:\Anime\Episode 1.mkv", r"F:\Anime").unwrap();
+        assert!(!shown.contains("Secret"), "{shown}");
+    }
+
+    #[test]
+    fn only_whole_folder_names_match() {
+        check_hidden(r"F:\Anime2\a1.mkv", r"F:\Anime");
+        check_hidden(r"F:\Anim\a1.mkv", r"F:\Anime");
+        check_hidden(r"F:\Other\Anime\a1.mkv", r"F:\Anime");
+        check_hidden(r"F:\a1.mkv", r"F:\Anime");
+        // the folder itself, or a file named like it
+        check_hidden(r"F:\Anime.mkv", r"F:\Anime.mkv");
+    }
+
+    #[test]
+    fn another_drive_does_not_match() {
+        check_hidden(r"D:\Anime\a1.mkv", r"F:\Anime");
+        check_hidden(r"\\F\Anime\a1.mkv", r"F:\Anime");
+    }
+
+    #[test]
+    fn network_folders() {
+        check_shown(r"\\nas\films\Show\a1.mkv", r"\\nas\films", "a1");
+        check_shown(r"\\NAS\films\a1.mkv", "//nas/films/", "a1");
+        check_hidden(r"\\nas\private\a1.mkv", r"\\nas\films");
+        check_hidden(r"\\other\films\a1.mkv", r"\\nas\films");
+    }
+
+    #[test]
+    fn whole_drive_can_be_safe() {
+        check_shown(r"F:\a1.mkv", r"F:\", "a1");
+        check_shown(r"F:\Films\a1.mkv", "F:/", "a1");
+        check_hidden(r"D:\a1.mkv", r"F:\");
+    }
+
+    #[test]
+    fn letter_case_slashes_and_the_final_backslash_do_not_matter() {
+        check_shown(r"f:\ANIME\ŻÓŁĆ\Odcinek.mkv", r"F:\anime\żółć\", "Odcinek");
+        check_shown(r"F:\Anime\a1.mkv", "f:/Anime/", "a1");
+    }
+
+    #[test]
+    fn path_that_may_lead_elsewhere_is_hidden() {
+        for location in [
+            r"F:\Anime\..\Private\a1.mkv",
+            r"F:\Anime\.. \Private\a1.mkv",
+            r"F:\Anime\...\a1.mkv",
+            r"F:\Anime\.\a1.mkv",
+            r"F:\Anime/../Private/a1.mkv",
+            r"\\?\F:\Anime\a1.mkv",
+            r"\\.\F:\Anime\a1.mkv",
+            r"F:\Anime\a1.mkv:stream",
+            r"F:Anime\a1.mkv",
+            r"\Anime\a1.mkv",
+            "file:///F:/Anime/a%FF.mkv",
+            "a1.mkv",
+            "",
+        ] {
+            check_hidden(location, r"F:\Anime");
+        }
+    }
+
+    #[test]
+    fn folder_name_is_never_taken_for_a_file() {
+        check_hidden(r"F:\Anime\Show", r"F:\Anime");
+        check_hidden(r"F:\Anime\Show 1.5\", r"F:\Anime");
+        check_hidden(r"F:\Anime\.mkv", r"F:\Anime");
+        check_hidden(r"F:\Anime\Show.", r"F:\Anime");
+    }
+
+    #[test]
+    fn only_files_with_a_known_path_are_shown() {
+        for shown_text in [ShownText::FileName, ShownText::Title] {
+            let config = config(&[(r"F:\Anime", shown_text)]);
+            let path = Some(r"F:\Anime\a1.mkv");
+            for scrobble in [
+                scrobble(path, Some(SourceKind::Stream)),
+                scrobble(path, Some(SourceKind::Disc)),
+                scrobble(path, None),
+                scrobble(None, Some(SourceKind::File)),
+                scrobble(Some("https://example.com/a1.mp4"), Some(SourceKind::Stream)),
+            ] {
+                assert_eq!(presence_text(Some(&scrobble), &config), None);
+            }
+            assert_eq!(presence_text(None, &config), None);
+        }
+    }
+
+    #[test]
+    fn nothing_is_shown_when_switched_off_or_without_folders() {
+        let scrobble = scrobble(Some(r"F:\Anime\a1.mkv"), Some(SourceKind::File));
+        let mut config = config(&[
+            (r"D:\Films", ShownText::FileName),
+            (r"F:\Anime", ShownText::FileName),
+        ]);
+        assert!(presence_text(Some(&scrobble), &config).is_some());
+        config.enabled = false;
+        assert_eq!(presence_text(Some(&scrobble), &config), None);
+        config.enabled = true;
+        config.folders.clear();
+        assert_eq!(presence_text(Some(&scrobble), &config), None);
+    }
+
+    #[test]
+    fn title_mode_shows_the_title_or_nothing() {
+        let config = config(&[(r"F:\Anime", ShownText::Title)]);
+        let text = |location: &str, title: Option<&str>| {
+            let mut scrobble = scrobble(Some(location), Some(SourceKind::File));
+            scrobble.title = title.map(str::to_string);
+            scrobble.file_name = last_part(location);
+            presence_text(Some(&scrobble), &config)
+        };
+        let file = r"F:\Anime\Episode 1.mkv";
+        assert_eq!(
+            text(file, Some(" Witch Hat ")).as_deref(),
+            Some("Witch Hat")
+        );
+        // a short file name does not matter
+        assert_eq!(text(r"F:\Anime\1.mkv", Some("One")).as_deref(), Some("One"));
+        for title in [None, Some(""), Some("  "), Some("x")] {
+            assert_eq!(text(file, title), None, "{title:?}");
+        }
+        let cut = format!("{}…", "x".repeat(127));
+        assert_eq!(text(file, Some(&"x".repeat(129))), Some(cut));
+        // the same rules about the path as for the name
+        for location in [
+            r"F:\Private\a1.mkv",
+            r"F:\Anime\..\Private\a1.mkv",
+            r"F:\Anime\Show",
+            r"F:\Anime\Show 1.5\",
+            r"F:\Anime\.mkv",
+        ] {
+            assert_eq!(text(location, Some("One")), None, "{location}");
+        }
+    }
+
+    /// As a player would name the file.
+    fn last_part(location: &str) -> String {
+        location.rsplit('\\').next().unwrap().to_string()
+    }
+
+    #[test]
+    fn title_of_another_file_is_not_shown() {
+        let mut scrobble = scrobble(Some(r"F:\Anime\Żółw 1.mkv"), Some(SourceKind::File));
+        let title = config(&[(r"F:\Anime", ShownText::Title)]);
+        for other in ["Private.mkv", "Żółw 1.mp4", "Żółw 1", ""] {
+            scrobble.file_name = other.to_string();
+            assert_eq!(presence_text(Some(&scrobble), &title), None, "{other}");
+        }
+        // the name comes from the location, so it does not matter there
+        let name = config(&[(r"F:\Anime", ShownText::FileName)]);
+        let shown = presence_text(Some(&scrobble), &name);
+        assert_eq!(shown.as_deref(), Some("Żółw 1"));
+
+        scrobble.file_name = "ŻÓŁW 1.MKV".to_string();
+        let shown = presence_text(Some(&scrobble), &title);
+        assert_eq!(shown.as_deref(), Some(TITLE));
+    }
+
+    #[test]
+    fn deepest_folder_decides() {
+        let mut scrobble = scrobble(Some(r"F:\Anime\Show\a1.mkv"), Some(SourceKind::File));
+        scrobble.file_name = "a1.mkv".to_string();
+        let inner_title = [
+            (r"F:\", ShownText::FileName),
+            (r"f:\anime\show", ShownText::Title),
+            (r"F:\Anime", ShownText::FileName),
+        ];
+        let inner_name = [
+            (r"F:\Anime", ShownText::Title),
+            (r"F:\Anime\Show", ShownText::FileName),
+        ];
+        let text = |scrobble: &ScrobbleModel, folders: &[(&str, ShownText)]| {
+            presence_text(Some(scrobble), &config(folders))
+        };
+        assert_eq!(text(&scrobble, &inner_title).as_deref(), Some(TITLE));
+        assert_eq!(text(&scrobble, &inner_name).as_deref(), Some("a1"));
+        // not the file name that the folder above would show
+        scrobble.title = None;
+        assert_eq!(text(&scrobble, &inner_title), None);
+    }
+
+    #[test]
+    fn text_fits_the_limits_of_discord() {
+        check_hidden(r"F:\Anime\a.mkv", r"F:\Anime");
+        check_hidden(r"F:\Anime\a .mkv", r"F:\Anime");
+        check_shown(r"F:\Anime\ab.mkv", r"F:\Anime", "ab");
+        // one emoji is two units
+        check_shown(r"F:\Anime\🎵.mkv", r"F:\Anime", "🎵");
+
+        let exact = "x".repeat(128);
+        check_shown(&format!(r"F:\Anime\{exact}.mkv"), r"F:\Anime", &exact);
+        let cut = format!("{}…", "x".repeat(127));
+        check_shown(&format!(r"F:\Anime\{exact}x.mkv"), r"F:\Anime", &cut);
+    }
+}

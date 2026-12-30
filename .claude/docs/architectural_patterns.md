@@ -14,7 +14,7 @@ One process: a Tauri app with a tray icon, one window (hidden until asked for) a
 2. `AppDirs::resolve` — the config, data and log directories, created if missing.
 3. `settings::load`, then the log plugin (the settings decide its level).
 4. `db::open` — refuses an old database, runs migrations.
-5. `StatusState`, then `tray::create`.
+5. `StatusState`, `DiscordState` (reads its tables, starts the Discord thread), then `tray::create`, whose menu shows both states.
 6. `scrobbler::service::start` — nothing polls if an earlier step failed.
 7. Removal of stale start-up error files, the window-state plugin, then the window (`"create": false` in `tauri.conf.json`, built by `create_main_window`). It comes after the rest, so every command finds its state.
 8. `updater::start`, in release builds only.
@@ -126,6 +126,8 @@ The heart of the app and the most delicate code. `Engine::step(poll, now, settin
 
 `played_at` is the start of the play, or NULL when `saveDate` is off.
 
+**The position** in `StatusUpdate` (seconds, reported length, and the time of the answer they came with) is only for Discord: it counts for nothing here and does not reach `Status`. An answer without one (`TimedOut`, `Loading`, no length) keeps the last one of the same scrobble. There is none for a live broadcast or while the length is only estimated.
+
 ## Sources and the loop — `scrobbler/sources.rs`, `tracker.rs`, `service.rs`
 
 **Tasks** (`sources::start`): for VLC one that polls the HTTP interface, one that accepts windows on the pipe and one per connected window; for mpv one that lists the pipes every second and one per window; and one that counts the running players. A slow or closed player therefore delays nobody else. Each poller ticks once a second and skips missed ticks (`MissedTickBehavior::Delay`), because the engine takes one poll as one second. The tasks of VLC windows have no clock: the script sends once a second.
@@ -138,7 +140,7 @@ They report through one **unbounded** channel: an answer is a counted second, so
 
 **VLC both ways at once** (`Tracker::add_vlc_window`): a window with the script also has the HTTP interface, so it would count twice, and HTTP does not say which window it answers for. Therefore the HTTP polls do not count while any window is connected through the pipe. `VlcWindowConnected` comes with the connection itself, before the first line, and ends the `VlcWeb` source: a saved scrobble gets its watched time, unsaved progress is lost. After the last window disconnects, the next HTTP poll counts again. A VLC window without the script next to one with it is therefore not tracked, which gives a warning (below).
 
-**The loop** (`service::run`) takes one event at a time: the tracker handles it, the waiting writes are saved, then the status is shown, so it already reflects how the save went. VLC's HTTP interface is polled also while VLC is closed or the polls do not count, so there is always a next round to retry the writes.
+**The loop** (`service::run`) takes one event at a time: the tracker handles it, Discord is told what it may show, the waiting writes are saved, then the status is shown, so it already reflects how the save went. Discord comes before the save, so that a locked database does not keep an old file name visible. VLC's HTTP interface is polled also while VLC is closed or the polls do not count, so there is always a next round to retry the writes.
 
 | Effect | Action |
 |---|---|
@@ -180,8 +182,36 @@ The exception for the script is there because a helper process counts as a windo
 | `scrobbles-changed` | none | after an insert, a watched-time update or a CSV import that added rows |
 | `window-shown` | none | after `show_main_window` (tray, second launch); focus alone is not enough, because WebView2 can hold it before the window is first shown |
 | `update-changed` | the whole `UpdateStatus` | when the state of updates changes |
+| `discord-changed` | the whole `DiscordConfig` | after a change of the switch or the folders, from the window or the tray |
 
-The tray has a "Show window" / "Check for updates" (or "Install update X.Y.Z") / "Quit" menu (right button only), shows the window on a left double click, and has a tooltip: the product name; the message, with ✓ once the current scrobble is saved; its title or file name; `+N more` when there are other scrobbles. Windows allows 127 UTF-16 units, so `tooltip_text` cuts the title, never the other lines. The window's `StatusCard` hides the progress message while the bar with the threshold shows the same (`pages/main/statusMessages.ts` matches the texts). The tray lives on the main thread: `refresh_tooltip` queues the work with `run_on_main_thread` instead of waiting, and reads the status there, so the newest one wins.
+The tray has a "Show window" / "Show on Discord" (with a check mark) / "Check for updates" (or "Install update X.Y.Z") / "Quit" menu (right button only), shows the window on a left double click, and has a tooltip: the product name; the message, with ✓ once the current scrobble is saved; its title or file name; `+N more` when there are other scrobbles. Windows allows 127 UTF-16 units, so `tooltip_text` cuts the title, never the other lines. The window's `StatusCard` hides the progress message while the bar with the threshold shows the same (`pages/main/statusMessages.ts` matches the texts). The tray lives on the main thread: `refresh_tooltip` queues the work with `run_on_main_thread` instead of waiting, and reads the status there, so the newest one wins.
+
+## Discord — `discord/`
+
+While the main scrobble plays, Discord shows its file name or title (#22, #33) with a progress bar (#34). The rule for every doubt is to send nothing.
+
+**What may be sent** (`presence.rs`, pure): only for a `source` of `file` with a `location` inside one of the chosen folders (whole folder names are compared, without letter case) and only when switched on. The deepest matching folder says what: the file name without its extension, cut out of `location`, or the title. The title counts only when `file_name` is the last part of `location`, because over HTTP VLC gives the title and the path in two answers, which may be about different files. Without a title nothing is sent, neither the file name nor what a folder above would show. Never the folder or the address. A path with `.` or `..`, a device path (`\\?\…`) and a name without an extension (it may be a folder) give nothing in both modes. Only the main scrobble counts: when it may not be shown, a safe one in another window is not shown instead.
+
+**The state** (`state.rs`): `DiscordState` holds the user's choices, the status of the playing scrobble and the sender to the thread behind one lock. So a change is applied to what plays at once, without waiting for an event of the players: a poll of a VLC that hangs takes 5 s. `db/discord.rs` reads and writes the tables `discord_folders` (`path`, `shown_text` = `file_name` or `title`) and `discord_settings` (one row, `enabled`); folders are compared in Rust, by the rules of `presence.rs`, because `NOCASE` knows only ASCII.
+
+- A change goes to the database first, then to memory. Folder changes update both while holding the app's connection, so the order is the same in both.
+- **Switching off** works in memory at once, also when the save fails; the error is returned and "off" lasts until the next start. Requests are numbered and only the newest is written and applied, so "on" never overrides a later "off".
+- Then `announce` sends `discord-changed` and sets the check mark in the tray, also after a failed switch, because Windows turns the mark over by itself.
+- The error for an unusable folder names its path, so it is for the window only, not for the log.
+
+**The progress bar** (`progress.rs`, pure): Discord gets the moments of the start and the end of the file and moves the bar by itself. `Times` counts them from the moment of the player's answer, which the engine keeps with the position, so neither a locked database nor a change of the settings between two answers moves the bar. Without a position there are no times and no bar.
+
+- `Sent` decides what is worth sending. Another text, another file (by `location`, which is only compared, never sent), or nothing to show goes at once. For the same file with the same text, only a correction: the start differs by more than 3 s (a seek, a loop, a stall, a speed other than 1×), the length by at least 1 s, or the bar appears or disappears.
+- At most one correction per 5 s, because Discord takes about 5 updates in 20 s. One that comes too soon is not remembered as sent, so the next event of the players finds the difference again.
+- A pause removes the activity, so after it everything is sent anew.
+
+**The thread** (`client.rs`): the calls of `discord-rich-presence` block without a time limit, so they run on a `std::thread`, which gets only what `Sent` lets through, over a channel. Nobody waits for it, also at exit. It connects only when there is something to show.
+
+- Text → connect if needed, send, read the answer. No text → close the connection, which removes the activity.
+- Every 15 s without news: a ping, or another attempt to connect, which sends the same times, as they do not get old. Any error drops the connection until the next round.
+- The handshake is sent by hand, because the crate's `connect` does not notice a refused application id; and the answer to `set_activity` has to be read by us.
+- Log: Discord not running is `debug`, a refusal is one `warn` per cause. Only codes are logged, never the text or Discord's message, which could quote it.
+- If Discord hangs in the middle of a call, the last text stays until Discord answers or either app ends.
 
 ## Updates — `updater.rs`
 
@@ -207,12 +237,14 @@ The tray has a "Show window" / "Check for updates" (or "Install update X.Y.Z") /
 | `open_data_dir`, `open_log_dir` | nothing; open Explorer on the folder of the database in use / the logs |
 | `get_update_status` | `UpdateStatus` |
 | `install_update` | nothing, at once; the outcome comes as `update-changed` |
+| `get_discord_config` | `DiscordConfig` |
+| `set_discord_enabled(enabled)`, `add_discord_folders(paths)`, `set_discord_folder_text(path, shownText)`, `remove_discord_folder(path)` | nothing; the new state comes as `discord-changed` |
 
 Commands are thin; logic belongs in `db/`. Database commands are `async` and go through `db::with_db`, because a plain `fn` command runs on the main thread. Those that can fail return `Result<T, AppError>`; `AppError` (`error.rs`) serializes to its message text.
 
 ## Persistence — `db/mod.rs`, `db/scrobbles.rs`, `time.rs`
 
-One table, `scrobbles`, with indexes on `file_name` and `played_at`:
+The table `scrobbles`, with indexes on `file_name` and `played_at`:
 
 | Column | Meaning |
 |---|---|
@@ -228,7 +260,7 @@ One table, `scrobbles`, with indexes on `file_name` and `played_at`:
 | `live` | 0 or 1, from yt-dlp through mpv; otherwise NULL, so always for files, VLC and the CSV |
 | `player` | `vlc` or `mpv`; NULL for the CSV |
 
-The last four came with v2 of the schema and are NULL in all rows from before it.
+The last four came with v2 of the schema and are NULL in all rows from before it. v3 added the two tables of Discord (above).
 
 - **Times** are UTC RFC 3339 text with milliseconds and `Z`, written only by `time::format_utc`. The width is fixed, so text order is time order — range filters and sorting rely on it.
 - **Migrations:** `MIGRATION_STEPS`, run by `rusqlite_migration`, which counts them in `PRAGMA user_version`. Only ever append an `M::up`.

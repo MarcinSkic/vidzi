@@ -1,24 +1,27 @@
 use std::sync::{Mutex, PoisonError};
 
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem};
 use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
 use tauri::{App, AppHandle, Manager, Wry};
 
+use crate::discord::state::{self, DiscordState};
 use crate::status::{Status, StatusState};
+use crate::text::{cut_to_utf16, utf16_len};
 use crate::updater::{self, UpdateStatus, UpdaterState};
 
 /// Tray icon id, used to look the icon up again (`app.tray_by_id`) to update the tooltip.
 pub const TRAY_ID: &str = "main";
 
 const MENU_SHOW: &str = "show";
+const MENU_DISCORD: &str = "discord";
 const MENU_UPDATE: &str = "update";
 const MENU_QUIT: &str = "quit";
 
 /// Windows keeps at most 128 UTF-16 code units of a tray tooltip, the closing NUL included.
 const TOOLTIP_MAX_UTF16: usize = 127;
 
-/// Creates the tray icon with its menu ("Show window", "Check for updates", "Quit") and the first
-/// tooltip. Without `has_updater` (debug builds) the item about updates is left out.
+/// Creates the tray icon with its menu ("Show window", "Show on Discord", "Check for updates", "Quit")
+/// and the first tooltip. Without `has_updater` (debug builds) the item about updates is left out.
 pub fn create(
     app: &App,
     tooltip: &str,
@@ -26,15 +29,28 @@ pub fn create(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let show = MenuItem::with_id(app, MENU_SHOW, "Show window", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, MENU_QUIT, "Quit", true, None::<&str>)?;
-    let menu = if has_updater {
-        let (text, is_enabled) = update_item(&UpdateStatus::Idle);
-        let update = MenuItem::with_id(app, MENU_UPDATE, text, is_enabled, None::<&str>)?;
-        let menu = Menu::with_items(app, &[&show, &update, &quit])?;
+    let is_on_discord = app.state::<DiscordState>().snapshot().enabled;
+    let discord = CheckMenuItem::with_id(
+        app,
+        MENU_DISCORD,
+        "Show on Discord",
+        true,
+        is_on_discord,
+        None::<&str>,
+    )?;
+    let (text, is_enabled) = update_item(&UpdateStatus::Idle);
+    let update = MenuItem::with_id(app, MENU_UPDATE, text, is_enabled, None::<&str>)?;
+    // `dyn`: the items are of different types, and the menu only needs them to be menu items.
+    let mut items: Vec<&dyn IsMenuItem<Wry>> = vec![&show, &discord];
+    if has_updater {
+        items.push(&update);
+    }
+    items.push(&quit);
+    let menu = Menu::with_items(app, &items)?;
+    app.manage(DiscordMenuItem(discord));
+    if has_updater {
         app.manage(UpdateMenuItem(update));
-        menu
-    } else {
-        Menu::with_items(app, &[&show, &quit])?
-    };
+    }
 
     // The app icon comes from `bundle.icon` in tauri.conf.json; `None` would mean
     // a broken build config, so we fail the start-up with a clear message.
@@ -54,6 +70,7 @@ pub fn create(
         // passed in by Tauri, so the closure doesn't need to capture anything.
         .on_menu_event(|app, event| match event.id.as_ref() {
             MENU_SHOW => crate::show_main_window(app),
+            MENU_DISCORD => on_discord_item_clicked(app),
             MENU_UPDATE => updater::on_tray_item_clicked(app),
             MENU_QUIT => app.exit(0),
             _ => {}
@@ -72,6 +89,48 @@ pub fn create(
     app.manage(AppliedTooltip(Mutex::new(tooltip.to_string())));
 
     Ok(())
+}
+
+/// The item with the check mark, managed as Tauri state because the window can change it too.
+struct DiscordMenuItem(CheckMenuItem<Wry>);
+
+/// Windows has already turned the check mark over, so what it says now is what the user wants. Not
+/// the opposite of the state: while "on" still waits for the database, the state says "off", and a
+/// second click, meant to take it back, would switch it on again.
+fn on_discord_item_clicked(app: &AppHandle) {
+    // When it cannot be read, "off" is the safe choice.
+    let enabled = app
+        .state::<DiscordMenuItem>()
+        .0
+        .is_checked()
+        .unwrap_or(false);
+    // This is the main thread, which must not wait for the database, so the rest runs as a task.
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = state::set_enabled(&app, enabled).await {
+            log::warn!("Switching Discord from the tray: {error}");
+        }
+    });
+}
+
+/// Brings the check mark up to date, as [`refresh_tooltip`] does. Also needed after a click that
+/// changed nothing, because Windows turns the mark over by itself.
+pub fn refresh_discord_item(app: &AppHandle) {
+    let handle = app.clone();
+    let queued = app.run_on_main_thread(move || {
+        let (Some(discord), Some(item)) = (
+            handle.try_state::<DiscordState>(),
+            handle.try_state::<DiscordMenuItem>(),
+        ) else {
+            return;
+        };
+        if let Err(error) = item.0.set_checked(discord.snapshot().enabled) {
+            log::warn!("Cannot update the tray menu: {error}");
+        }
+    });
+    if let Err(error) = queued {
+        log::debug!("Cannot queue a tray menu update: {error}");
+    }
 }
 
 /// The item about updates, managed as Tauri state because its text changes. `Wry` is Tauri's
@@ -194,33 +253,6 @@ pub fn tooltip_text(product_name: &str, status: &Status) -> String {
         _ => format!("{head}{tail}"),
     };
     cut_to_utf16(&text, TOOLTIP_MAX_UTF16)
-}
-
-fn utf16_len(text: &str) -> usize {
-    text.encode_utf16().count()
-}
-
-/// Cuts `text` to at most `max` UTF-16 code units (what Windows counts), ending with `…`.
-/// Whole `char`s only, so an emoji (two code units) is never split in half. `max` is at least 1.
-fn cut_to_utf16(text: &str, max: usize) -> String {
-    if utf16_len(text) <= max {
-        return text.to_string();
-    }
-    let ellipsis = '…';
-    let budget = max - ellipsis.len_utf16();
-    let mut used = 0;
-    let mut result = String::new();
-    for c in text.chars() {
-        used += c.len_utf16();
-        if used > budget {
-            break;
-        }
-        result.push(c);
-    }
-    // No dangling line break or space before the `…`.
-    let mut result = result.trim_end().to_string();
-    result.push(ellipsis);
-    result
 }
 
 #[cfg(test)]
@@ -374,16 +406,6 @@ mod tests {
             text,
             format!("Vidzi\nScrobble progress: 72s/63s\n{title}\n+1 more")
         );
-    }
-
-    #[test]
-    fn cut_to_utf16_keeps_a_text_at_the_limit() {
-        let text = cut_to_utf16(&"🎵".repeat(100), 127);
-        assert_eq!(text, format!("{}…", "🎵".repeat(63)));
-        assert_eq!(utf16_len(&text), 127);
-        let exact = "x".repeat(127);
-        assert_eq!(cut_to_utf16(&exact, 127), exact);
-        assert_eq!(cut_to_utf16("abc", 1), "…");
     }
 
     #[test]

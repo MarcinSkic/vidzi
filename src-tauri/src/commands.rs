@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use tauri::{AppHandle, State};
 
+use crate::db::discord::{DiscordConfig, ShownText};
 use crate::db::filters::{self, Filters};
 use crate::db::paging::{PageRequest, PageResult};
 use crate::db::scrobbles::{
@@ -18,6 +19,7 @@ use crate::db::scrobbles::{
     ScrobbleModel, ScrobblesByPeriod, TotalTime,
 };
 use crate::db::{self, csv_import, with_db};
+use crate::discord::state::{self, DiscordState};
 use crate::error::AppError;
 use crate::paths::AppDirs;
 use crate::settings::LoadedSettings;
@@ -42,6 +44,41 @@ pub fn get_update_status(updater: State<'_, UpdaterState>) -> UpdateStatus {
 #[tauri::command]
 pub fn install_update(app: AppHandle) {
     updater::install(&app);
+}
+
+/// What may be shown on Discord; later changes arrive as the `discord-changed` event, also those
+/// made by the commands below.
+#[tauri::command]
+pub fn get_discord_config(discord: State<'_, DiscordState>) -> DiscordConfig {
+    discord.snapshot()
+}
+
+/// Switching off works at once, even when saving it fails and this returns an error.
+#[tauri::command]
+pub async fn set_discord_enabled(app: AppHandle, enabled: bool) -> Result<(), AppError> {
+    state::set_enabled(&app, enabled).await
+}
+
+/// Adds the folders picked in the window, or none if one of them cannot be used. Those already on
+/// the list are skipped.
+#[tauri::command]
+pub async fn add_discord_folders(app: AppHandle, paths: Vec<String>) -> Result<(), AppError> {
+    state::add_folders(&app, paths).await
+}
+
+/// Whether the files of the folder are shown by their name or by their title.
+#[tauri::command]
+pub async fn set_discord_folder_text(
+    app: AppHandle,
+    path: String,
+    shown_text: ShownText,
+) -> Result<(), AppError> {
+    state::set_folder_text(&app, path, shown_text).await
+}
+
+#[tauri::command]
+pub async fn remove_discord_folder(app: AppHandle, path: String) -> Result<(), AppError> {
+    state::remove_folder(&app, path).await
 }
 
 /// One page of the history. Without `page`: the first 100 rows; without `sort`: newest first.

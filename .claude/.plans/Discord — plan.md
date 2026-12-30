@@ -29,3 +29,99 @@
 - Decyzje: crate vs własny klient, gdzie edytować mapowania, ustawienie „włącz Discord” (domyślnie wyłączone?).
 - Prywatność: przełącznik w trayu „ukryj aktywność” na szybko.
 - Wdrożenie po: merge, mpv, folder/`location`, edycja scrobbli w UI.
+
+---
+
+# Część 1: nazwa pliku z bezpiecznych folderów (#22)
+
+> Zaakceptowana 2026-12-30. Następne części: #33 (zakładka Discorda), #34 (postęp), #35 (AniList, akcje pod prawym przyciskiem).
+
+## Wyniki próby na żywym Discordzie
+- Client id `1587787546350321666` (jawny), bez OAuth. Crate `discord-rich-presence` 1.2.0 (MIT) działa; jest blokujący i nie ma limitów czasu, stąd osobny wątek.
+- `connect()` crate'a nie zgłasza odrzuconego handshake'u: odpowiedź ma wtedy opcode 2 zamiast 1. Dlatego `connect_ipc` + własne wysłanie `{"v":1,"client_id":…}` (opcode 0) i sprawdzenie odpowiedzi.
+- `set_activity` nie czyta odpowiedzi: po każdym wysłaniu trzeba wywołać `recv()`. Odmowa to `"evt":"ERROR"` z `data.message`.
+- `details`: 2–128 jednostek UTF-16, poza tym błąd 4000.
+- Ping (opcode 3) dostaje odpowiedź z opcode 4. Zamknięcie połączenia usuwa aktywność. Licznik czasu Discord dodaje sam.
+
+## Zachowanie
+- `discordSafeFolders`: lista ścieżek, domyślnie pusta = funkcja wyłączona (bez wątku i połączenia). Czytana przy starcie.
+- Wysyłana tylko nazwa pliku bez rozszerzenia, wzięta z `location`, i tylko dla `source` = `file` wewnątrz bezpiecznego folderu (rekurencyjnie). W razie wątpliwości nic.
+- Tylko główny scrobble i tylko gdy gra. Jeśli nie jest bezpieczny, nic, nawet gdy inne okno gra bezpieczny.
+- Discord nie działa → ponowienie co 15 s, bez wpływu na scrobblowanie i zamykanie aplikacji.
+
+## Kroki (jedna faza, tylko Rust)
+1. `Cargo.toml`: `discord-rich-presence = "1.2"` z komentarzem, po co.
+2. `settings.rs`: `discord_safe_folders: Vec<String>`. Każdy wpis musi być pełną ścieżką (`X:\…` albo `\\serwer\udział…`, `/` dozwolone), bez członów `.` i `..`; inaczej `InvalidSettings` z nazwą klucza. Testy.
+3. `cut_to_utf16` i `utf16_len` z `tray.rs` przenieść do małego `text.rs` (razem z ich testami), bo używa ich też Discord.
+4. `discord/presence.rs`, czyste: `presence_text(scrobble: Option<&ScrobbleModel>, is_playing: bool, safe_folders: &[String]) -> Option<String>`. Porównanie całymi członami, bez wielkości liter (też polskich), końcowy `\` bez znaczenia, `.`/`..` w ścieżce pliku → `None`. Tekst poniżej 2 jednostek → `None`, powyżej 128 → ucięty z `…`. Testy: podfolder, `Anime` vs `Anime2`, inny dysk, UNC, cały dysk, wielkość liter, `..`, strumień, płyta, brak ścieżki, pauza, długość, brak folderów, tytuł nigdy nie wychodzi.
+5. `scrobbler/tracker.rs`: `shown_is_playing()` z tej samej kolejności co `shown()`. Test, także dla `TimedOut` (nadal gra) i pauzy.
+6. `discord/client.rs`: `DiscordPresence` (`start(safe_folders)`, `update(scrobble, is_playing)`), wątek `std::thread` i kanał `std::sync::mpsc`. Kanał dostaje tylko zmiany. Pętla: `recv_timeout(15 s)`, z zaległych wiadomości liczy się ostatnia. Jest tekst → w razie potrzeby połącz, wyślij, przeczytaj odpowiedź; bez zmian → ping. Brak tekstu → zamknij połączenie. Błąd → porzuć połączenie, ponów po 15 s. Aktywność: typ Watching, `status_display_type` Details, `details` = tekst.
+7. Podpięcie w `scrobbler/service.rs` obok `status.apply`; tworzenie w `start` z ustawień. Zamykanie aplikacji nie czeka na wątek; koniec procesu zamyka pipe.
+8. Logi: brak Discorda → `debug`; odrzucony client id albo `ERROR` → `warn`, raz na tę samą przyczynę. Nigdy nazwy pliku, ścieżki ani treści, którą mogłaby je zawierać.
+9. Dokumentacja: `CLAUDE.md` (struktura, stack, klucz w `settings.json`), `architectural_patterns.md` (sekcja o Discordzie).
+
+## Do sprawdzenia ręcznie
+Plik z bezpiecznego folderu i podfolderu; plik spoza niego; pauza i wznowienie; zamknięcie odtwarzacza; „Quit”; Discord uruchomiony po Vidzi i zrestartowany w trakcie.
+
+---
+
+# Część 2: zakładka Discorda w oknie (#33)
+
+Kolejny commit na `feat/discord-presence`, bez nowych crate'ów i paczek npm.
+
+## Zachowanie
+- **Układ okna:** pod kartą statusu dwie główne zakładki, „Statistics” (wszystko, co jest dziś) i „Discord”. Nie obok History / Files, bo tam nad tabelą są filtry i wykres, które Discorda nie dotyczą.
+- **Zakładka Discord:** włącznik, lista folderów, „Add folders” (systemowe okno wyboru, można zaznaczyć kilka), usuwanie i przełącznik „File name / Title” przy każdym folderze.
+- **Zmiany działają od razu,** najpóźniej po około sekundzie, bez restartu.
+- **Folder w folderze:** decyduje ustawienie najgłębszego pasującego.
+- Nowy folder zaczyna od „File name”. Bez folderów nadal nic nie wychodzi.
+
+## Decyzje (2026-12-30)
+1. **Jeden włącznik zamiast dwóch:** „Show on Discord” w trayu i w zakładce to ten sam, zapamiętany stan. Osobne „ukryj” obok „wyłącz” robiłoby to samo, a gdyby wracało po restarcie, mogłoby coś niechcący pokazać.
+2. **Brak tytułu w metadanych → nic nie wysyłamy.** Nazwa pliku nie jest zastępstwem. VLC podaje tytuł czasem sekundę lub dwie później, więc aktywność pojawi się dopiero wtedy. Tytuły z zaufanego źródła przyjdą z #35.
+3. **`discordSafeFolders` znika z `settings.json`,** bo żadne wydanie go nie miało.
+
+## Faza 1: Rust
+1. `db/mod.rs`: migracja v3. Tabela `discord_folders` (`path`, `shown_text`: `file_name` / `title`) i jednowierszowa `discord_settings` (`enabled`, domyślnie 1).
+2. Nowy `db/discord.rs`: odczyt, dodawanie, zmiana, usuwanie. Walidacja z `settings.rs` przechodzi tutaj; ten sam folder inną wielkością liter lub z końcowym `\` to duplikat.
+3. Nowy `discord/state.rs`: `DiscordState` jako stan Tauri, wzór ze `StatusState`. Zmiana idzie do bazy, potem do pamięci, potem zdarzenie `discord-changed` i odświeżenie traya. **Wyjątek: wyłączenie działa od razu, nawet gdy zapis do bazy się nie uda;** błąd jest wtedy zgłaszany.
+4. `presence.rs`: wybór najgłębszego folderu oraz nazwy albo tytułu; w trybie tytułu pusty lub brakujący tytuł daje `None`. Tytuł ma te same limity długości i nadal wymaga pliku z bezpiecznego folderu.
+5. `client.rs`, `service.rs`: lista czytana ze stanu przy każdym zdarzeniu. Wątek startuje zawsze, połączenie dopiero, gdy jest co pokazać.
+6. `commands.rs`: `get_discord_config`, `add_discord_folders`, `set_discord_folder_text`, `remove_discord_folder`, `set_discord_enabled`.
+7. `tray.rs`: pozycja z ptaszkiem „Show on Discord”.
+8. Testy: migracja z v2 z zachowaniem scrobbli, duplikaty, folder w folderze, tytuł i jego brak, wyłączenie przy zablokowanej bazie.
+
+## Faza 2: Vue
+1. `types/discord.ts` (Zod), funkcje w `services/tauri.ts`, store `discord.ts` na wzór `update.ts`.
+2. `DiscordTab.vue` i wiersz folderu, `switch` z shadcn-vue. Przy „Title” krótka informacja, że pliki bez tytułu się nie pokażą. Stany: ładowanie, błąd, pusta lista z krótkim wyjaśnieniem. Błędy akcji jako toast.
+3. `MainPage.vue`: główne zakładki. Ukryte statystyki zostają zamontowane, żeby filtry się nie zerowały.
+4. Testy schematu i store'a.
+
+## Na koniec
+- Dokumentacja (`CLAUDE.md`, wzorce, konwencje frontendu), obaj recenzenci, pełne testy, zgoda na commit.
+- **Do sprawdzenia ręcznie:** dodanie folderu podczas grania, zmianę nazwa / tytuł, usunięcie, wyłącznik w trayu i w oknie (mają się zgadzać), stan po restarcie, filtry po powrocie na Statistics, oba motywy.
+- **Poza zakresem:** pasek czasu (#34), AniList i prawy przycisk (#35), stan połączenia z Discordem w oknie.
+
+---
+
+# Część 3: postęp na Discordzie (#34)
+
+> Zaakceptowana 2026-12-30. Tylko Rust, bez nowych zależności, migracji i zmian w oknie.
+
+## Zachowanie
+- Pasek czasu zgodny z pozycją w pliku. Discord dostaje godzinę początku i końca (`timestamps.start` / `end`, ms) i sam przesuwa pasek.
+- Aktualizacja: zmiana tekstu od razu; te same teksty, ale początek różny o ponad 3 s → poprawka, najwyżej raz na 5 s. Poza tym nic nie jest wysyłane.
+- Pauza nadal usuwa aktywność; po wznowieniu czasy liczone są od nowa.
+- Transmisja na żywo albo długość nieznana → bez paska, licznik Discorda jak dotąd. Tylko długość podana przez odtwarzacz, nigdy nasz szacunek.
+- Prędkość inna niż 1× świadomie pominięta: pasek jest co jakiś czas poprawiany.
+
+## Kroki
+1. Próba na żywym Discordzie: pasek i jego aktualizacje.
+2. `scrobbler/engine.rs`: `StatusUpdate` dostaje pozycję w sekundach i podaną długość, `None`, gdy nieznane albo na żywo. Liczenie scrobbli bez zmian. Te pola nie trafiają do okna.
+3. `discord/progress.rs`, czyste, zegar jako argument: czasy początku i końca oraz decyzja, czy wysłać poprawkę.
+4. `discord/state.rs`, `client.rs`: razem z tekstem idą czasy. Odpowiedź bez pozycji (`TimedOut`, `Loading`) nie zmienia czasów.
+5. Testy: zwykłe granie bez poprawek, przewinięcie w obie strony, wznowienie po pauzie, zapętlenie, nowy plik, transmisja, brak długości, limit 5 s, ponowne połączenie.
+6. Dokumentacja (`architectural_patterns.md`), `rust-code-reviewer`, testy.
+
+## Do sprawdzenia ręcznie
+Pasek w mpv i VLC, przewinięcie, pauza i wznowienie, zapętlenie, następny plik, radio lub transmisja, restart Discorda w trakcie.

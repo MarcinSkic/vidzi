@@ -70,6 +70,16 @@ pub enum Effect {
     Status(StatusUpdate),
 }
 
+/// Where the player was in the file, and when it said so. The time belongs to the position: the
+/// status may be read later than the answer came (a locked database, another window shown before).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaybackPosition {
+    pub at: DateTime<Utc>,
+    pub seconds: f64,
+    /// Length of the file in seconds: the one the player reported, never our estimate.
+    pub length: f64,
+}
+
 /// The engine's part of the status: everything but the warnings, which belong to
 /// `crate::status`.
 #[derive(Debug, Clone, PartialEq)]
@@ -82,6 +92,9 @@ pub struct StatusUpdate {
     /// The insert of the current scrobble was issued. Whether it already has a row is known only
     /// to the write queue, so `crate::status` checks that before showing a ✓.
     pub current_scrobble_saved: bool,
+    /// Only for Discord, the window does not get it. The last known one, also when this answer had
+    /// none (`TimedOut`, `Loading`). `None` for a live broadcast and without a reported length.
+    pub position: Option<PlaybackPosition>,
 }
 
 /// Engine state: the current scrobble and what is needed to count and save it.
@@ -105,6 +118,8 @@ pub struct Engine {
     total_duration_queue: VecDeque<f64>,
     /// F2.1 Q2: the file length the player reported, if it did.
     reported_length: Option<f64>,
+    /// See [`StatusUpdate::position`]. Not used for counting.
+    position: Option<PlaybackPosition>,
     /// B2(b): when the watched time was last written (the insert counts). `None` until saved.
     last_checkpoint: Option<DateTime<Utc>>,
     /// F2.1 Q10: the watched time last written to the database, to skip writing it again.
@@ -125,6 +140,7 @@ impl Engine {
             saved: false,
             total_duration_queue: VecDeque::new(),
             reported_length: None,
+            position: None,
             last_checkpoint: None,
             last_written_duration: None,
             current_item_id: None,
@@ -223,6 +239,7 @@ impl Engine {
         // First, because it may tell that this is a broadcast, which has no length.
         self.refresh_unsaved(snapshot);
         self.measure_length(snapshot);
+        self.remember_position(snapshot, now);
 
         // F2.1 Q8: `stopped` does not count either.
         // F2.1 Q4: `last_position` is not updated here, so a seek back during the pause
@@ -374,6 +391,23 @@ impl Engine {
         }
     }
 
+    /// Keeps the position for the status. The scrobble does not follow `live` after the save, but
+    /// the position does: whatever the row says, a broadcast has no end to show.
+    fn remember_position(&mut self, snapshot: &PlayerSnapshot, now: DateTime<Utc>) {
+        if self.is_live() || snapshot.live == Some(true) {
+            self.position = None;
+            return;
+        }
+        // Without the length the fraction says nothing (it is 0 then), so the last position stays.
+        if let Some(length) = snapshot.length {
+            self.position = Some(PlaybackPosition {
+                at: now,
+                seconds: snapshot.position * length,
+                length,
+            });
+        }
+    }
+
     /// Until the insert, the scrobble follows what the player reports; after it, the row stays as
     /// written (no extra database update for these fields).
     fn refresh_unsaved(&mut self, snapshot: &PlayerSnapshot) {
@@ -466,6 +500,7 @@ impl Engine {
 
         self.total_duration_queue.clear();
         self.reported_length = None;
+        self.position = None;
         self.current_duration = 0.0;
         self.last_position = snapshot.position;
         self.saved = false;
@@ -492,6 +527,7 @@ impl Engine {
         take_location(&mut scrobble, snapshot);
         self.current = Some(scrobble);
         self.measure_length(snapshot);
+        self.remember_position(snapshot, now);
     }
 
     /// Flushes and drops the current scrobble: nothing is playing any more.
@@ -505,6 +541,7 @@ impl Engine {
         self.current = None;
         self.total_duration_queue.clear();
         self.reported_length = None;
+        self.position = None;
         self.current_duration = 0.0;
         self.last_position = 0.0;
         self.saved = false;
@@ -557,6 +594,7 @@ impl Engine {
             scrobble_duration: self.current_duration,
             total_duration: self.total_duration(),
             current_scrobble_saved: self.saved,
+            position: self.position.clone(),
         }));
     }
 }
@@ -1714,5 +1752,99 @@ mod tests {
         let flushed = updates(&run.engine.shutdown());
         assert_eq!(flushed.len(), 1);
         assert_eq!(flushed[0].1, 64.0);
+    }
+
+    /// Seconds and length of the position in the last status.
+    fn position(effects: &[Effect]) -> Option<(f64, f64)> {
+        let position = last_status(effects).position?;
+        Some((position.seconds, position.length))
+    }
+
+    #[test]
+    fn position_comes_with_the_first_status_and_the_time_of_the_answer() {
+        let mut run = Run::new();
+        let start = run.now;
+        let opened = run.play(FILE, 64.0, 16, 16);
+        let expected = PlaybackPosition {
+            at: start,
+            seconds: 16.0,
+            length: 64.0,
+        };
+        assert_eq!(last_status(&opened).position, Some(expected));
+        let next = last_status(&run.play(FILE, 64.0, 17, 17)).position.unwrap();
+        assert_eq!(next.at, start + TimeDelta::seconds(1));
+        assert_eq!(next.seconds, 17.0);
+
+        let changed = run.play("next.mkv", 32.0, 2, 2);
+        assert_eq!(position(&changed), Some((2.0, 32.0)));
+    }
+
+    #[test]
+    fn position_is_new_after_a_loop_and_a_resume() {
+        let mut run = Run::new();
+        run.play(FILE, 64.0, 0, 63);
+        let looped = run.play(FILE, 64.0, 1, 1);
+        assert_eq!(
+            last_status(&looped).message,
+            "New Scrobble: moved back scrobbled file"
+        );
+        assert_eq!(position(&looped), Some((1.0, 64.0)));
+
+        for _ in 0..5 {
+            run.tick(poll(FILE, None, 2.0 / 64.0, PlaybackState::Paused));
+        }
+        let resumed_at = run.now;
+        let resumed = last_status(&run.play(FILE, 64.0, 2, 2)).position.unwrap();
+        assert_eq!((resumed.at, resumed.seconds), (resumed_at, 2.0));
+    }
+
+    #[test]
+    fn answer_without_a_position_keeps_the_last_one_of_the_same_file() {
+        let mut run = Run::new();
+        let before = last_status(&run.play(FILE, 64.0, 0, 10)).position;
+        assert!(before.is_some());
+        for poll in [
+            PlayerPoll::TimedOut,
+            PlayerPoll::Loading,
+            // VLC may lose the length for a moment, together with the position
+            poll_length(FILE, 0.0, UNKNOWN),
+        ] {
+            assert_eq!(last_status(&run.tick(poll)).position, before);
+        }
+
+        // another file without a length does not get the position of the previous one
+        let other = run.tick(poll_length("next.mkv", 0.0, UNKNOWN));
+        assert_eq!(last_status(&other).position, None);
+        let timed_out = run.tick(PlayerPoll::TimedOut);
+        assert_eq!(last_status(&timed_out).position, None);
+
+        run.play(FILE, 64.0, 0, 10);
+        for poll in [PlayerPoll::NothingPlaying, PlayerPoll::Unreachable] {
+            assert_eq!(last_status(&run.tick(poll)).position, None);
+        }
+    }
+
+    #[test]
+    fn estimated_length_gives_no_position() {
+        let mut run = Run::new();
+        let effects = run.play_estimated(FILE, 64.0, 0, 20);
+        assert_eq!(last_status(&effects).total_duration, Some(64.0));
+        assert_eq!(last_status(&effects).position, None);
+    }
+
+    #[test]
+    fn live_has_no_position_also_when_known_only_after_the_save() {
+        let mut run = Run::with_player(Player::Mpv);
+        let live = |second: u32| {
+            let position = f64::from(second) / 64.0;
+            with_live(poll_length(FILE, position, 64.0), Some(true))
+        };
+        assert_eq!(last_status(&run.tick(live(0))).position, None);
+        assert_eq!(last_status(&run.tick(live(1))).position, None);
+
+        let mut run = Run::with_player(Player::Mpv);
+        let saved = run.play(FILE, 64.0, 0, 50);
+        assert!(last_status(&saved).position.is_some());
+        assert_eq!(last_status(&run.tick(live(51))).position, None);
     }
 }
