@@ -2,6 +2,8 @@
 
 Analiza do [issue #20](https://github.com/MarcinSkic/vidzi/issues/20), stan na 2026-12-19 (Vidzi 1.0.0, Tauri 2.13.1, `tauri-plugin-updater` 2.14.1). **Temat odłożony (nice to have).** Nic nie zostało zaimplementowane ani uruchomione: wnioski pochodzą z lektury kodu Vidzi, źródeł updatera i Tauri CLI (gałęzie główne, nie przypięte wersje) oraz skryptu NSIS wygenerowanego przy buildzie 1.0.0. Propozycje poniżej nie są jeszcze decyzjami.
 
+> **Zrealizowane 2026-12-30.** Decyzje użytkownika: sprawdzanie przy starcie, co dobę i z traya; instalacja dopiero po kliknięciu w trayu albo w oknie; klucz lokalnie, z hasłem; build wydania uruchamia użytkownik. Poza analizą doszły `requireSignedVersion`, zapis położenia okna przed instalacją i `scripts/latest-json.mjs`. Stan obecny opisują `architectural_patterns.md` (Updates) i `build.md`; reszta tego pliku to analiza sprzed wdrożenia.
+
 ## Wniosek
 
 Średnio małe zadanie. Kodu jest niewiele (jeden moduł w Ruście i pozycja w trayu), więcej uwagi wymagają klucz podpisujący, proces wydawania i test prawdziwej aktualizacji.

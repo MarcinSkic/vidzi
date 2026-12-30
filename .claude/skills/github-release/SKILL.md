@@ -111,19 +111,21 @@ git push origin main
 
 ## 8. Build the artifact
 
-```bash
-pnpm tauri build
-```
+**The user runs this build**, because it signs the installer and asks for the password of the key.
+Never ask for the password or read the key file. Ask them to run `pnpm tauri:release` in their own
+terminal from the repo root, and wait until they say it is done.
 
-It takes minutes — use a long timeout or run it in the background. Confirm that
-`src-tauri/target/release/bundle/nsis/Vidzi_{NUMERIC_VERSION}_x64-setup.exe` exists and has a fresh
-timestamp (installers of older versions stay in that directory). Do not run it.
+Then confirm that `Vidzi_{NUMERIC_VERSION}_x64-setup.exe`, its `.sig` and `latest.json` exist in
+`src-tauri/target/release/bundle/nsis/` and have fresh timestamps (files of older versions stay in
+that directory), and that `version` in `latest.json` is `{NUMERIC_VERSION}`. Otherwise stop. Do not
+run the installer.
 
 ## 9. Create the GitHub release
 
 ```bash
 gh release create {VERSION} \
   "src-tauri/target/release/bundle/nsis/Vidzi_{NUMERIC_VERSION}_x64-setup.exe" \
+  "src-tauri/target/release/bundle/nsis/latest.json" \
   --repo MarcinSkic/vidzi \
   --target "$(git rev-parse HEAD)" \
   --title "{VERSION}" \
@@ -137,10 +139,14 @@ NOTES
 `gh release create` creates the tag on GitHub, at the commit given by `--target` (it must be
 pushed).
 
+Installed copies see the release at once, so it must not be a draft or a pre-release.
+
 ## 10. Sync and report
 
 ```bash
 git fetch --tags
+curl -sL https://github.com/MarcinSkic/vidzi/releases/latest/download/latest.json
 ```
 
+The `version` printed must be `{NUMERIC_VERSION}`; otherwise nobody gets the update.
 Print the release URL returned by `gh release create`.

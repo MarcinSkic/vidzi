@@ -22,12 +22,26 @@ use crate::error::AppError;
 use crate::paths::AppDirs;
 use crate::settings::LoadedSettings;
 use crate::status::{Status, StatusState};
+use crate::updater::{self, UpdateStatus, UpdaterState};
 
 /// The current status; later changes arrive as the `status-changed` event.
 /// `State<'_, T>` hands out a reference to a value given to `app.manage` in `lib.rs`.
 #[tauri::command]
 pub fn get_status(status: State<'_, StatusState>) -> Result<Status, AppError> {
     Ok(status.snapshot())
+}
+
+/// Whether there is an update; later changes arrive as the `update-changed` event.
+#[tauri::command]
+pub fn get_update_status(updater: State<'_, UpdaterState>) -> UpdateStatus {
+    updater.snapshot()
+}
+
+/// Starts installing the update found earlier. Returns at once; the outcome arrives as
+/// `update-changed`, or the app ends and the installer starts it again.
+#[tauri::command]
+pub fn install_update(app: AppHandle) {
+    updater::install(&app);
 }
 
 /// One page of the history. Without `page`: the first 100 rows; without `sort`: newest first.

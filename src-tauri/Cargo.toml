@@ -32,6 +32,10 @@ tauri-plugin-dialog = "~2.9"
 # Remembers the size and position of the window. Rust only: no npm package and no permission. Its
 # 2.5 needs tauri 2.13, so it is pinned to one minor too.
 tauri-plugin-window-state = "~2.5"
+# Updates from GitHub Releases (#20). Rust only, so no npm package and no window permission.
+# `native-tls` = Schannel, the TLS of Windows, instead of compiling rustls in. The default features
+# stay off also because Cargo shares one `reqwest` between this plugin and our VLC client.
+tauri-plugin-updater = { version = "~2.14", default-features = false, features = ["native-tls"] }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -46,8 +50,8 @@ chrono = { version = "0.4", features = ["serde"] }
 csv = "1"
 uuid = { version = "1", features = ["v4"] }
 # HTTP client for VLC's web interface, and its `Url` for `media_source`. Plain HTTP to localhost
-# only, so no TLS, no HTTP/2 and no system proxy (default features would compile in rustls with
-# a C crypto library).
+# only, so no HTTP/2 and no system proxy (default features would also compile in rustls with a C
+# crypto library). TLS comes in only through tauri-plugin-updater.
 reqwest = { version = "0.13", default-features = false }
 # Already pulled in by Tauri (its async runtime); listed directly for the features Tauri does
 # not enable: `time` (interval, timeout), `macros` (`tokio::select!`). `sync` = oneshot channels,

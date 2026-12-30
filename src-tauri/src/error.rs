@@ -58,6 +58,10 @@ pub enum AppError {
     #[error("HTTP client error: {0}")]
     Http(#[from] reqwest::Error),
 
+    /// Looking for an update, downloading it or checking its signature failed.
+    #[error("update error: {0}")]
+    Update(#[from] tauri_plugin_updater::Error),
+
     /// Resolving the app's directories (`app.path()`) failed.
     #[error("Tauri error: {0}")]
     Tauri(#[from] tauri::Error),
