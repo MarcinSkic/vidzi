@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import type { PaginationState, SortingState } from '@tanstack/vue-table'
 import { FolderOpen, ScrollText } from '@lucide/vue'
-import { onMounted } from 'vue'
+import { onMounted, ref } from 'vue'
 import { toast } from 'vue-sonner'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { errorMessage } from '@/lib/errors'
-import { logError, openDataDir, openLogDir } from '@/services/tauri'
+import { getAppName, logError, openDataDir, openLogDir } from '@/services/tauri'
 import { useStatsStore } from '@/stores/stats'
 import { useStatusStore } from '@/stores/status'
 import { filesColumns, historyColumns } from './columns'
@@ -21,10 +21,22 @@ import TotalTime from './TotalTime.vue'
 const statusStore = useStatusStore()
 const stats = useStatsStore()
 
+const appName = ref('Vidzi')
+
 onMounted(() => {
+  void loadAppName()
   void statusStore.start()
   void stats.start()
 })
+
+async function loadAppName(): Promise<void> {
+  try {
+    appName.value = await getAppName()
+  }
+  catch (error) {
+    logError(`Reading the app name failed: ${errorMessage(error)}`)
+  }
+}
 
 async function openFolder(open: () => Promise<void>, what: string): Promise<void> {
   try {
@@ -56,7 +68,7 @@ function onFilesSorting(next: SortingState): void {
   <main class="mx-auto flex max-w-6xl flex-col gap-4 p-4">
     <header class="flex flex-wrap items-center justify-between gap-2">
       <h1 class="text-xl font-semibold">
-        Vidzi
+        {{ appName }}
       </h1>
       <div class="flex flex-wrap gap-2">
         <CsvImportButton />

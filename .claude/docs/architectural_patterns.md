@@ -177,6 +177,7 @@ The exception for the script is there because a helper process counts as a windo
 |---|---|---|
 | `status-changed` | the whole `Status` | when it has changed |
 | `scrobbles-changed` | none | after an insert, a watched-time update or a CSV import that added rows |
+| `window-shown` | none | after `show_main_window` (tray, second launch); focus alone is not enough, because WebView2 can hold it before the window is first shown |
 
 The tray has a "Show window" / "Quit" menu (right button only), shows the window on a left double click, and has a tooltip: the product name; the message, with ✓ once the current scrobble is saved; its title or file name; `+N more` when there are other scrobbles. Windows allows 127 UTF-16 units, so `tooltip_text` cuts the title, never the other lines. The window's `StatusCard` hides the progress message while the bar with the threshold shows the same (`pages/main/statusMessages.ts` matches the texts). The tray lives on the main thread: `refresh_tooltip` queues the work with `run_on_main_thread` instead of waiting, and reads the status there, so the newest one wins.
 

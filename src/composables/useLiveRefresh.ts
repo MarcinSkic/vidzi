@@ -1,7 +1,7 @@
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import { onScopeDispose } from 'vue'
 import { errorMessage } from '@/lib/errors'
-import { isWindowVisible, logError, onScrobblesChanged, onWindowFocused } from '@/services/tauri'
+import { isWindowVisible, logError, onScrobblesChanged, onWindowFocused, onWindowShown } from '@/services/tauri'
 
 /** `scrobbles-changed` comes every ~20 s while playing; refetch at most this often. */
 const LIVE_REFRESH_INTERVAL_MS = 5000
@@ -22,7 +22,7 @@ export function useLiveRefresh({ refetch, isBusy }: LiveRefreshOptions) {
   let unlisteners: UnlistenFn[] = []
   let isStarted = false
   let isDisposed = false
-  /** A change arrived while the window was hidden; refetch once it is shown. */
+  /** A change arrived and no refetch is scheduled for it: the window is hidden, or being checked. */
   let isStale = false
   let refreshTimer: ReturnType<typeof setTimeout> | null = null
   let lastRefreshAt = 0
@@ -42,6 +42,8 @@ export function useLiveRefresh({ refetch, isBusy }: LiveRefreshOptions) {
   }
 
   async function handleScrobblesChanged(): Promise<void> {
+    // Before the check: the window can be shown while it runs, and that must find the change.
+    isStale = true
     let isVisible = true
     try {
       isVisible = await isWindowVisible()
@@ -52,12 +54,10 @@ export function useLiveRefresh({ refetch, isBusy }: LiveRefreshOptions) {
     }
 
     if (isVisible)
-      schedule()
-    else
-      isStale = true
+      refreshIfStale()
   }
 
-  function handleWindowShown(): void {
+  function refreshIfStale(): void {
     if (!isStale)
       return
     isStale = false
@@ -66,7 +66,7 @@ export function useLiveRefresh({ refetch, isBusy }: LiveRefreshOptions) {
 
   function handleVisibilityChange(): void {
     if (document.visibilityState === 'visible')
-      handleWindowShown()
+      refreshIfStale()
   }
 
   /** Subscribes; call before the first load so a change during it is not missed. */
@@ -78,7 +78,8 @@ export function useLiveRefresh({ refetch, isBusy }: LiveRefreshOptions) {
     try {
       const listeners = await Promise.all([
         onScrobblesChanged(() => void handleScrobblesChanged()),
-        onWindowFocused(handleWindowShown),
+        onWindowShown(refreshIfStale),
+        onWindowFocused(refreshIfStale),
       ])
       if (isDisposed)
         listeners.forEach(stopListening => stopListening())
