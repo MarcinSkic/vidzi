@@ -1,5 +1,6 @@
 mod commands;
 pub mod db;
+mod discord;
 pub mod error;
 pub mod media_source;
 pub mod mpv;
@@ -9,6 +10,7 @@ pub mod processes;
 pub mod scrobbler;
 pub mod settings;
 pub mod status;
+mod text;
 pub mod time;
 mod tray;
 mod updater;

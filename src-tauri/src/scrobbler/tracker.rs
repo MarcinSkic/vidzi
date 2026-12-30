@@ -261,6 +261,15 @@ impl Tracker {
         Some(status)
     }
 
+    /// Whether the source given by [`Tracker::shown`] plays. One that only does not answer for a
+    /// moment keeps its activity, so it still does.
+    pub fn shown_is_playing(&self) -> bool {
+        match self.most_important_first().first() {
+            Some(source) => source.activity == Activity::Playing,
+            None => false,
+        }
+    }
+
     /// The scrobbles next to the one shown: first those that play, then those that are paused,
     /// each group from the last one that changed. A source that only does not answer for a moment
     /// keeps its activity, and so its place here.
@@ -750,6 +759,34 @@ pub(super) mod tests {
             assert_eq!(screen.after(SourceId::VlcWeb, trouble), "b");
             assert_eq!(screen.after(SourceId::VlcWeb, playing("a", 1)), "b");
         }
+    }
+
+    #[test]
+    fn shown_is_playing_follows_the_source_shown() {
+        let mut tracker = Tracker::new(settings());
+        assert!(!tracker.shown_is_playing());
+        tracker.handle(web(0, PlayerPoll::Unreachable));
+        assert!(!tracker.shown_is_playing());
+        tracker.handle(web(1, playing("a", 0)));
+        assert!(tracker.shown_is_playing());
+        for trouble in [PlayerPoll::TimedOut, PlayerPoll::Loading] {
+            tracker.handle(web(2, trouble));
+            assert!(tracker.shown_is_playing());
+        }
+
+        // paused, but the other one is shown
+        tracker.handle(event(mpv("1"), 3, playing("b", 0)));
+        tracker.handle(web(3, paused("a")));
+        assert!(tracker.shown_is_playing());
+        tracker.handle(event(mpv("1"), 4, paused("b")));
+        assert!(!tracker.shown_is_playing());
+        // a pause stays a pause when the player stops answering
+        tracker.handle(event(mpv("1"), 5, PlayerPoll::TimedOut));
+        assert!(!tracker.shown_is_playing());
+        tracker.handle(web(6, playing("a", 1)));
+        assert!(tracker.shown_is_playing());
+        tracker.handle(web(7, PlayerPoll::NothingPlaying));
+        assert!(!tracker.shown_is_playing());
     }
 
     #[test]

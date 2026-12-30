@@ -49,18 +49,19 @@ vidzi/
 │       ├── vlc/                     ← client.rs (HTTP, one window), pipe.rs (named pipe, windows with our script), models.rs (status.json, playlist.json), location.rs (when to ask for the file's address)
 │       ├── mpv/                     ← client.rs (named pipe), models.rs (properties, yt-dlp data), item.rs (memory of the current item)
 │       ├── db/                      ← schema + migrations, queries, filters, paging, CSV import
+│       ├── discord/                 ← presence.rs (pure: what may be shown on Discord), client.rs (own thread, connection to Discord)
 │       ├── media_source.rs          ← address → location + source (file/stream/disc); Player
 │       ├── commands.rs              ← everything the window can invoke
 │       ├── status.rs, tray.rs       ← live status → event + tooltip
 │       ├── updater.rs               ← updates from GitHub Releases
 │       ├── settings.rs, paths.rs    ← settings.json, data directories
-│       └── error.rs, time.rs
+│       └── error.rs, time.rs, text.rs
 └── .claude/                         ← Claude setup (docs, agents, skills, plans)
 ```
 
 ## Tech Stack
 
-- Rust (stable, `x86_64-pc-windows-msvc`), Tauri 2 (with its tray icon) and the single-instance, log, dialog, window-state and updater plugins; `serde`, `rusqlite` (bundled SQLite) + `rusqlite_migration` (a version pair — bump together), `reqwest`, `tokio`, `chrono`, `thiserror`
+- Rust (stable, `x86_64-pc-windows-msvc`), Tauri 2 (with its tray icon) and the single-instance, log, dialog, window-state and updater plugins; `serde`, `rusqlite` (bundled SQLite) + `rusqlite_migration` (a version pair — bump together), `reqwest`, `tokio`, `chrono`, `thiserror`, `discord-rich-presence`
 - Vue 3 + TypeScript + Vite, Tailwind + shadcn-vue, TanStack Table, Pinia, Zod, ESLint `@antfu/eslint-config`, Vitest; package manager **pnpm**
 - Tauri is pinned to one minor on both sides — `tauri = "~2.x"` in `Cargo.toml`, `@tauri-apps/api` / `@tauri-apps/cli` `~2.x.0` in `package.json` — and always bumped together (the Tauri CLI refuses a major.minor mismatch). The same goes for the log and dialog plugins and their npm packages
 - Version source of truth: `src-tauri/Cargo.toml` (D10); identifier `me.skic.vidzi`, `productName` `Vidzi`, exe `vidzi.exe` (D11)
@@ -92,7 +93,7 @@ The first Rust build takes minutes; later builds are incremental. Installer deta
 ## Runtime
 
 - **Files** (`<id>` = `me.skic.vidzi`, dev `me.skic.vidzi.dev`): settings `%APPDATA%\<id>\settings.json`, window size and position `%APPDATA%\<id>\.window-state.json` (written at exit), database `%LOCALAPPDATA%\<id>\tracker.db` (unless `dbPath` points elsewhere), logs `%LOCALAPPDATA%\<id>\logs\vidzi.log`. A failed start also writes `startup-error.txt` to the logs directory (or `%TEMP%\vidzi-startup-error.txt` before the directories are known).
-- **`settings.json`** is created with defaults when missing and **read once at startup** — changes need a restart. Keys (camelCase): `dbPath` (optional, null), `percentageRequiredToScrobble` (0.7, range (0, 1]), `liveMinutesRequiredToScrobble` (10, above 0; live broadcasts), `vlcPassword` ("password"), `saveDate` (true), `vlcPort` (number, 9080), `logLevel` (`off`/`error`/`warn`/`info`/`debug`/`trace`, default `warn`).
+- **`settings.json`** is created with defaults when missing and **read once at startup** — changes need a restart. Keys (camelCase): `dbPath` (optional, null), `percentageRequiredToScrobble` (0.7, range (0, 1]), `liveMinutesRequiredToScrobble` (10, above 0; live broadcasts), `vlcPassword` ("password"), `saveDate` (true), `vlcPort` (number, 9080), `logLevel` (`off`/`error`/`warn`/`info`/`debug`/`trace`, default `warn`), `discordSafeFolders` (list of full paths, empty = off; only files inside them are shown on Discord).
 - **Autostart** is chosen on the last page of the installer (`src-tauri/windows/installer-hooks.nsh`), which writes or deletes `Vidzi` in `HKCU\…\CurrentVersion\Run`. The app itself never touches it.
 - **VLC** must run with its HTTP interface enabled (Preferences → All → Interface → Main interfaces → Web, with a Lua HTTP password) on `vlcPort`. That covers one window; several need the script `vlc/vidzi.lua` ([vlc/README.md](vlc/README.md)).
 - **mpv** needs the line `input-ipc-server=vidzi-mpv-main` in `mpv.conf`, which covers the first window; several need the script `mpv/vidzi-ipc.lua` ([mpv/README.md](mpv/README.md)).

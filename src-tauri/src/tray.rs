@@ -5,6 +5,7 @@ use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
 use tauri::{App, AppHandle, Manager, Wry};
 
 use crate::status::{Status, StatusState};
+use crate::text::{cut_to_utf16, utf16_len};
 use crate::updater::{self, UpdateStatus, UpdaterState};
 
 /// Tray icon id, used to look the icon up again (`app.tray_by_id`) to update the tooltip.
@@ -196,33 +197,6 @@ pub fn tooltip_text(product_name: &str, status: &Status) -> String {
     cut_to_utf16(&text, TOOLTIP_MAX_UTF16)
 }
 
-fn utf16_len(text: &str) -> usize {
-    text.encode_utf16().count()
-}
-
-/// Cuts `text` to at most `max` UTF-16 code units (what Windows counts), ending with `…`.
-/// Whole `char`s only, so an emoji (two code units) is never split in half. `max` is at least 1.
-fn cut_to_utf16(text: &str, max: usize) -> String {
-    if utf16_len(text) <= max {
-        return text.to_string();
-    }
-    let ellipsis = '…';
-    let budget = max - ellipsis.len_utf16();
-    let mut used = 0;
-    let mut result = String::new();
-    for c in text.chars() {
-        used += c.len_utf16();
-        if used > budget {
-            break;
-        }
-        result.push(c);
-    }
-    // No dangling line break or space before the `…`.
-    let mut result = result.trim_end().to_string();
-    result.push(ellipsis);
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,16 +348,6 @@ mod tests {
             text,
             format!("Vidzi\nScrobble progress: 72s/63s\n{title}\n+1 more")
         );
-    }
-
-    #[test]
-    fn cut_to_utf16_keeps_a_text_at_the_limit() {
-        let text = cut_to_utf16(&"🎵".repeat(100), 127);
-        assert_eq!(text, format!("{}…", "🎵".repeat(63)));
-        assert_eq!(utf16_len(&text), 127);
-        let exact = "x".repeat(127);
-        assert_eq!(cut_to_utf16(&exact, 127), exact);
-        assert_eq!(cut_to_utf16("abc", 1), "…");
     }
 
     #[test]

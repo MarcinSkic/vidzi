@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use log::LevelFilter;
 use serde::{Deserialize, Serialize};
 
+use crate::discord::presence::path_parts;
 use crate::error::AppError;
 
 /// `settings.json` in `app_config_dir()` (D8). Read once at start-up.
@@ -25,6 +26,9 @@ pub struct Settings {
     pub save_date: bool,
     pub vlc_port: u16,
     pub log_level: LogLevel,
+    /// Full paths of the folders whose files may be shown on Discord, subfolders included. Empty =
+    /// nothing is ever sent there.
+    pub discord_safe_folders: Vec<String>,
 }
 
 impl Default for Settings {
@@ -37,6 +41,7 @@ impl Default for Settings {
             save_date: true,
             vlc_port: 9080,
             log_level: LogLevel::Warn,
+            discord_safe_folders: Vec::new(),
         }
     }
 }
@@ -163,6 +168,23 @@ fn parse(text: &str) -> Result<LoadedSettings, String> {
     if settings.vlc_port == 0 {
         return Err("vlcPort must not be 0".to_string());
     }
+    for (index, folder) in settings.discord_safe_folders.iter().enumerate() {
+        // Windows drops spaces and dots at the end of a name, so no file would ever be found in
+        // such a folder, and the user would not know why.
+        let is_usable = match path_parts(folder) {
+            Some(parts) => !parts.iter().any(|part| part.ends_with([' ', '.'])),
+            None => false,
+        };
+        if !is_usable {
+            // Which entry, not what it says: the reason goes to the log.
+            return Err(format!(
+                "discordSafeFolders: entry {} must be a full path (a drive such as F:\\Anime, or \
+                 \\\\server\\share) without \".\" and \"..\", \
+                 and no name in it may end with a space or a dot",
+                index + 1
+            ));
+        }
+    }
 
     let warnings = file
         .unknown
@@ -185,6 +207,7 @@ mod tests {
         assert_eq!(loaded.settings.vlc_port, 9080);
         assert_eq!(loaded.settings.log_level, LogLevel::Warn);
         assert_eq!(loaded.settings.db_path, None);
+        assert!(loaded.settings.discord_safe_folders.is_empty());
         assert!(loaded.warnings.is_empty());
     }
 
@@ -192,7 +215,8 @@ mod tests {
     fn reads_every_key() {
         let json = r#"{"dbPath":"D:\\data\\tracker.db","percentageRequiredToScrobble":0.5,
             "liveMinutesRequiredToScrobble":2.5,
-            "vlcPassword":"p","saveDate":false,"vlcPort":8080,"logLevel":"info"}"#;
+            "vlcPassword":"p","saveDate":false,"vlcPort":8080,"logLevel":"info",
+            "discordSafeFolders":["F:\\Anime"]}"#;
         let loaded = parse(json).unwrap();
         let settings = loaded.settings;
         assert_eq!(settings.db_path(), Some(Path::new(r"D:\data\tracker.db")));
@@ -202,6 +226,7 @@ mod tests {
         assert!(!settings.save_date);
         assert_eq!(settings.vlc_port, 8080);
         assert_eq!(settings.log_level, LogLevel::Info);
+        assert_eq!(settings.discord_safe_folders, [r"F:\Anime"]);
         assert!(loaded.warnings.is_empty());
     }
 
@@ -273,6 +298,58 @@ mod tests {
         assert!(loaded.warnings.is_empty());
     }
 
+    /// Puts the folders into `settings.json` as text and reads them back.
+    fn parse_safe_folders(folders: &[&str]) -> Result<LoadedSettings, String> {
+        parse(&serde_json::json!({ "discordSafeFolders": folders }).to_string())
+    }
+
+    #[test]
+    fn discord_safe_folders_may_be_any_full_path() {
+        let folders = [
+            r"F:\Anime",
+            r"f:\Zażółć gęślą\",
+            "F:/Films/Old",
+            r"F:\",
+            r"\\nas\films",
+            "//nas/films/anime",
+        ];
+        let loaded = parse_safe_folders(&folders).unwrap();
+        assert_eq!(loaded.settings.discord_safe_folders, folders);
+        assert!(loaded.warnings.is_empty());
+        assert!(parse_safe_folders(&[]).is_ok());
+    }
+
+    #[test]
+    fn discord_safe_folder_that_is_not_a_full_path_is_an_error() {
+        for folder in [
+            "",
+            " ",
+            "Anime",
+            r"\Anime",
+            "F:",
+            "F:Anime",
+            r"\\nas",
+            r"\\?\F:\Anime",
+            r"F:\Anime\..",
+            r"F:\.\Anime",
+            "F:/Anime/../Films",
+            "file:///F:/Anime",
+            r"F:\Anime ",
+            r"F:\Anime.",
+            r"F:\Anime \Show",
+            r"F:\Anime.\",
+            r"\\nas\films ",
+        ] {
+            let reason = parse_safe_folders(&[r"F:\Films", folder]).unwrap_err();
+            assert!(
+                reason.contains("discordSafeFolders: entry 2 "),
+                "{folder}: {reason}"
+            );
+            assert!(!reason.contains("Films"), "{reason}");
+        }
+        assert!(parse(r#"{ "discordSafeFolders": null }"#).is_err());
+    }
+
     #[test]
     fn log_level_uses_rust_names_case_insensitively() {
         for (name, level) in [
@@ -331,7 +408,8 @@ mod tests {
                 "vlcPassword": "password",
                 "saveDate": true,
                 "vlcPort": 9080,
-                "logLevel": "warn"
+                "logLevel": "warn",
+                "discordSafeFolders": []
             })
         );
         // the written file reads back as the defaults, without warnings
@@ -366,6 +444,11 @@ mod tests {
                 "no live minutes",
                 r#"{ "liveMinutesRequiredToScrobble": 0 }"#,
                 "liveMinutesRequiredToScrobble",
+            ),
+            (
+                "relative folder",
+                r#"{ "discordSafeFolders": ["Anime"] }"#,
+                "discordSafeFolders",
             ),
         ];
         for (name, content, expected) in cases {

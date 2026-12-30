@@ -138,7 +138,7 @@ They report through one **unbounded** channel: an answer is a counted second, so
 
 **VLC both ways at once** (`Tracker::add_vlc_window`): a window with the script also has the HTTP interface, so it would count twice, and HTTP does not say which window it answers for. Therefore the HTTP polls do not count while any window is connected through the pipe. `VlcWindowConnected` comes with the connection itself, before the first line, and ends the `VlcWeb` source: a saved scrobble gets its watched time, unsaved progress is lost. After the last window disconnects, the next HTTP poll counts again. A VLC window without the script next to one with it is therefore not tracked, which gives a warning (below).
 
-**The loop** (`service::run`) takes one event at a time: the tracker handles it, the waiting writes are saved, then the status is shown, so it already reflects how the save went. VLC's HTTP interface is polled also while VLC is closed or the polls do not count, so there is always a next round to retry the writes.
+**The loop** (`service::run`) takes one event at a time: the tracker handles it, Discord is told what it may show, the waiting writes are saved, then the status is shown, so it already reflects how the save went. Discord comes before the save, so that a locked database does not keep an old file name visible. VLC's HTTP interface is polled also while VLC is closed or the polls do not count, so there is always a next round to retry the writes.
 
 | Effect | Action |
 |---|---|
@@ -182,6 +182,20 @@ The exception for the script is there because a helper process counts as a windo
 | `update-changed` | the whole `UpdateStatus` | when the state of updates changes |
 
 The tray has a "Show window" / "Check for updates" (or "Install update X.Y.Z") / "Quit" menu (right button only), shows the window on a left double click, and has a tooltip: the product name; the message, with ✓ once the current scrobble is saved; its title or file name; `+N more` when there are other scrobbles. Windows allows 127 UTF-16 units, so `tooltip_text` cuts the title, never the other lines. The window's `StatusCard` hides the progress message while the bar with the threshold shows the same (`pages/main/statusMessages.ts` matches the texts). The tray lives on the main thread: `refresh_tooltip` queues the work with `run_on_main_thread` instead of waiting, and reads the status there, so the newest one wins.
+
+## Discord — `discord/`
+
+While the main scrobble plays, Discord shows its file name (#22). The rule for every doubt is to send nothing.
+
+**What may be sent** (`presence.rs`, pure): only the file name without its extension, cut out of `location`, and only when `source` is `file` and the path is inside one of `discordSafeFolders` (whole folder names are compared, without letter case). Never the title, the folder or the address. A path with `.` or `..`, a device path (`\\?\…`) and a name without an extension (it may be a folder) give nothing. Only the main scrobble counts: when it may not be shown, a safe one in another window is not shown instead. `settings.rs` checks the folders with the same `path_parts`, and also refuses names ending with a space or a dot, which would never match.
+
+**The thread** (`client.rs`): the calls of `discord-rich-presence` block without a time limit, so they run on a `std::thread`, which gets only changes of the text through a channel. Nobody waits for it, also at exit. Without safe folders there is no thread.
+
+- Text → connect if needed, send, read the answer. No text → close the connection, which removes the activity.
+- Every 15 s without news: a ping, or another attempt to connect. Any error drops the connection until the next round.
+- The handshake is sent by hand, because the crate's `connect` does not notice a refused application id; and the answer to `set_activity` has to be read by us.
+- Log: Discord not running is `debug`, a refusal is one `warn` per cause. Only codes are logged, never the text or Discord's message, which could quote it.
+- If Discord hangs in the middle of a call, the last text stays until Discord answers or either app ends.
 
 ## Updates — `updater.rs`
 
