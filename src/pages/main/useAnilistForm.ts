@@ -1,48 +1,46 @@
-import type { AnilistEntry, DiscordFolder, EpisodePreview } from '@/types/discord'
+import type { EntryOwner } from './anilistEntries'
+import type { AnilistEntry } from '@/types/discord'
 import { computed, onScopeDispose, shallowRef } from 'vue'
 import { errorMessage } from '@/lib/errors'
 import { logError } from '@/services/tauri'
 import { findSavedEntry, withSavedTitle } from './anilistEntries'
-import { useEpisodePreview } from './useEpisodePreview'
 
 /** Discord refuses a shorter text. Counted as in `presence.rs`: in UTF-16 units, like `length`. */
 const TITLE_MIN_LENGTH = 2
 
 interface AnilistFormOptions {
   /** As it was when the form opened. Later changes of it must not replace what the user types. */
-  folder: DiscordFolder
-  /** All folders on the list, as they are now. */
-  folders: () => DiscordFolder[]
+  initialEntry: AnilistEntry | null
+  /** All folders and files that can have an entry, as they are now. */
+  owners: () => EntryOwner[]
   fetchEntry: (link: string) => Promise<AnilistEntry>
-  previewEpisodes: (regex: string) => Promise<EpisodePreview>
-  save: (entry: AnilistEntry, episodeRegex: string) => Promise<void>
+  save: (entry: AnilistEntry) => Promise<void>
+  onFetched: () => void
   onSaved: () => void
 }
 
 /**
- * The AniList form of a folder. Errors are shown but logged without their messages, which can quote
- * the user's folder, link or pattern.
+ * The part of the AniList form that is the same for a folder and a file. Errors are shown but logged
+ * without their messages, which can quote the user's path, link or pattern.
  */
 export function useAnilistForm({
-  folder,
-  folders,
+  initialEntry,
+  owners,
   fetchEntry,
-  previewEpisodes,
   save,
+  onFetched,
   onSaved,
 }: AnilistFormOptions) {
   // With a link, so that "Fetch" can also refresh the cover of the current entry.
-  const link = shallowRef(folder.anilist
-    ? `https://anilist.co/anime/${folder.anilist.id}`
+  const link = shallowRef(initialEntry
+    ? `https://anilist.co/anime/${initialEntry.id}`
     : '')
-  const entry = shallowRef(folder.anilist)
-  const title = shallowRef(folder.anilist?.title ?? '')
+  const entry = shallowRef(initialEntry)
+  const title = shallowRef(initialEntry?.title ?? '')
   const isFetching = shallowRef(false)
   const fetchError = shallowRef<string | null>(null)
   const isSaving = shallowRef(false)
   const saveError = shallowRef<string | null>(null)
-
-  const episodes = useEpisodePreview(folder.episodeRegex, previewEpisodes)
 
   const isTitleTooShort = computed(() => title.value.trim().length < TITLE_MIN_LENGTH)
 
@@ -55,8 +53,6 @@ export function useAnilistForm({
     return entry.value !== null && typed !== '' && typed !== entryLink.value
   })
 
-  // An error of the preview does not count: it can also mean an unplugged disk, and Rust checks the
-  // pattern before saving anything.
   const canSave = computed(() =>
     entry.value !== null && !isFetching.value && !isTitleTooShort.value && !isLinkUnused.value)
 
@@ -66,9 +62,6 @@ export function useAnilistForm({
   let isClosed = false
   let latestFetch = 0
   let latestLink = ''
-
-  if (entry.value !== null)
-    void episodes.loadPreview()
 
   /** A second click with the same link waits for the first; with another one, the newer wins. */
   async function fetchFromAnilist(): Promise<void> {
@@ -84,7 +77,7 @@ export function useAnilistForm({
       if (request !== latestFetch)
         return
       const isCorrected = entry.value?.id === fetched.id && title.value !== filledTitle
-      entry.value = withSavedTitle(fetched, folders())
+      entry.value = withSavedTitle(fetched, owners())
       entryLink.value = requestedLink
       hasFetched = true
       // A correction not saved yet stays when only the cover is refreshed.
@@ -93,7 +86,7 @@ export function useAnilistForm({
         filledTitle = title.value
       }
       saveError.value = null
-      void episodes.loadPreview()
+      onFetched()
     }
     catch (error) {
       if (request !== latestFetch)
@@ -105,11 +98,11 @@ export function useAnilistForm({
   }
 
   /**
-   * What the user has not changed here is taken as it is saved now: the form of another folder with
-   * the same entry may have changed it since this one was opened.
+   * What the user has not changed here is taken as it is saved now: another form with the same
+   * entry may have changed it since this one was opened.
    */
   function entryToSave(current: AnilistEntry): AnilistEntry {
-    const saved = findSavedEntry(current.id, folders())
+    const saved = findSavedEntry(current.id, owners())
     return {
       id: current.id,
       title: saved && title.value === filledTitle
@@ -127,12 +120,12 @@ export function useAnilistForm({
     isSaving.value = true
     saveError.value = null
     try {
-      await save(entryToSave(entry.value), episodes.episodeRegex.value)
+      await save(entryToSave(entry.value))
       if (!isClosed)
         onSaved()
     }
     catch (error) {
-      logError('Saving the AniList entry of a Discord folder failed')
+      logError('Saving an AniList entry failed')
       saveError.value = errorMessage(error)
     }
     finally {
@@ -146,7 +139,6 @@ export function useAnilistForm({
   })
 
   return {
-    ...episodes,
     link,
     entry,
     title,

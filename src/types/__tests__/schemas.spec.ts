@@ -32,6 +32,7 @@ describe('statusSchema', () => {
     const status = {
       message: 'Scrobbling',
       currentScrobble: scrobble,
+      discord: { title: 'Title', detail: 'Episode 2', coverUrl: 'https://s4.anilist.co/1.jpg' },
       scrobbleDuration: 72.5,
       totalDuration: 1440,
       currentScrobbleSaved: true,
@@ -46,6 +47,7 @@ describe('statusSchema', () => {
     const idle = {
       message: 'VLC is not running',
       currentScrobble: null,
+      discord: null,
       scrobbleDuration: null,
       totalDuration: null,
       currentScrobbleSaved: false,
@@ -73,6 +75,7 @@ describe('statusSchema', () => {
     expect(statusSchema.safeParse({
       message: 'x',
       currentScrobble: null,
+      discord: null,
       scrobbleDuration: '12',
       totalDuration: null,
       currentScrobbleSaved: false,
@@ -107,6 +110,7 @@ describe('statusSchema', () => {
     const status = {
       message: 'VLC is paused',
       currentScrobble: scrobble,
+      discord: null,
       scrobbleDuration: 72.5,
       totalDuration: 1440,
       currentScrobbleSaved: false,

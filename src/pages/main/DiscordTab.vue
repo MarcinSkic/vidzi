@@ -95,7 +95,7 @@ async function removeFolder(path: string): Promise<void> {
         While a file plays, your Discord profile shows its name, its title, or the anime from AniList
         that you choose for the folder, with its cover and the episode number. Only files from the
         folders below and their subfolders are shown. For a folder inside another, the setting of the
-        inner one applies.
+        inner one applies. An AniList entry set for a single file goes before the setting of its folder.
       </p>
     </div>
 

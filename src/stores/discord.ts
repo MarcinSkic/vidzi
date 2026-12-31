@@ -10,8 +10,10 @@ import {
   logError,
   onDiscordChanged,
   previewEpisodes,
+  removeDiscordFile,
   removeDiscordFolder,
   setDiscordEnabled,
+  setDiscordFileAnilist,
   setDiscordFolderAnilist,
   setDiscordFolderText,
 } from '@/services/tauri'
@@ -80,7 +82,11 @@ export const useDiscordStore = defineStore('discord', () => {
     await setDiscordFolderAnilist(path, entry, episodeRegex)
   }
 
-  // The next two only read, for the form of a folder, which keeps the answers until it is saved.
+  async function setFileAnilist(path: string, entry: AnilistEntry): Promise<void> {
+    await setDiscordFileAnilist(path, entry)
+  }
+
+  // The next two only read, for the AniList forms, which keep the answers until they are saved.
 
   async function fetchEntry(link: string): Promise<AnilistEntry> {
     return fetchAnilistEntry(link)
@@ -92,6 +98,10 @@ export const useDiscordStore = defineStore('discord', () => {
 
   async function removeFolder(path: string): Promise<void> {
     await removeDiscordFolder(path)
+  }
+
+  async function removeFile(path: string): Promise<void> {
+    await removeDiscordFile(path)
   }
 
   onScopeDispose(() => {
@@ -109,8 +119,10 @@ export const useDiscordStore = defineStore('discord', () => {
     addFolders,
     setFolderText,
     setFolderAnilist,
+    setFileAnilist,
     fetchEntry,
     previewFolder,
     removeFolder,
+    removeFile,
   }
 })

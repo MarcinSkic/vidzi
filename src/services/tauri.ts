@@ -48,7 +48,7 @@ export async function getDiscordConfig(): Promise<DiscordConfig> {
   return discordConfigSchema.parse(await invoke<unknown>('get_discord_config'))
 }
 
-// The five changes return nothing; the new state comes through `onDiscordChanged`.
+// The seven changes return nothing; the new state comes through `onDiscordChanged`.
 
 /** Off works at once, even when this rejects because it could not be saved. */
 export async function setDiscordEnabled(enabled: boolean): Promise<void> {
@@ -68,9 +68,21 @@ export async function removeDiscordFolder(path: string): Promise<void> {
   await invoke('remove_discord_folder', { path })
 }
 
-/** Also switches the folder to AniList. The title changes in every folder with the same entry. */
+/** Also switches the folder to AniList. The title changes wherever the same entry is used. */
 export async function setDiscordFolderAnilist(path: string, entry: AnilistEntry, episodeRegex: string): Promise<void> {
   await invoke('set_discord_folder_anilist', { path, entry, episodeRegex })
+}
+
+/**
+ * The file has to be inside a folder from the list. The title changes wherever the same entry is used.
+ */
+export async function setDiscordFileAnilist(path: string, entry: AnilistEntry): Promise<void> {
+  await invoke('set_discord_file_anilist', { path, entry })
+}
+
+/** Also works for a file whose folder is no longer on the list. */
+export async function removeDiscordFile(path: string): Promise<void> {
+  await invoke('remove_discord_file', { path })
 }
 
 /** Asks AniList and saves nothing. */

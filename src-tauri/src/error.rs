@@ -66,6 +66,12 @@ pub enum AppError {
     #[error("choose the AniList entry of this folder first")]
     DiscordFolderWithoutAnilist,
 
+    /// Without the path, so that it cannot get into the log.
+    #[error(
+        "only a file inside one of the folders on the Discord list can have its own AniList entry"
+    )]
+    DiscordFileOutsideFolders,
+
     #[error(
         "the episode pattern needs a group in round brackets around the number, e.g. \"E(\\d+)\""
     )]

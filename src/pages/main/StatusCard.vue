@@ -3,10 +3,15 @@ import { CircleCheck, Pause, Play, TriangleAlert } from '@lucide/vue'
 import { computed } from 'vue'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
-import { Progress } from '@/components/ui/progress'
-import { formatDuration } from '@/lib/time'
 import { useStatusStore } from '@/stores/status'
+import CurrentScrobble from './CurrentScrobble.vue'
+import ScrobbleAnilistButton from './ScrobbleAnilistButton.vue'
+import { progressPercent, progressText } from './scrobbleDisplay'
 import { isMessageShown, isNothingScrobbledShown } from './statusMessages'
+
+const emit = defineEmits<{
+  editAnilist: [path: string, opener: HTMLElement]
+}>()
 
 const PLAYER_NAMES = { vlc: 'VLC', mpv: 'mpv' }
 
@@ -14,39 +19,13 @@ const statusStore = useStatusStore()
 
 const status = computed(() => statusStore.status)
 
-const currentName = computed(() => {
-  const scrobble = status.value?.currentScrobble
-  return scrobble
-    ? (scrobble.title ?? scrobble.fileName)
-    : null
-})
-
-/** 0–100, or null while the length is unknown. */
-const progressPercent = computed(() => {
-  const watched = status.value?.scrobbleDuration ?? null
-  const total = status.value?.totalDuration ?? null
-  if (watched === null || total === null || total <= 0)
-    return null
-  return Math.min(100, (watched / total) * 100)
-})
-
-/** Where on the bar the file starts to count, 0–100. */
-const thresholdPercent = computed(() => (status.value?.percentageRequiredToScrobble ?? 0) * 100)
-// One decimal at most: 0.57 * 100 is 56.99999999999999.
-const thresholdText = computed(() => `Counts as a scrobble at ${Math.round(thresholdPercent.value * 10) / 10}%`)
-
 const message = computed(() => status.value?.message
   ?? (statusStore.isLoading ? 'Loading status…' : 'Status unavailable'))
-const isTitleShown = computed(() => isMessageShown(
-  message.value,
-  currentName.value !== null && progressPercent.value !== null,
-))
+const isBarShown = computed(() => status.value !== null && status.value.currentScrobble !== null
+  && progressPercent(status.value.scrobbleDuration, status.value.totalDuration) !== null)
+const isTitleShown = computed(() => isMessageShown(message.value, isBarShown.value))
 
 const otherScrobbles = computed(() => status.value?.otherScrobbles ?? [])
-
-function progressText(watched: number | null, total: number | null): string {
-  return `${formatDuration(watched)} / ${formatDuration(total)}`
-}
 </script>
 
 <template>
@@ -62,32 +41,22 @@ function progressText(watched: number | null, total: number | null): string {
         {{ statusStore.loadError }}
       </p>
 
-      <div v-if="status && currentName !== null" class="flex flex-col gap-2">
-        <p class="truncate font-medium" :title="currentName">
-          {{ currentName }}
-        </p>
-        <div v-if="progressPercent !== null" class="relative">
-          <Progress :model-value="progressPercent" class="h-2" />
-          <!-- The line has the colour of the filled part; the gaps beside it separate the two. Both
-               elements are centred on the threshold; `clamp` by half their width keeps them on the bar. -->
-          <div
-            class="absolute -inset-y-1 box-content w-0.5 -translate-x-1/2 border-x-2 border-background bg-primary"
-            :style="{ left: `clamp(3px, ${thresholdPercent}%, 100% - 3px)` }"
+      <CurrentScrobble
+        v-if="status && status.currentScrobble !== null"
+        :scrobble="status.currentScrobble"
+        :discord="status.discord"
+        :watched="status.scrobbleDuration"
+        :total="status.totalDuration"
+        :is-saved="status.currentScrobbleSaved"
+        :required-share="status.percentageRequiredToScrobble"
+      >
+        <template #titleEnd>
+          <ScrobbleAnilistButton
+            :scrobble="status.currentScrobble"
+            @edit-anilist="(path, opener) => emit('editAnilist', path, opener)"
           />
-          <!-- Wider than the line, so it is easy to hover. -->
-          <div
-            class="absolute -inset-y-1 w-4 -translate-x-1/2"
-            :style="{ left: `clamp(8px, ${thresholdPercent}%, 100% - 8px)` }"
-            role="img"
-            :aria-label="thresholdText"
-            :title="thresholdText"
-          />
-        </div>
-        <p class="flex items-center gap-1 text-sm tabular-nums text-muted-foreground">
-          {{ progressText(status.scrobbleDuration, status.totalDuration) }}
-          <CircleCheck v-if="status.currentScrobbleSaved" class="size-4 text-green-600" aria-label="Saved" />
-        </p>
-      </div>
+        </template>
+      </CurrentScrobble>
       <p v-else-if="status && isNothingScrobbledShown(status.message)" class="text-sm text-muted-foreground">
         Nothing is being scrobbled.
       </p>

@@ -283,6 +283,7 @@ mod tests {
         Status {
             message: "Scrobble progress: 72s/63s".into(),
             current_scrobble: Some(scrobble("0377. Witch Hat Atelier OP1.mkv", title)),
+            discord: None,
             scrobble_duration: Some(72.0),
             total_duration: Some(90.0),
             current_scrobble_saved: saved,

@@ -173,3 +173,51 @@ Gałąź `feat/discord-anilist`. Bez nowych crate'ów i paczek npm.
 - **Poprawiony tytuł** należy do wpisu AniList, więc zmienia się we wszystkich folderach z tym wpisem.
 - **Okładka:** zapisujemy jej adres, nie plik. Gdy AniList ją podmieni, wystarczy ponowne „Fetch”.
 - **Regulamin AniList:** użycie niekomercyjne jest darmowe, masowe pobieranie zabronione (u nas jedno zapytanie na kliknięcie). Zakazane są też „konkurencyjne” usługi śledzenia anime. Moim zdaniem lokalny scrobbler do nich nie należy, ale to moja interpretacja.
+
+
+# Część 5: dane AniList dla pojedynczych plików (#39)
+
+> Zaakceptowana 2026-12-30.
+
+Gałąź `feat/discord-files`. Bez nowych crate'ów i paczek npm: menu i modal są w `reka-ui`, dochodzą tylko pliki shadcn-vue.
+
+## Zachowanie
+- Prawy przycisk na scrobblu w History → „Add AniList entry…” (albo „Edit…”) i „Remove AniList entry”. Modal: link → „Fetch” → okładka i tytuł → „Save”. Zmiana działa od razu, także dla pliku, który właśnie gra.
+- Discord pokazuje tytuł, okładkę i pasek czasu, bez drugiej linii. „OP2” z nazwy pliku to zadanie #37.
+- **Pierwszeństwo:** wpis pliku wygrywa z każdym ustawieniem folderu. Plik nadal musi leżeć w folderze z listy, inaczej nic nie pokazujemy.
+- Czwarty tryb folderu, „Per file”: plik bez własnego wpisu nic nie pokazuje.
+- Pozycje menu są nieaktywne, z krótkim powodem, gdy scrobble nie ma ścieżki, nie jest plikiem albo leży poza folderami z listy.
+
+## Faza 1: Rust
+1. `db/mod.rs`, migracja v5: tabela `discord_files` (`path`, `anilist_id`) oraz `discord_folders` przepisana z wartością `per_file` w `CHECK`. Foldery i wpisy zostają.
+2. `db/discord.rs`: `DiscordConfig.files`, zapis i usuwanie wpisu pliku, `ShownText::PerFile`. Zapis wpisu AniList wspólny z folderami. Usunięcie folderu nie kasuje wpisów jego plików.
+3. `presence.rs`: najpierw folder z listy, potem wpis pliku, na końcu tryb folderu. Ścieżki porównywane jak dotąd: bez wielkości liter, `/` = `\`.
+4. `state.rs`, `commands.rs`, `lib.rs`: `set_discord_file_anilist(path, entry)` i `remove_discord_file(path)`, w transakcji. Rust sam sprawdza, czy plik leży w folderze z listy.
+5. Testy: migracja z v4, pierwszeństwo, „Per file” bez wpisu, plik poza folderami, wielkość liter, wspólny wpis pliku i folderu.
+
+## Faza 2: Vue
+6. `components/ui/context-menu` i `dialog` z shadcn-vue. `DataTable.vue` dostaje opcjonalny slot z menu wiersza, na tyle ogólny, żeby #18 dodało edycję i usuwanie, także w Files.
+7. Z `DiscordAnilistForm.vue` i `useAnilistForm.ts` wydzielam wspólną część (link, okładka, tytuł). Folder dokłada regex, modal pliku nie. Ostrzeżenie o wspólnym tytule obejmuje też pliki.
+8. Nowe `ScrobbleMenu.vue` i `FileAnilistDialog.vue`. Modal trzyma kopię scrobbla, bo tabela odświeża się na żywo. Po zamknięciu fokus nie może zginąć.
+9. Typy Zod, `services/tauri.ts`, store, tryb „Per file” w `DiscordFolderRow.vue` z liczbą plików z wpisem. Testy schematów, formularza i warunków menu.
+
+## Na koniec
+10. Dokumentacja, obaj recenzenci, pełne testy, raport z „Nowe w Rust”, commit po Twojej zgodzie.
+11. **Sprawdzasz ręcznie:** opening w mpv i VLC, zmiana i usunięcie wpisu w trakcie grania, plik w folderze AniList, stary scrobble bez ścieżki, restart Vidzi.
+
+## Poza tą gałęzią
+- **#44:** drzewo folderów i plików z wyszukiwarką, oznaczanie nieistniejących ścieżek, podpowiadanie wpisów AniList. Do tego czasu lista folderów zostaje płaska.
+- **#37:** druga linia, np. „OP2” albo „Opening 2”.
+
+## Decyzje (2026-12-30)
+- Menu tylko w History. W Files dojdzie w #18, bo wiersz łączy tam pliki o tej samej nazwie i nie ma ścieżki.
+- Podpowiadanie i drzewo są w #44, więc ta gałąź zamyka #39.
+- Wpis jest przypisany do ścieżki: po przeniesieniu pliku trzeba go ustawić ponownie.
+
+## Dodatek (2026-12-31): karta statusu pokazuje to, co Discord
+- `Status.discord` (`title`, `detail`, `coverUrl` albo `null`) liczone tą samą funkcją co aktywność na Discordzie, przy każdej odpowiedzi odtwarzacza. Bez nowego zdarzenia, więc zawsze dotyczy pliku z tego samego statusu. Zmiana ustawień widoczna po najbliższej odpowiedzi.
+- Karta: tytuł i druga linia (jeśli jest) zamiast tytułu lub nazwy pliku. Po lewej kwadratowa okładka w ramce, przycięta jak na Discordzie; dopasowuje się do wysokości tekstu i jej nie powiększa. Bez okładki układ jak dotąd.
+- Tooltip na tytule: pełna ścieżka (adres dla streamu), a gdy jej brak, nazwa.
+- Gdy Discord nic by nie pokazał (plik spoza listy, wyłączony przełącznik), karta wygląda jak dotąd. Pauza niczego w karcie nie zmienia, chociaż Discord wtedy nic nie pokazuje.
+- „Also open” i tooltip w zasobniku bez zmian.
+- **Przycisk w linii tytułu, maksymalnie po prawej:** „Add AniList entry” albo „Edit AniList entry”, gdy plik ma własny wpis. Otwiera ten sam modal co menu w History, także podczas pauzy. Gdy wpisu nie da się ustawić, jest nieaktywny, z tym samym powodem co w menu (w tooltipie). Nie powiększa karty; w wąskim oknie skraca się tytuł, a nie przycisk.

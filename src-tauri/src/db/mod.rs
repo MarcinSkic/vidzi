@@ -91,6 +91,26 @@ const MIGRATION_STEPS: &[M] = &[
         DROP TABLE discord_folders;
         ALTER TABLE discord_folders_new RENAME TO discord_folders;",
     ),
+    // v5 (#39) — AniList for single files, and folders that show only the files with such an entry
+    // ('per_file'). `discord_folders` is written anew for the same reason as in v4.
+    M::up(
+        "CREATE TABLE discord_files (
+            path       TEXT PRIMARY KEY NOT NULL,
+            anilist_id INTEGER NOT NULL REFERENCES anilist_entries (id)
+        );
+        CREATE TABLE discord_folders_new (
+            path          TEXT PRIMARY KEY NOT NULL,
+            shown_text    TEXT NOT NULL
+                          CHECK (shown_text IN ('file_name', 'title', 'anilist', 'per_file')),
+            anilist_id    INTEGER REFERENCES anilist_entries (id),
+            episode_regex TEXT,
+            CHECK (shown_text <> 'anilist' OR anilist_id IS NOT NULL)
+        );
+        INSERT INTO discord_folders_new (path, shown_text, anilist_id, episode_regex)
+            SELECT path, shown_text, anilist_id, episode_regex FROM discord_folders;
+        DROP TABLE discord_folders;
+        ALTER TABLE discord_folders_new RENAME TO discord_folders;",
+    ),
 ];
 
 pub const MIGRATIONS: Migrations = Migrations::from_slice(MIGRATION_STEPS);
@@ -230,7 +250,7 @@ mod tests {
     #[test]
     fn fresh_database_gets_the_newest_schema() {
         let conn = open_in_memory();
-        assert_eq!(user_version(&conn), 4);
+        assert_eq!(user_version(&conn), 5);
 
         let columns: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info('scrobbles') ORDER BY cid")
@@ -329,7 +349,7 @@ mod tests {
         assert_eq!(user_version(&conn), 1);
 
         migrate(&mut conn).unwrap();
-        assert_eq!(user_version(&conn), 4);
+        assert_eq!(user_version(&conn), 5);
         let rows = scrobbles::list(&conn, &filters::Filters::default()).unwrap();
         let a = scrobbles::ScrobbleModel {
             id: "0a1b2c3d-0000-0000-0000-000000000001".into(),
@@ -372,7 +392,7 @@ mod tests {
         let before = scrobbles::list(&conn, &filters::Filters::default()).unwrap();
 
         migrate(&mut conn).unwrap();
-        assert_eq!(user_version(&conn), 4);
+        assert_eq!(user_version(&conn), 5);
         let after = scrobbles::list(&conn, &filters::Filters::default()).unwrap();
         assert_eq!(after.len(), 1);
         assert_eq!(after, before);
@@ -391,7 +411,7 @@ mod tests {
         .unwrap();
 
         migrate(&mut conn).unwrap();
-        assert_eq!(user_version(&conn), 4);
+        assert_eq!(user_version(&conn), 5);
         let config = discord::load(&conn).unwrap();
         assert!(!config.enabled);
         let folder = |path: &str, shown_text| discord::DiscordFolder {
@@ -408,6 +428,42 @@ mod tests {
     }
 
     #[test]
+    fn migration_from_v4_keeps_the_folders_and_their_entries() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        MIGRATIONS.to_version(&mut conn, 4).unwrap();
+        conn.execute_batch(
+            r"INSERT INTO anilist_entries VALUES
+                (1, 'Season', 'https://s4.anilist.co/a.jpg', '2026-12-30T18:00:00.000Z'),
+                (2, 'Kept for later', NULL, '2026-12-30T18:00:00.000Z');
+              INSERT INTO discord_folders VALUES
+                ('F:\a', 'file_name', NULL, NULL), ('F:\b', 'title', 2, ''),
+                ('F:\c', 'anilist', 1, '#(\d+)');
+              UPDATE discord_settings SET enabled = 0;",
+        )
+        .unwrap();
+        // Read as plain text, the same way before and after: `discord::load` needs the tables of v5.
+        let rows = |conn: &Connection| -> Vec<String> {
+            let sql = "SELECT concat_ws('|', path, shown_text, ifnull(anilist_id, 'NULL'),
+                           ifnull(episode_regex, 'NULL')) FROM discord_folders
+                       UNION ALL
+                       SELECT concat_ws('|', id, title, ifnull(cover_url, 'NULL'), fetched_at)
+                       FROM anilist_entries";
+            let mut statement = conn.prepare(sql).unwrap();
+            let rows = statement.query_map([], |row| row.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        let before = rows(&conn);
+        assert_eq!(before.len(), 5);
+
+        migrate(&mut conn).unwrap();
+        assert_eq!(user_version(&conn), 5);
+        assert_eq!(rows(&conn), before);
+        let config = discord::load(&conn).unwrap();
+        assert!(!config.enabled && config.files.is_empty());
+        discord::set_folder_text(&conn, r"F:\c", discord::ShownText::PerFile).unwrap();
+    }
+
+    #[test]
     fn discord_tables_accept_only_known_values() {
         let conn = open_in_memory();
         for sql in [
@@ -415,6 +471,8 @@ mod tests {
             // AniList without an entry, and an entry that does not exist
             "INSERT INTO discord_folders (path, shown_text) VALUES ('F:', 'anilist')",
             "INSERT INTO discord_folders (path, shown_text, anilist_id) VALUES ('F:', 'anilist', 1)",
+            "INSERT INTO discord_files VALUES ('F:\\a.mkv', 1)",
+            "INSERT INTO discord_files VALUES ('F:\\a.mkv', NULL)",
             "INSERT INTO discord_settings VALUES (2, 1)",
             "UPDATE discord_settings SET enabled = 2",
         ] {

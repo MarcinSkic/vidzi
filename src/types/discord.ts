@@ -1,7 +1,15 @@
 import { z } from 'zod'
 
-/** What Discord shows for the files of a folder. The Rust side is `ShownText` in `db/discord.rs`. */
-export const shownTextSchema = z.enum(['fileName', 'title', 'anilist'])
+/**
+ * What Discord shows for the files of a folder; with `perFile` only those that have their own AniList
+ * entry. The Rust side is `ShownText` in `db/discord.rs`.
+ */
+export const shownTextSchema = z.enum([
+  'fileName',
+  'title',
+  'anilist',
+  'perFile',
+])
 export type ShownText = z.infer<typeof shownTextSchema>
 
 /** An anime on AniList. The Rust side is `AnilistEntry` in `anilist.rs`. */
@@ -23,10 +31,19 @@ export const discordFolderSchema = z.object({
 })
 export type DiscordFolder = z.infer<typeof discordFolderSchema>
 
+/** A file with its own AniList entry, which goes before the setting of its folder. */
+export const discordFileSchema = z.object({
+  path: z.string(),
+  anilist: anilistEntrySchema,
+})
+export type DiscordFile = z.infer<typeof discordFileSchema>
+
 /** What the user chose about Discord. The Rust side is `DiscordConfig` in `db/discord.rs`. */
 export const discordConfigSchema = z.object({
   enabled: z.boolean(),
   folders: z.array(discordFolderSchema),
+  /** Also those whose folder is no longer on the list; they are not shown. */
+  files: z.array(discordFileSchema),
   defaultEpisodeRegex: z.string(),
 })
 export type DiscordConfig = z.infer<typeof discordConfigSchema>

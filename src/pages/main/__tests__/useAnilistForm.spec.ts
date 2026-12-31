@@ -1,33 +1,19 @@
 import type { EffectScope } from 'vue'
-import type { AnilistEntry, DiscordFolder, EpisodePreview } from '@/types/discord'
+import type { EntryOwner } from '../anilistEntries'
+import type { AnilistEntry } from '@/types/discord'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { effectScope } from 'vue'
 import { logError } from '@/services/tauri'
 import { useAnilistForm } from '../useAnilistForm'
-import { TYPING_PAUSE_MS } from '../useFiltersForm'
 
 vi.mock('@/services/tauri', () => ({
   logError: vi.fn(),
 }))
 
-const DEFAULT_REGEX = 'E(\\d+)'
 const first: AnilistEntry = { id: 1, title: 'First', coverUrl: null }
 const second: AnilistEntry = { id: 2, title: 'Second', coverUrl: 'https://s4.anilist.co/2.jpg' }
-const empty: DiscordFolder = {
-  path: 'F:\\Anime',
-  shownText: 'fileName',
-  anilist: null,
-  episodeRegex: DEFAULT_REGEX,
-}
-const withEntry: DiscordFolder = { ...empty, shownText: 'anilist', anilist: first }
-
-function previewOf(name: string): EpisodePreview {
-  return {
-    files: [
-      { name, episode: 1 },
-    ],
-  }
-}
+const empty: EntryOwner = { path: 'F:\\Anime', anilist: null }
+const withEntry: EntryOwner = { ...empty, anilist: first }
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -39,19 +25,19 @@ function deferred<T>() {
 
 describe('useAnilistForm', () => {
   const fetchEntry = vi.fn<(link: string) => Promise<AnilistEntry>>()
-  const previewEpisodes = vi.fn<(regex: string) => Promise<EpisodePreview>>()
-  const save = vi.fn<(entry: AnilistEntry, episodeRegex: string) => Promise<void>>()
+  const save = vi.fn<(entry: AnilistEntry) => Promise<void>>()
+  const onFetched = vi.fn()
   const onSaved = vi.fn()
   let scope: EffectScope
 
-  function openForm(folder: DiscordFolder, otherFolders: DiscordFolder[] = []) {
+  function openForm(edited: EntryOwner, others: EntryOwner[] = []) {
     return scope.run(() => useAnilistForm({
-      folder,
+      initialEntry: edited.anilist,
       // The other ones first: they are the ones that change while the form is open.
-      folders: () => [...otherFolders, folder],
+      owners: () => [...others, edited],
       fetchEntry,
-      previewEpisodes,
       save,
+      onFetched,
       onSaved,
     }))!
   }
@@ -64,7 +50,6 @@ describe('useAnilistForm', () => {
   beforeEach(() => {
     vi.useFakeTimers()
     vi.resetAllMocks()
-    previewEpisodes.mockResolvedValue(previewOf('a.mkv'))
     save.mockResolvedValue()
     scope = effectScope()
   })
@@ -78,31 +63,29 @@ describe('useAnilistForm', () => {
     fetchEntry.mockResolvedValue(second)
     const form = openForm(empty)
     expect(form.canSave.value).toBe(false)
-    expect(previewEpisodes).not.toHaveBeenCalled()
 
     form.link.value = 'anilist.co/anime/2'
     await form.fetchFromAnilist()
     expect(fetchEntry).toHaveBeenCalledExactlyOnceWith('anilist.co/anime/2')
     expect(form.title.value).toBe('Second')
-    expect(previewEpisodes).toHaveBeenCalledExactlyOnceWith(DEFAULT_REGEX)
+    expect(onFetched).toHaveBeenCalledOnce()
 
     form.title.value = ' Better '
     await form.submit()
-    expect(save).toHaveBeenCalledExactlyOnceWith({ ...second, title: 'Better' }, DEFAULT_REGEX)
+    expect(save).toHaveBeenCalledExactlyOnceWith({ ...second, title: 'Better' })
     expect(onSaved).toHaveBeenCalledOnce()
   })
 
-  it('fills in the title corrected in another folder', async () => {
+  it('fills in the title corrected elsewhere', async () => {
     fetchEntry.mockResolvedValue(second)
     const other = {
-      ...withEntry,
-      path: 'G:\\Anime',
+      path: 'G:\\Anime\\OP.mkv',
       anilist: { ...second, title: 'Corrected', coverUrl: null },
     }
     const form = openForm(empty, [other])
     await form.fetchFromAnilist()
     await form.submit()
-    expect(save).toHaveBeenCalledExactlyOnceWith({ ...second, title: 'Corrected' }, DEFAULT_REGEX)
+    expect(save).toHaveBeenCalledExactlyOnceWith({ ...second, title: 'Corrected' })
   })
 
   it('takes only the newest of two fetches', async () => {
@@ -121,6 +104,7 @@ describe('useAnilistForm', () => {
     await settle()
     expect(form.entry.value).toEqual(second)
     expect(form.isFetching.value).toBe(false)
+    expect(onFetched).toHaveBeenCalledOnce()
   })
 
   it('keeps the entry when a fetch fails, and logs no details', async () => {
@@ -141,77 +125,28 @@ describe('useAnilistForm', () => {
     void openForm(withEntry).submit()
     const other = openForm(withEntry)
     void other.fetchFromAnilist()
-    other.typeRegex('(1)')
-    previewEpisodes.mockClear()
 
     scope.stop()
     fetching.resolve(second)
     saving.resolve()
-    await vi.advanceTimersByTimeAsync(TYPING_PAUSE_MS)
+    await settle()
     expect(onSaved).not.toHaveBeenCalled()
     expect(other.entry.value).toEqual(first)
-    expect(previewEpisodes).not.toHaveBeenCalled()
-  })
-
-  it('previews a typed pattern once, after a pause, and ignores an older answer', async () => {
-    const older = deferred<EpisodePreview>()
-    previewEpisodes.mockReturnValueOnce(older.promise)
-    const form = openForm(withEntry)
-    form.typeRegex('(')
-    form.typeRegex('(1)')
-    older.resolve(previewOf('old.mkv'))
-    await vi.advanceTimersByTimeAsync(TYPING_PAUSE_MS - 1)
-    expect(form.preview.value).toBeNull()
-    expect(form.isPreviewing.value).toBe(true)
-
-    await vi.advanceTimersByTimeAsync(1)
-    expect(previewEpisodes).toHaveBeenCalledTimes(2)
-    expect(previewEpisodes).toHaveBeenLastCalledWith('(1)')
-    expect(form.preview.value).toEqual(previewOf('a.mkv'))
-    expect(form.isPreviewing.value).toBe(false)
-  })
-
-  it('clears the error of a pattern once it is edited, and asks nothing about an empty one', async () => {
-    const form = openForm(withEntry)
-    previewEpisodes.mockRejectedValue('bad pattern')
-    form.typeRegex('(')
-    await vi.advanceTimersByTimeAsync(TYPING_PAUSE_MS)
-    expect(form.previewError.value).toBe('bad pattern')
-
-    form.typeRegex('(1')
-    expect(form.previewError.value).toBeNull()
-    await vi.advanceTimersByTimeAsync(TYPING_PAUSE_MS)
-    expect(form.previewError.value).toBe('bad pattern')
-
-    previewEpisodes.mockClear()
-    form.setRegex('')
-    expect(form.previewError.value).toBeNull()
-    expect(form.isPreviewing.value).toBe(false)
-    expect(previewEpisodes).not.toHaveBeenCalled()
-  })
-
-  it('saves a new pattern while the folder cannot be read', async () => {
-    previewEpisodes.mockRejectedValue('the disk is not there')
-    const form = openForm(withEntry)
-    form.setRegex('(1)')
-    await settle()
-    expect(form.previewError.value).toBe('the disk is not there')
-    await form.submit()
-    expect(save).toHaveBeenCalledExactlyOnceWith(first, '(1)')
+    expect(onFetched).not.toHaveBeenCalled()
   })
 
   it('does not undo what another form has saved for the same entry', async () => {
     const saved = { ...first, title: 'Corrected', coverUrl: 'https://s4.anilist.co/new.jpg' }
-    const others: DiscordFolder[] = []
+    const others: EntryOwner[] = []
     const untouched = openForm(withEntry, others)
     const corrected = openForm(withEntry, others)
     corrected.title.value = 'Mine'
-    others.push({ ...withEntry, path: 'G:\\Anime', anilist: saved })
+    others.push({ path: 'G:\\Anime', anilist: saved })
 
     await untouched.submit()
-    expect(save).toHaveBeenLastCalledWith(saved, DEFAULT_REGEX)
+    expect(save).toHaveBeenLastCalledWith(saved)
     await corrected.submit()
-    expect(save).toHaveBeenLastCalledWith({ ...saved, title: 'Mine' }, DEFAULT_REGEX)
+    expect(save).toHaveBeenLastCalledWith({ ...saved, title: 'Mine' })
   })
 
   it('keeps a title being corrected, and takes the new cover, when the same entry is fetched again', async () => {
@@ -222,7 +157,7 @@ describe('useAnilistForm', () => {
     await form.fetchFromAnilist()
     expect(form.title.value).toBe('Mine')
     await form.submit()
-    expect(save).toHaveBeenCalledExactlyOnceWith({ ...fetched, title: 'Mine' }, DEFAULT_REGEX)
+    expect(save).toHaveBeenCalledExactlyOnceWith({ ...fetched, title: 'Mine' })
 
     fetchEntry.mockResolvedValue(second)
     await form.fetchFromAnilist()
