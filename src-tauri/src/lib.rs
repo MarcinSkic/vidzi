@@ -83,13 +83,12 @@ pub fn run() {
             commands::get_discord_config,
             commands::set_discord_enabled,
             commands::add_discord_folders,
-            commands::set_discord_folder_text,
+            commands::set_discord_folder,
             commands::remove_discord_folder,
             commands::fetch_anilist_entry,
-            commands::set_discord_folder_anilist,
             commands::set_discord_file_anilist,
             commands::remove_discord_file,
-            commands::preview_episodes,
+            commands::preview_discord_folder,
         ])
         // `setup` runs once, after the plugins above, when the event loop starts.
         // Tauri turns an `Err` returned from here into a panic, so instead we report the

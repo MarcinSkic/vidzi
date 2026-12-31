@@ -523,6 +523,9 @@ impl Engine {
             location: None,
             live: None,
             player: Some(self.player),
+            // Filled in by `WriteQueue::fill_anilist`: the engine knows nothing about Discord.
+            anilist_id: None,
+            anilist_title: None,
         };
         take_location(&mut scrobble, snapshot);
         self.current = Some(scrobble);

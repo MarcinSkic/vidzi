@@ -143,7 +143,7 @@ async fn run(
         // Saves first, then shows the status, so that the ✓ and the warning already reflect how
         // the save went. VLC reports every second, also when it is closed, so there is always a
         // next round that retries the waiting writes.
-        save_if_due(app, &mut tracker.queue, &mut save).await;
+        save_if_due(app, discord, &mut tracker.queue, &mut save).await;
         let shown = tracker.shown();
         status.apply(
             app,
@@ -161,16 +161,21 @@ async fn run(
 
     log::info!("Scrobbler stopping, flushing the current scrobbles");
     tracker.finish(&mut events);
-    save_before_exit(app, &mut tracker.queue).await;
+    save_before_exit(app, discord, &mut tracker.queue).await;
     log::info!("Scrobbler stopped");
 }
 
 /// Tries to save the waiting writes, unless there are none or the last attempt failed recently.
-async fn save_if_due(app: &AppHandle, queue: &mut WriteQueue, save: &mut SaveState) {
+async fn save_if_due(
+    app: &AppHandle,
+    discord: &DiscordState,
+    queue: &mut WriteQueue,
+    save: &mut SaveState,
+) {
     if queue.is_empty() || !may_try(save.next_attempt, Instant::now()) {
         return;
     }
-    let result = save_waiting(app, queue).await;
+    let result = save_waiting(app, discord, queue).await;
     // The clock is read again: the attempt itself may have taken a second.
     save.next_attempt = next_attempt_after(result.is_ok(), Instant::now());
     match result {
@@ -221,7 +226,13 @@ fn next_attempt_after(all_done: bool, now: Instant) -> Option<Instant> {
 /// One attempt to save everything in the queue; logs what was saved or given up and tells the
 /// window about new data. `Err` = this error stopped it and the rest is still in the queue. The
 /// caller logs that: it is a warning while the app runs, but final when it closes.
-async fn save_waiting(app: &AppHandle, queue: &mut WriteQueue) -> Result<(), AppError> {
+async fn save_waiting(
+    app: &AppHandle,
+    discord: &DiscordState,
+    queue: &mut WriteQueue,
+) -> Result<(), AppError> {
+    // Here, because every save goes through this function, also the last one before the exit.
+    queue.fill_anilist(|scrobble| discord.anilist_entry_of(scrobble));
     // The closure runs on another thread and must own its data, so it works on a copy and hands
     // that back. If it never does (the task panicked), our queue is unchanged and everything is
     // tried again; writes that did get through are harmless to repeat.
@@ -255,14 +266,14 @@ async fn save_waiting(app: &AppHandle, queue: &mut WriteQueue) -> Result<(), App
 
 /// The last attempt before the app closes; it ignores the retry delay. What cannot be saved is
 /// gone with the process, so it goes to the log in full, as errors and whatever was logged before.
-async fn save_before_exit(app: &AppHandle, queue: &mut WriteQueue) {
+async fn save_before_exit(app: &AppHandle, discord: &DiscordState, queue: &mut WriteQueue) {
     if queue.is_empty() {
         return;
     }
     // With a time limit, or the app could exit before the lines below are written. A timeout only
     // ends our waiting: the blocking thread goes on and may still save everything. `queue` is
     // unchanged then, so all of it is logged, but as uncertain.
-    let attempt = tokio::time::timeout(FINAL_SAVE_TIMEOUT, save_waiting(app, queue)).await;
+    let attempt = tokio::time::timeout(FINAL_SAVE_TIMEOUT, save_waiting(app, discord, queue)).await;
     // Two results in one: the outer one is the time limit, the inner one the attempt itself.
     let problem = match attempt {
         Ok(Ok(())) => return,
@@ -289,11 +300,13 @@ mod tests {
 
     use super::super::engine::Engine;
     use super::super::tracker::enqueue;
-    use super::super::tracker::tests::playing;
+    use super::super::tracker::tests::{mpv, playing, start_time};
     use super::*;
+    use crate::anilist::AnilistEntry;
     use crate::db::filters::Filters;
-    use crate::db::open_in_memory;
     use crate::db::scrobbles::Scrobble;
+    use crate::db::{discord, open_in_memory};
+    use crate::discord::client::DiscordPresence;
     use crate::media_source::Player;
     use crate::player::PlayerPoll;
     use crate::time::parse_utc;
@@ -349,6 +362,63 @@ mod tests {
                 seconds: 12.0
             }]
         );
+    }
+
+    /// A play saved only at the exit, with an entry chosen in the window while it waited.
+    #[test]
+    fn last_save_has_the_anilist_entry_too() {
+        let mut conn = open_in_memory();
+        let settings = EngineSettings {
+            percentage_required_to_scrobble: 0.7,
+            live_minutes_required_to_scrobble: 10.0,
+            save_date: true,
+        };
+        let mut tracker = Tracker::new(settings);
+        for second in 0..=63 {
+            let mut poll = playing("a.mkv", second);
+            if let PlayerPoll::Snapshot(snapshot) = &mut poll {
+                snapshot.address = Some(r"F:\Anime\a.mkv".to_string());
+            }
+            tracker.handle(Event::Poll {
+                source: mpv("a"),
+                at: start_time() + TimeDelta::seconds(second.into()),
+                poll,
+            });
+        }
+        assert_eq!(tracker.queue.waiting_scrobbles(), 1);
+
+        discord::add_folders(&conn, &[r"F:\Anime".to_string()]).unwrap();
+        let form = discord::FolderForm {
+            anilist: Some(AnilistEntry {
+                id: 101633,
+                title: "Season".to_string(),
+                cover_url: None,
+            }),
+            name_regex: String::new(),
+            line1: "{{ file }}".to_string(),
+            line2: String::new(),
+        };
+        let tx = conn.transaction().unwrap();
+        discord::set_folder(&tx, r"F:\Anime", form).unwrap();
+        tx.commit().unwrap();
+        let config = discord::load(&conn).unwrap();
+        let state = DiscordState::new(config, DiscordPresence::for_test().0);
+
+        // As in `run`: Discord is stopped before the last save.
+        state.stop();
+        let (_sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        tracker.finish(&mut events);
+        let queue = &mut tracker.queue;
+        queue.fill_anilist(|scrobble| state.anilist_entry_of(scrobble));
+        assert!(queue.flush(&conn).error.is_none());
+        let row: (i64, String, f64) = conn
+            .query_row(
+                "SELECT anilist_id, anilist_title, scrobble_duration FROM scrobbles",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (101633, "Season".to_string(), 63.0));
     }
 
     /// The real engine feeding the real queue, as in the loop, but on an in-memory database and

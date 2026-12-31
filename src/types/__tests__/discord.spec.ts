@@ -1,12 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { anilistEntrySchema, discordConfigSchema, discordFileSchema, episodePreviewSchema } from '../discord'
+import { anilistEntrySchema, discordConfigSchema, discordFileSchema, folderPreviewSchema } from '../discord'
 
 const entry = { id: 101633, title: 'BanG Dream! 2nd Season', coverUrl: 'https://s4.anilist.co/101633.jpg' }
 const folder = {
   path: 'F:\\Anime',
-  shownText: 'fileName',
   anilist: null,
-  episodeRegex: '',
+  nameRegex: '',
+  line1: '{{ anilist or file }}',
+  line2: '',
 }
 
 describe('discordConfigSchema', () => {
@@ -15,7 +16,7 @@ describe('discordConfigSchema', () => {
       enabled: false,
       folders: [],
       files: [],
-      defaultEpisodeRegex: 'E(\\d+)',
+      defaultNameRegex: 'E(\\d+)',
     },
     {
       enabled: true,
@@ -24,53 +25,50 @@ describe('discordConfigSchema', () => {
         {
           ...folder,
           path: '\\\\server\\share',
-          shownText: 'title',
           anilist: entry,
+          line2: 'Episode {{ index }}',
         },
         {
           ...folder,
           path: 'G:\\Anime',
-          shownText: 'anilist',
           anilist: { ...entry, coverUrl: null },
         },
-        { ...folder, path: 'H:\\', shownText: 'perFile' },
       ],
       files: [
         { path: 'H:\\OP.mkv', anilist: entry },
       ],
-      defaultEpisodeRegex: 'E(\\d+)',
+      defaultNameRegex: 'E(\\d+)',
     },
   ])('accepts what Rust sends: $folders.length folders', (payload) => {
     expect(discordConfigSchema.parse(payload)).toEqual(payload)
   })
 
-  it('rejects the spelling of the database and a missing field', () => {
+  it('rejects a folder with a missing field', () => {
     const isAccepted = (row: unknown) =>
       discordConfigSchema.safeParse({
         enabled: true,
         folders: [row],
         files: [],
-        defaultEpisodeRegex: '',
+        defaultNameRegex: '',
       }).success
     expect(isAccepted(folder)).toBe(true)
-    expect(isAccepted({ ...folder, shownText: 'file_name' })).toBe(false)
-    expect(isAccepted({ ...folder, shownText: undefined })).toBe(false)
     expect(isAccepted({ ...folder, anilist: undefined })).toBe(false)
-    expect(isAccepted({ ...folder, episodeRegex: null })).toBe(false)
-    expect(isAccepted({ ...folder, shownText: 'per_file' })).toBe(false)
+    expect(isAccepted({ ...folder, nameRegex: null })).toBe(false)
+    expect(isAccepted({ ...folder, line1: undefined })).toBe(false)
+    expect(isAccepted({ ...folder, line2: null })).toBe(false)
   })
 
   it.each([
     'enabled',
     'folders',
     'files',
-    'defaultEpisodeRegex',
+    'defaultNameRegex',
   ])('rejects settings without %s', (field) => {
     const config: Record<string, unknown> = {
       enabled: true,
       folders: [],
       files: [],
-      defaultEpisodeRegex: '',
+      defaultNameRegex: '',
     }
     expect(discordConfigSchema.safeParse(config).success).toBe(true)
     delete config[field]
@@ -89,24 +87,51 @@ describe('anilistEntrySchema', () => {
   })
 })
 
-describe('episodePreviewSchema', () => {
+describe('folderPreviewSchema', () => {
+  const file = {
+    name: 'a - 02.mkv',
+    index: 2,
+    line1: 'BanG Dream!',
+    line2: 'Episode 2',
+  }
+  const preview = {
+    nameRegexError: null,
+    line1Error: null,
+    line2Error: null,
+    groups: ['type'],
+    files: [
+      file,
+      {
+        name: 'OVA.mkv',
+        index: null,
+        line1: null,
+        line2: null,
+      },
+    ],
+  }
+
   it.each([
-    { files: [] },
-    {
-      files: [
-        { name: 'a - 02.mkv', episode: 2 },
-        { name: 'OVA.mkv', episode: null },
-      ],
-    },
+    preview,
+    { ...preview, line2Error: 'unknown field "anlist"', files: [] },
   ])('accepts what Rust sends: $files.length files', (payload) => {
-    expect(episodePreviewSchema.parse(payload)).toEqual(payload)
+    expect(folderPreviewSchema.parse(payload)).toEqual(payload)
   })
 
-  it('rejects a file without the field for the number', () => {
-    expect(episodePreviewSchema.safeParse({
-      files: [
-        { name: 'OVA.mkv' },
-      ],
+  it.each(['name', 'index', 'line1', 'line2'])('rejects a file without %s', (field) => {
+    const incomplete = { ...file, [field]: undefined }
+    expect(folderPreviewSchema.safeParse({
+      ...preview,
+      files: [incomplete],
     }).success).toBe(false)
+  })
+
+  it.each([
+    'nameRegexError',
+    'line1Error',
+    'line2Error',
+    'groups',
+    'files',
+  ])('rejects an answer without %s', (field) => {
+    expect(folderPreviewSchema.safeParse({ ...preview, [field]: undefined }).success).toBe(false)
   })
 })

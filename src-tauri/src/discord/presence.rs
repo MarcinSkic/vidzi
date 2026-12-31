@@ -3,9 +3,11 @@
 
 use serde::Serialize;
 
-use super::episode::EpisodeFinder;
-use crate::db::discord::{DiscordConfig, DiscordFolder, ShownText};
-use crate::db::scrobbles::ScrobbleModel;
+use super::name_parts::NameParser;
+use super::template::{Fields, Renderer};
+use crate::anilist::AnilistEntry;
+use crate::db::discord::{DiscordConfig, DiscordFile, DiscordFolder};
+use crate::db::scrobbles::{Scrobble, ScrobbleModel};
 use crate::media_source::SourceKind;
 use crate::text::{cut_to_utf16, utf16_len};
 
@@ -27,13 +29,14 @@ pub struct Content {
     /// The first line.
     #[serde(rename = "title")]
     pub text: String,
-    /// The second line: `Episode 2`.
+    /// The second line, e.g. `Episode 2`.
     #[serde(rename = "detail")]
     pub state: Option<String>,
     /// The address of the picture.
     pub cover_url: Option<String>,
 }
 
+#[cfg(test)]
 impl Content {
     pub fn only_text(text: &str) -> Self {
         Self {
@@ -44,73 +47,117 @@ impl Content {
     }
 }
 
-/// What to show on Discord while `playing` plays (the window also asks about a paused one): its file
-/// name without the extension, its title, or the AniList entry with the number of the episode, as
-/// chosen for its folder. An AniList entry of the file itself goes before all of that. Only for a file
-/// inside one of the folders (or their subfolders). `None` = show nothing.
-///
-/// The name, also the one searched for the number, is cut out of `location`, the same text that was
-/// checked against the folders. It is not taken from `file_name`, which says nothing about where
-/// the file is.
+/// What to show on Discord while `playing` plays (the window also asks about a paused one): the lines
+/// that the templates of its folder make, and the cover of its AniList entry. Only for a file inside
+/// one of the folders (or their subfolders). `None` = show nothing.
 pub fn presence_content(
     playing: Option<&ScrobbleModel>,
     config: &DiscordConfig,
-    episodes: &mut EpisodeFinder,
+    names: &mut NameParser,
+    renderer: &Renderer,
 ) -> Option<Content> {
     let scrobble = playing?;
     if !config.enabled || scrobble.source != Some(SourceKind::File) {
         return None;
     }
     let location = scrobble.location.as_deref()?;
-    let file = file_parts(location)?;
+    let file = find_file(location, &config.folders, &config.files)?;
+    // The title may belong to another file than the location that was checked: the web interface of
+    // VLC gives the title and the file name in one answer and the path in another, and the file may
+    // change in between. The file name tells whether they agree.
+    let title = if file.is_named(&scrobble.file_name) {
+        scrobble.title.clone()
+    } else {
+        None
+    };
+    file.content(&file.fields(title, names), renderer)
+}
+
+/// The AniList entry to be saved with a scrobble (#37). By the same rules as for Discord, but whether
+/// Discord is on does not matter.
+pub fn entry_for_scrobble(scrobble: &Scrobble, config: &DiscordConfig) -> Option<AnilistEntry> {
+    if scrobble.source != Some(SourceKind::File) {
+        return None;
+    }
+    let location = scrobble.location.as_deref()?;
+    let file = find_file(location, &config.folders, &config.files)?;
+    if !file.is_named(&scrobble.file_name) {
+        return None;
+    }
+    file.anilist
+}
+
+/// A file that may be shown, and what the user chose for it.
+pub struct ListedFile {
+    /// With the extension, cut out of the location that was checked against the folders.
+    full_name: String,
+    /// Without the extension.
+    name: String,
+    /// The one that decides about the file.
+    folder: DiscordFolder,
+    /// The file's own entry, otherwise the one of the folder.
+    anilist: Option<AnilistEntry>,
+}
+
+/// Finds the folder and the entry for the file at `location`. `None` when it is in none of the folders.
+pub fn find_file(
+    location: &str,
+    folders: &[DiscordFolder],
+    files: &[DiscordFile],
+) -> Option<ListedFile> {
+    let parts = file_parts(location)?;
+    let full_name = parts.last()?;
+    let (name, _) = name_and_extension(full_name)?;
     // With a folder inside another one, the deepest (the one with the most parts) decides, also when
     // it then shows nothing.
-    let folder = config
-        .folders
+    let folder = folders
         .iter()
-        .filter(|folder| is_inside(&file, &folder.path))
+        .filter(|folder| is_inside(&parts, &folder.path))
         .max_by_key(|folder| path_parts(&folder.path).map(|parts| parts.len()))?;
-
     // Only after the folders: an entry must not make a file outside them visible, e.g. when its
     // folder has been removed from the list.
-    let own_entry = config
-        .files
-        .iter()
-        .find(|own| is_same_path(&own.path, location));
-    if let Some(own) = own_entry {
-        return Some(Content {
-            text: fit_text(&own.anilist.title)?,
-            state: None,
-            cover_url: own.anilist.cover_url.clone(),
-        });
+    let own = files.iter().find(|own| is_same_path(&own.path, location));
+    let anilist = match own {
+        Some(own) => Some(own.anilist.clone()),
+        None => folder.anilist.clone(),
+    };
+    Some(ListedFile {
+        full_name: full_name.clone(),
+        name: name.to_string(),
+        folder: folder.clone(),
+        anilist,
+    })
+}
+
+impl ListedFile {
+    /// Whether a player that gives this file name means the same file.
+    fn is_named(&self, file_name: &str) -> bool {
+        file_name.to_lowercase() == self.full_name.to_lowercase()
     }
 
-    let full_name = file.last()?;
-    let (name, _) = name_and_extension(full_name)?;
-    match folder.shown_text {
-        ShownText::FileName => Some(Content::only_text(&fit_text(name)?)),
-        ShownText::Title => {
-            // The title may belong to another file than the location that was checked: the web
-            // interface of VLC gives the title and the file name in one answer and the path in
-            // another, and the file may change in between. The file name tells whether they agree.
-            if scrobble.file_name.to_lowercase() != full_name.to_lowercase() {
-                return None;
-            }
-            // Never the file name instead: the user chose not to show it.
-            Some(Content::only_text(&fit_text(scrobble.title.as_deref()?)?))
+    /// Everything the templates can use. The name, also the one taken apart by the regex, is the one
+    /// from the location. The caller has to know that `title` is about this file.
+    pub fn fields(&self, title: Option<String>, names: &mut NameParser) -> Fields {
+        Fields {
+            file: Some(self.name.clone()),
+            title,
+            anilist: self.anilist.as_ref().map(|entry| entry.title.clone()),
+            name_parts: names.parse(&self.folder.name_regex, &self.name),
         }
-        ShownText::Anilist => {
-            // Without an entry nothing, for the same reason.
-            let entry = folder.anilist.as_ref()?;
-            let episode = episodes.find(&folder.episode_regex, name);
-            Some(Content {
-                text: fit_text(&entry.title)?,
-                state: episode.map(|number| format!("Episode {number}")),
-                cover_url: entry.cover_url.clone(),
-            })
-        }
-        // Only files with their own entry are shown, and this one has none.
-        ShownText::PerFile => None,
+    }
+
+    /// Without the first line nothing is shown; the second one may be missing.
+    pub fn content(&self, fields: &Fields, renderer: &Renderer) -> Option<Content> {
+        let line = |template: &str| fit_text(&renderer.render(template, fields)?);
+        Some(Content {
+            text: line(&self.folder.line1)?,
+            state: line(&self.folder.line2),
+            // Never the cover of the folder next to the title of the file.
+            cover_url: self
+                .anilist
+                .as_ref()
+                .and_then(|entry| entry.cover_url.clone()),
+        })
     }
 }
 
@@ -257,12 +304,15 @@ fn is_plain_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::anilist::AnilistEntry;
-    use crate::db::discord::DiscordFile;
-    use crate::discord::episode::DEFAULT_PATTERN;
+    use crate::discord::name_parts::DEFAULT_PATTERN;
 
     const TITLE: &str = "Secret title";
     const COVER: &str = "https://s4.anilist.co/a.jpg";
+
+    /// First lines, as the migration to v6 makes them from the modes there were before.
+    const FILE_NAME: &str = "{{ anilist or file }}";
+    const FILE_TITLE: &str = "{{ anilist or title }}";
+    const ANILIST: &str = "{{ anilist }}";
 
     fn scrobble(location: Option<&str>, source: Option<SourceKind>) -> ScrobbleModel {
         ScrobbleModel {
@@ -281,30 +331,40 @@ mod tests {
         }
     }
 
-    fn folder(path: &str, shown_text: ShownText) -> DiscordFolder {
+    fn folder(path: &str, line1: &str) -> DiscordFolder {
         DiscordFolder {
             path: path.to_string(),
-            shown_text,
             anilist: None,
-            episode_regex: DEFAULT_PATTERN.to_string(),
+            name_regex: DEFAULT_PATTERN.to_string(),
+            line1: line1.to_string(),
+            line2: String::new(),
         }
     }
 
-    fn config(folders: &[(&str, ShownText)]) -> DiscordConfig {
+    fn config(folders: &[(&str, &str)]) -> DiscordConfig {
         DiscordConfig {
             enabled: true,
             folders: folders
                 .iter()
-                .map(|(path, shown_text)| folder(path, *shown_text))
+                .map(|(path, line1)| folder(path, line1))
                 .collect(),
             files: Vec::new(),
-            default_episode_regex: DEFAULT_PATTERN.to_string(),
+            default_name_regex: DEFAULT_PATTERN.to_string(),
         }
+    }
+
+    fn content_of(playing: Option<&ScrobbleModel>, config: &DiscordConfig) -> Option<Content> {
+        presence_content(
+            playing,
+            config,
+            &mut NameParser::default(),
+            &Renderer::default(),
+        )
     }
 
     /// Only the text, which is all there is without AniList.
     fn presence_text(playing: Option<&ScrobbleModel>, config: &DiscordConfig) -> Option<String> {
-        let content = presence_content(playing, config, &mut EpisodeFinder::default())?;
+        let content = content_of(playing, config)?;
         assert_eq!(content, Content::only_text(&content.text));
         Some(content.text)
     }
@@ -312,10 +372,7 @@ mod tests {
     /// The text for a playing file with one safe folder.
     fn text(location: &str, safe_folder: &str) -> Option<String> {
         let scrobble = scrobble(Some(location), Some(SourceKind::File));
-        presence_text(
-            Some(&scrobble),
-            &config(&[(safe_folder, ShownText::FileName)]),
-        )
+        presence_text(Some(&scrobble), &config(&[(safe_folder, FILE_NAME)]))
     }
 
     #[track_caller]
@@ -343,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn file_name_mode_shows_neither_the_title_nor_file_name() {
+    fn file_name_template_shows_neither_the_title_nor_file_name() {
         let shown = text(r"F:\Anime\Episode 1.mkv", r"F:\Anime").unwrap();
         assert!(!shown.contains("Secret"), "{shown}");
     }
@@ -416,13 +473,8 @@ mod tests {
 
     #[test]
     fn only_files_with_a_known_path_are_shown() {
-        for shown_text in [
-            ShownText::FileName,
-            ShownText::Title,
-            ShownText::Anilist,
-            ShownText::PerFile,
-        ] {
-            let mut config = config(&[(r"F:\Anime", shown_text)]);
+        for line1 in [FILE_NAME, FILE_TITLE, ANILIST] {
+            let mut config = config(&[(r"F:\Anime", line1)]);
             config.files = vec![own_entry(r"F:\Anime\a1.mkv", "Opening")];
             let path = Some(r"F:\Anime\a1.mkv");
             for scrobble in [
@@ -441,10 +493,7 @@ mod tests {
     #[test]
     fn nothing_is_shown_when_switched_off_or_without_folders() {
         let scrobble = scrobble(Some(r"F:\Anime\a1.mkv"), Some(SourceKind::File));
-        let mut config = config(&[
-            (r"D:\Films", ShownText::FileName),
-            (r"F:\Anime", ShownText::FileName),
-        ]);
+        let mut config = config(&[(r"D:\Films", FILE_NAME), (r"F:\Anime", FILE_NAME)]);
         assert!(presence_text(Some(&scrobble), &config).is_some());
         config.enabled = false;
         assert_eq!(presence_text(Some(&scrobble), &config), None);
@@ -454,8 +503,8 @@ mod tests {
     }
 
     #[test]
-    fn title_mode_shows_the_title_or_nothing() {
-        let config = config(&[(r"F:\Anime", ShownText::Title)]);
+    fn title_template_shows_the_title_or_nothing() {
+        let config = config(&[(r"F:\Anime", FILE_TITLE)]);
         let text = |location: &str, title: Option<&str>| {
             let mut scrobble = scrobble(Some(location), Some(SourceKind::File));
             scrobble.title = title.map(str::to_string);
@@ -494,13 +543,13 @@ mod tests {
     #[test]
     fn title_of_another_file_is_not_shown() {
         let mut scrobble = scrobble(Some(r"F:\Anime\Żółw 1.mkv"), Some(SourceKind::File));
-        let title = config(&[(r"F:\Anime", ShownText::Title)]);
+        let title = config(&[(r"F:\Anime", FILE_TITLE)]);
         for other in ["Private.mkv", "Żółw 1.mp4", "Żółw 1", ""] {
             scrobble.file_name = other.to_string();
             assert_eq!(presence_text(Some(&scrobble), &title), None, "{other}");
         }
         // the name comes from the location, so it does not matter there
-        let name = config(&[(r"F:\Anime", ShownText::FileName)]);
+        let name = config(&[(r"F:\Anime", FILE_NAME)]);
         let shown = presence_text(Some(&scrobble), &name);
         assert_eq!(shown.as_deref(), Some("Żółw 1"));
 
@@ -514,15 +563,12 @@ mod tests {
         let mut scrobble = scrobble(Some(r"F:\Anime\Show\a1.mkv"), Some(SourceKind::File));
         scrobble.file_name = "a1.mkv".to_string();
         let inner_title = [
-            (r"F:\", ShownText::FileName),
-            (r"f:\anime\show", ShownText::Title),
-            (r"F:\Anime", ShownText::FileName),
+            (r"F:\", FILE_NAME),
+            (r"f:\anime\show", FILE_TITLE),
+            (r"F:\Anime", FILE_NAME),
         ];
-        let inner_name = [
-            (r"F:\Anime", ShownText::Title),
-            (r"F:\Anime\Show", ShownText::FileName),
-        ];
-        let text = |scrobble: &ScrobbleModel, folders: &[(&str, ShownText)]| {
+        let inner_name = [(r"F:\Anime", FILE_TITLE), (r"F:\Anime\Show", FILE_NAME)];
+        let text = |scrobble: &ScrobbleModel, folders: &[(&str, &str)]| {
             presence_text(Some(scrobble), &config(folders))
         };
         assert_eq!(text(&scrobble, &inner_title).as_deref(), Some(TITLE));
@@ -539,7 +585,8 @@ mod tests {
                 title: title.to_string(),
                 cover_url: Some(COVER.to_string()),
             }),
-            ..folder(path, ShownText::Anilist)
+            line2: "Episode {{ index }}".to_string(),
+            ..folder(path, ANILIST)
         }
     }
 
@@ -556,11 +603,11 @@ mod tests {
 
     fn content(location: &str, config: &DiscordConfig) -> Option<Content> {
         let scrobble = scrobble(Some(location), Some(SourceKind::File));
-        presence_content(Some(&scrobble), config, &mut EpisodeFinder::default())
+        content_of(Some(&scrobble), config)
     }
 
     #[test]
-    fn anilist_mode_shows_the_entry_and_the_episode() {
+    fn anilist_template_shows_the_entry_and_the_episode() {
         let mut config = config(&[]);
         config.folders = vec![anilist_folder(r"F:\Anime\Show", " Season 2 ")];
         let expected = |state: Option<&str>| {
@@ -584,12 +631,12 @@ mod tests {
             expected(None)
         );
 
-        config.folders[0].episode_regex = r"^(\d+)".to_string();
+        config.folders[0].name_regex = r"^(\d+)".to_string();
         assert_eq!(
             content(r"F:\Anime\Show\15 Show - 02.mkv", &config),
             expected(Some("Episode 15"))
         );
-        config.folders[0].episode_regex = String::new();
+        config.folders[0].name_regex = String::new();
         assert_eq!(
             content(r"F:\Anime\Show\Show - 02.mkv", &config),
             expected(None)
@@ -604,21 +651,18 @@ mod tests {
     }
 
     #[test]
-    fn anilist_mode_without_an_entry_or_a_title_shows_nothing() {
+    fn anilist_template_without_an_entry_or_a_title_shows_nothing() {
         let file = r"F:\Anime\Show\Show - 02.mkv";
-        assert_eq!(
-            content(file, &config(&[(r"F:\Anime", ShownText::Anilist)])),
-            None
-        );
+        assert_eq!(content(file, &config(&[(r"F:\Anime", ANILIST)])), None);
         for title in ["", "  ", "x"] {
-            let mut config = config(&[(r"F:\Anime", ShownText::FileName)]);
+            let mut config = config(&[(r"F:\Anime", FILE_NAME)]);
             config.folders.push(anilist_folder(r"F:\Anime\Show", title));
             assert_eq!(content(file, &config), None, "{title:?}");
         }
     }
 
     #[test]
-    fn anilist_mode_keeps_the_rules_about_the_path() {
+    fn anilist_template_keeps_the_rules_about_the_path() {
         let mut config = config(&[]);
         config.folders = vec![anilist_folder(r"F:\Anime", "Season")];
         assert!(content(r"F:\Anime\a - 02.mkv", &config).is_some());
@@ -635,22 +679,9 @@ mod tests {
         assert_eq!(content(r"F:\Anime\a - 02.mkv", &config), None);
     }
 
-    /// An entry that the folder keeps for later must not leak into the other modes.
-    #[test]
-    fn entry_is_shown_only_in_anilist_mode() {
-        let mut config = config(&[]);
-        let mut folder = anilist_folder(r"F:\Anime", "Season");
-        folder.shown_text = ShownText::FileName;
-        config.folders = vec![folder];
-        assert_eq!(
-            content(r"F:\Anime\Show - 02.mkv", &config),
-            Some(Content::only_text("Show - 02"))
-        );
-    }
-
     #[test]
     fn subfolder_shows_the_season_until_it_has_its_own_setting() {
-        let mut config = config(&[(r"F:\Anime", ShownText::FileName)]);
+        let mut config = config(&[(r"F:\Anime", FILE_NAME)]);
         config
             .folders
             .push(anilist_folder(r"F:\Anime\Show", "Season"));
@@ -664,7 +695,7 @@ mod tests {
             .push(anilist_folder(r"F:\Anime\Show\OVA", "The OVA"));
         assert_eq!(content(ova, &config).unwrap().text, "The OVA");
 
-        config.folders[2] = folder(r"F:\Anime\Show\OVA", ShownText::FileName);
+        config.folders[2] = folder(r"F:\Anime\Show\OVA", FILE_NAME);
         assert_eq!(
             content(ova, &config),
             Some(Content::only_text("Show OVA - 01"))
@@ -672,41 +703,137 @@ mod tests {
     }
 
     #[test]
-    fn entry_of_the_file_goes_before_any_setting_of_the_folder() {
+    fn entry_of_the_file_replaces_the_one_of_the_folder() {
         let file = r"F:\Openings\Show - 02.mkv";
-        let shown = Some(Content {
-            text: "Opening".to_string(),
-            state: None,
-            cover_url: Some(COVER.to_string()),
-        });
-        let mut config = config(&[(r"F:\", ShownText::FileName)]);
+        let shown = |state: Option<&str>| {
+            Some(Content {
+                text: "Opening".to_string(),
+                state: state.map(str::to_string),
+                cover_url: Some(COVER.to_string()),
+            })
+        };
+        let mut config = config(&[(r"F:\", FILE_NAME)]);
         config.files = vec![own_entry(file, " Opening ")];
-        assert_eq!(content(file, &config), shown);
-        for shown_text in [
-            ShownText::FileName,
-            ShownText::Title,
-            ShownText::Anilist,
-            ShownText::PerFile,
-        ] {
+        assert_eq!(content(file, &config), shown(None));
+        for line1 in [FILE_NAME, FILE_TITLE, ANILIST] {
             let mut folder = anilist_folder(r"F:\Openings", "Season");
-            folder.shown_text = shown_text;
+            folder.line1 = line1.to_string();
             config.folders.truncate(1);
             config.folders.push(folder);
-            assert_eq!(content(file, &config), shown, "{shown_text:?}");
+            assert_eq!(content(file, &config), shown(Some("Episode 2")), "{line1}");
         }
-        // never the setting of the folder instead
-        config.folders.truncate(1);
+        // without a cover of its own, not the one of the folder
+        config.files[0].anilist.cover_url = None;
+        assert_eq!(content(file, &config).unwrap().cover_url, None);
+        // never the title of the folder instead
         config.files = vec![own_entry(file, "x")];
         assert_eq!(content(file, &config), None);
     }
 
+    /// The example from the plan of #37.
     #[test]
-    fn per_file_mode_shows_only_files_with_an_entry() {
-        // the entry of the folder is only kept for later
-        let mut folder = anilist_folder(r"F:\Anime\Openings", "Season");
-        folder.shown_text = ShownText::PerFile;
-        let mut config = config(&[(r"F:\Anime", ShownText::FileName)]);
-        config.folders.push(folder);
+    fn opening_with_and_without_a_number() {
+        let mut folder = anilist_folder(r"F:\Openings", "Oshi No Ko");
+        folder.name_regex = r"\b(?<type>OP|ED)(?<number>\d*)$".to_string();
+        folder.line2 =
+            "{{ {'OP': 'Opening', 'ED': 'Ending'}[type] or type }} {{ number or '' }}".to_string();
+        let mut config = config(&[]);
+        config.folders = vec![folder];
+        for (name, line2) in [
+            ("0160. Oshi No Ko OP2", Some("Opening 2")),
+            ("0160. Oshi No Ko OP", Some("Opening")),
+            ("0160. Oshi No Ko ED3", Some("Ending 3")),
+            ("0160. Oshi No Ko", None),
+        ] {
+            let shown = content(&format!(r"F:\Openings\{name}.mkv"), &config).unwrap();
+            assert_eq!(shown.text, "Oshi No Ko", "{name}");
+            assert_eq!(shown.state.as_deref(), line2, "{name}");
+        }
+    }
+
+    #[test]
+    fn second_line_alone_can_be_missing() {
+        let mut config = config(&[(r"F:\Anime", "{{ file }}")]);
+        for (line2, expected) in [
+            ("{{ file }}!", Some("Show - 02!")),
+            ("{{ anilist }}", None),
+            ("{{ index }}", None), // too short for Discord
+            ("{{ file|unknown }}", None),
+            ("", None),
+        ] {
+            config.folders[0].line2 = line2.to_string();
+            let shown = content(r"F:\Anime\Show - 02.mkv", &config).unwrap();
+            assert_eq!(shown.text, "Show - 02");
+            assert_eq!(shown.state.as_deref(), expected, "{line2}");
+        }
+        config.folders[0].line2 = format!("{{{{ file }}}}{}", "x".repeat(200));
+        let shown = content(r"F:\Anime\Show - 02.mkv", &config).unwrap();
+        assert_eq!(utf16_len(&shown.state.unwrap()), 128);
+    }
+
+    #[test]
+    fn title_of_another_file_gives_way_to_the_file_name() {
+        let config = config(&[(r"F:\Anime", "{{ title or file }}")]);
+        let mut scrobble = scrobble(Some(r"F:\Anime\Show.mkv"), Some(SourceKind::File));
+        scrobble.file_name = "Private.mkv".to_string();
+        let shown = presence_text(Some(&scrobble), &config);
+        assert_eq!(shown.as_deref(), Some("Show"));
+        scrobble.file_name = "Show.mkv".to_string();
+        let shown = presence_text(Some(&scrobble), &config);
+        assert_eq!(shown.as_deref(), Some(TITLE));
+    }
+
+    /// The title of the entry that would be saved with the scrobble.
+    fn saved_title(scrobble: &Scrobble, config: &DiscordConfig) -> Option<String> {
+        entry_for_scrobble(scrobble, config).map(|entry| entry.title)
+    }
+
+    #[test]
+    fn scrobble_gets_the_entry_of_the_file_or_of_the_deepest_folder() {
+        let mut config = config(&[(r"F:\Anime\Show\OVA", FILE_NAME)]);
+        config.folders.push(anilist_folder(r"F:\Anime", "Outer"));
+        config
+            .folders
+            .push(anilist_folder(r"F:\Anime\Show", "Season"));
+        config.files = vec![
+            own_entry(r"F:\Anime\Show\OP.mkv", "Opening"),
+            own_entry(r"F:\Private\a.mkv", "Removed folder"),
+        ];
+        // Switched off, Discord shows nothing, but the data is still worth saving.
+        config.enabled = false;
+        let mut scrobble = Scrobble::new(String::new(), None, false, None, None);
+        scrobble.source = Some(SourceKind::File);
+        for (location, expected) in [
+            (r"F:\Anime\a.mkv", Some("Outer")),
+            (r"F:\Anime\Show\a.mkv", Some("Season")),
+            (r"f:\anime\SHOW\op.mkv", Some("Opening")),
+            // the deepest folder decides, also without an entry
+            (r"F:\Anime\Show\OVA\a.mkv", None),
+            (r"F:\Private\a.mkv", None),
+        ] {
+            scrobble.location = Some(location.to_string());
+            scrobble.file_name = last_part(location);
+            let title = saved_title(&scrobble, &config);
+            assert_eq!(title.as_deref(), expected, "{location}");
+        }
+
+        scrobble.location = Some(r"F:\Anime\a.mkv".to_string());
+        scrobble.file_name = "other.mkv".to_string();
+        assert_eq!(saved_title(&scrobble, &config), None, "another file");
+        scrobble.file_name = "a.mkv".to_string();
+        assert!(saved_title(&scrobble, &config).is_some());
+        for source in [None, Some(SourceKind::Stream), Some(SourceKind::Disc)] {
+            scrobble.source = source;
+            assert_eq!(saved_title(&scrobble, &config), None);
+        }
+        scrobble.source = Some(SourceKind::File);
+        scrobble.location = None;
+        assert_eq!(saved_title(&scrobble, &config), None);
+    }
+
+    #[test]
+    fn anilist_template_alone_shows_only_files_with_an_entry() {
+        let mut config = config(&[(r"F:\Anime", FILE_NAME), (r"F:\Anime\Openings", ANILIST)]);
         config.files = vec![own_entry(r"F:\Anime\Openings\OP1.mkv", "Opening")];
         assert!(content(r"F:\Anime\Openings\OP1.mkv", &config).is_some());
         for other in [
@@ -720,7 +847,7 @@ mod tests {
 
     #[test]
     fn entry_of_a_file_is_found_by_any_spelling() {
-        let mut config = config(&[(r"F:\Anime", ShownText::PerFile)]);
+        let mut config = config(&[(r"F:\Anime", ANILIST)]);
         config.files = vec![own_entry(r"F:\Anime\Żółw OP.mkv", "Opening")];
         for location in [
             r"f:\ANIME\ŻÓŁW op.MKV",
@@ -733,7 +860,7 @@ mod tests {
 
     #[test]
     fn entry_of_a_file_does_not_go_around_the_rules() {
-        let mut config = config(&[(r"F:\Anime", ShownText::FileName)]);
+        let mut config = config(&[(r"F:\Anime", FILE_NAME)]);
         for location in [
             r"F:\Private\a1.mkv",
             r"F:\Anime2\a1.mkv",

@@ -111,6 +111,35 @@ const MIGRATION_STEPS: &[M] = &[
         DROP TABLE discord_folders;
         ALTER TABLE discord_folders_new RENAME TO discord_folders;",
     ),
+    // v6 (#37) — templates instead of the choice in `shown_text`, so that Discord shows the same as
+    // before. `name_regex` is the old `episode_regex`, NULL = the default one; `line2` NULL = none.
+    // Only 'anilist' keeps the entry of the folder: the others did not show it, and the templates
+    // would. In `scrobbles`, the AniList entry at the time of the play. Not a foreign key: a broken
+    // one would make `WriteQueue` give the scrobble up.
+    M::up(
+        "ALTER TABLE scrobbles ADD COLUMN anilist_id    INTEGER;
+        ALTER TABLE scrobbles ADD COLUMN anilist_title TEXT;
+        CREATE TABLE discord_folders_new (
+            path       TEXT PRIMARY KEY NOT NULL,
+            anilist_id INTEGER REFERENCES anilist_entries (id),
+            name_regex TEXT,
+            line1      TEXT NOT NULL CHECK (line1 <> ''),
+            line2      TEXT
+        );
+        INSERT INTO discord_folders_new (path, anilist_id, name_regex, line1, line2)
+            SELECT path,
+                   CASE shown_text WHEN 'anilist' THEN anilist_id END,
+                   episode_regex,
+                   CASE shown_text
+                       WHEN 'file_name' THEN '{{ anilist or file }}'
+                       WHEN 'title' THEN '{{ anilist or title }}'
+                       ELSE '{{ anilist }}'
+                   END,
+                   CASE shown_text WHEN 'anilist' THEN 'Episode {{ index }}' END
+            FROM discord_folders;
+        DROP TABLE discord_folders;
+        ALTER TABLE discord_folders_new RENAME TO discord_folders;",
+    ),
 ];
 
 pub const MIGRATIONS: Migrations = Migrations::from_slice(MIGRATION_STEPS);
@@ -236,6 +265,7 @@ pub(crate) fn open_in_memory() -> Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::anilist::AnilistEntry;
 
     fn user_version(conn: &Connection) -> i64 {
         conn.pragma_query_value(None, "user_version", |row| row.get(0))
@@ -250,7 +280,7 @@ mod tests {
     #[test]
     fn fresh_database_gets_the_newest_schema() {
         let conn = open_in_memory();
-        assert_eq!(user_version(&conn), 5);
+        assert_eq!(user_version(&conn), 6);
 
         let columns: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info('scrobbles') ORDER BY cid")
@@ -273,7 +303,9 @@ mod tests {
                 "source",
                 "location",
                 "live",
-                "player"
+                "player",
+                "anilist_id",
+                "anilist_title"
             ]
         );
 
@@ -349,7 +381,7 @@ mod tests {
         assert_eq!(user_version(&conn), 1);
 
         migrate(&mut conn).unwrap();
-        assert_eq!(user_version(&conn), 5);
+        assert_eq!(user_version(&conn), 6);
         let rows = scrobbles::list(&conn, &filters::Filters::default()).unwrap();
         let a = scrobbles::ScrobbleModel {
             id: "0a1b2c3d-0000-0000-0000-000000000001".into(),
@@ -389,13 +421,24 @@ mod tests {
                  '2026-12-01T12:16:00.000Z', 91.0, 90.0, 1, 'file', 'F:\a.mkv', 0, 'mpv');",
         )
         .unwrap();
-        let before = scrobbles::list(&conn, &filters::Filters::default()).unwrap();
-
         migrate(&mut conn).unwrap();
-        assert_eq!(user_version(&conn), 5);
+        assert_eq!(user_version(&conn), 6);
         let after = scrobbles::list(&conn, &filters::Filters::default()).unwrap();
-        assert_eq!(after.len(), 1);
-        assert_eq!(after, before);
+        let expected = scrobbles::ScrobbleModel {
+            id: "0a1b2c3d-0000-0000-0000-000000000001".into(),
+            file_name: "a.mkv".into(),
+            title: Some("A".into()),
+            in_repeat: true,
+            video_duration: Some(91),
+            scrobble_duration: Some(90),
+            played_at: Some("2026-12-01T12:15:01.000Z".into()),
+            created_at: "2026-12-01T12:16:00.000Z".into(),
+            source: Some(crate::media_source::SourceKind::File),
+            location: Some(r"F:\a.mkv".into()),
+            live: Some(false),
+            player: Some(crate::media_source::Player::Mpv),
+        };
+        assert_eq!(after, [expected]);
         let config = discord::load(&conn).unwrap();
         assert!(config.enabled && config.folders.is_empty());
     }
@@ -411,18 +454,19 @@ mod tests {
         .unwrap();
 
         migrate(&mut conn).unwrap();
-        assert_eq!(user_version(&conn), 5);
+        assert_eq!(user_version(&conn), 6);
         let config = discord::load(&conn).unwrap();
         assert!(!config.enabled);
-        let folder = |path: &str, shown_text| discord::DiscordFolder {
+        let folder = |path: &str, line1: &str| discord::DiscordFolder {
             path: path.to_string(),
-            shown_text,
             anilist: None,
-            episode_regex: config.default_episode_regex.clone(),
+            name_regex: config.default_name_regex.clone(),
+            line1: line1.to_string(),
+            line2: String::new(),
         };
         let expected = [
-            folder(r"F:\Films", discord::ShownText::FileName),
-            folder(r"F:\Żółć", discord::ShownText::Title),
+            folder(r"F:\Films", "{{ anilist or file }}"),
+            folder(r"F:\Żółć", "{{ anilist or title }}"),
         ];
         assert_eq!(config.folders, expected);
     }
@@ -441,36 +485,102 @@ mod tests {
               UPDATE discord_settings SET enabled = 0;",
         )
         .unwrap();
-        // Read as plain text, the same way before and after: `discord::load` needs the tables of v5.
-        let rows = |conn: &Connection| -> Vec<String> {
-            let sql = "SELECT concat_ws('|', path, shown_text, ifnull(anilist_id, 'NULL'),
-                           ifnull(episode_regex, 'NULL')) FROM discord_folders
-                       UNION ALL
-                       SELECT concat_ws('|', id, title, ifnull(cover_url, 'NULL'), fetched_at)
-                       FROM anilist_entries";
-            let mut statement = conn.prepare(sql).unwrap();
-            let rows = statement.query_map([], |row| row.get(0)).unwrap();
-            rows.collect::<Result<_, _>>().unwrap()
-        };
-        let before = rows(&conn);
-        assert_eq!(before.len(), 5);
 
         migrate(&mut conn).unwrap();
-        assert_eq!(user_version(&conn), 5);
-        assert_eq!(rows(&conn), before);
+        assert_eq!(user_version(&conn), 6);
         let config = discord::load(&conn).unwrap();
         assert!(!config.enabled && config.files.is_empty());
-        discord::set_folder_text(&conn, r"F:\c", discord::ShownText::PerFile).unwrap();
+        let rows: Vec<(&str, &str)> = config
+            .folders
+            .iter()
+            .map(|folder| (folder.path.as_str(), folder.name_regex.as_str()))
+            .collect();
+        let default_regex = config.default_name_regex.as_str();
+        assert_eq!(
+            rows,
+            [
+                (r"F:\a", default_regex),
+                (r"F:\b", ""),
+                (r"F:\c", r"#(\d+)")
+            ]
+        );
+        assert_eq!(anilist_titles(&conn), ["Season", "Kept for later"]);
+    }
+
+    fn anilist_titles(conn: &Connection) -> Vec<String> {
+        let mut statement = conn
+            .prepare("SELECT title FROM anilist_entries ORDER BY id")
+            .unwrap();
+        let titles = statement.query_map([], |row| row.get(0)).unwrap();
+        titles.collect::<Result<_, _>>().unwrap()
+    }
+
+    /// Every old mode, with an entry (kept for later in all but `anilist`) and with every kind of
+    /// pattern. Discord has to show the same as before.
+    #[test]
+    fn migration_from_v5_turns_the_modes_into_templates() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        MIGRATIONS.to_version(&mut conn, 5).unwrap();
+        conn.execute_batch(
+            r"INSERT INTO anilist_entries VALUES
+                (1, 'Season', 'https://s4.anilist.co/a.jpg', '2026-12-30T18:00:00.000Z'),
+                (2, 'Opening', NULL, '2026-12-30T18:00:00.000Z');
+              INSERT INTO discord_folders VALUES
+                ('F:\a', 'file_name', NULL, NULL), ('F:\b', 'file_name', 1, '#(\d+)'),
+                ('F:\c', 'title', 1, ''), ('F:\d', 'per_file', 1, NULL),
+                ('F:\e', 'anilist', 1, NULL), ('F:\f', 'anilist', 1, ''),
+                ('F:\g', 'anilist', 1, '#(\d+)');
+              INSERT INTO discord_files VALUES ('F:\a\OP.mkv', 2);",
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        assert_eq!(user_version(&conn), 6);
+        let config = discord::load(&conn).unwrap();
+        let season = AnilistEntry {
+            id: 1,
+            title: "Season".to_string(),
+            cover_url: Some("https://s4.anilist.co/a.jpg".to_string()),
+        };
+        let folder = |path: &str, has_entry: bool, regex: &str, line1: &str, line2: &str| {
+            discord::DiscordFolder {
+                path: path.to_string(),
+                anilist: has_entry.then(|| season.clone()),
+                name_regex: regex.to_string(),
+                line1: line1.to_string(),
+                line2: line2.to_string(),
+            }
+        };
+        let default_regex = config.default_name_regex.as_str();
+        let (file, title, anilist) = (
+            "{{ anilist or file }}",
+            "{{ anilist or title }}",
+            "{{ anilist }}",
+        );
+        let episode = "Episode {{ index }}";
+        let expected = [
+            folder(r"F:\a", false, default_regex, file, ""),
+            folder(r"F:\b", false, r"#(\d+)", file, ""),
+            folder(r"F:\c", false, "", title, ""),
+            folder(r"F:\d", false, default_regex, anilist, ""),
+            folder(r"F:\e", true, default_regex, anilist, episode),
+            folder(r"F:\f", true, "", anilist, episode),
+            folder(r"F:\g", true, r"#(\d+)", anilist, episode),
+        ];
+        assert_eq!(config.folders, expected);
+        assert_eq!(config.files.len(), 1);
+        assert_eq!(config.files[0].anilist.title, "Opening");
+        assert_eq!(anilist_titles(&conn), ["Season", "Opening"]);
     }
 
     #[test]
     fn discord_tables_accept_only_known_values() {
         let conn = open_in_memory();
         for sql in [
-            "INSERT INTO discord_folders (path, shown_text) VALUES ('F:', 'fileName')",
-            // AniList without an entry, and an entry that does not exist
-            "INSERT INTO discord_folders (path, shown_text) VALUES ('F:', 'anilist')",
-            "INSERT INTO discord_folders (path, shown_text, anilist_id) VALUES ('F:', 'anilist', 1)",
+            "INSERT INTO discord_folders (path) VALUES ('F:')",
+            "INSERT INTO discord_folders (path, line1) VALUES ('F:', '')",
+            // an entry that does not exist
+            "INSERT INTO discord_folders (path, line1, anilist_id) VALUES ('F:', 'a', 1)",
             "INSERT INTO discord_files VALUES ('F:\\a.mkv', 1)",
             "INSERT INTO discord_files VALUES ('F:\\a.mkv', NULL)",
             "INSERT INTO discord_settings VALUES (2, 1)",

@@ -1,16 +1,15 @@
-import type { AnilistEntry, DiscordConfig } from '@/types/discord'
+import type { AnilistEntry, DiscordConfig, FolderForm, FolderPreview } from '@/types/discord'
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   fetchAnilistEntry,
   getDiscordConfig,
   onDiscordChanged,
-  previewEpisodes,
+  previewDiscordFolder,
   removeDiscordFile,
   setDiscordEnabled,
   setDiscordFileAnilist,
-  setDiscordFolderAnilist,
-  setDiscordFolderText,
+  setDiscordFolder,
 } from '@/services/tauri'
 import { useDiscordStore } from '../discord'
 
@@ -20,13 +19,12 @@ vi.mock('@/services/tauri', () => ({
   getDiscordConfig: vi.fn(),
   logError: vi.fn(),
   onDiscordChanged: vi.fn(),
-  previewEpisodes: vi.fn(),
+  previewDiscordFolder: vi.fn(),
   removeDiscordFile: vi.fn(),
   removeDiscordFolder: vi.fn(),
   setDiscordEnabled: vi.fn(),
   setDiscordFileAnilist: vi.fn(),
-  setDiscordFolderAnilist: vi.fn(),
-  setDiscordFolderText: vi.fn(),
+  setDiscordFolder: vi.fn(),
 }))
 
 const on: DiscordConfig = {
@@ -34,15 +32,24 @@ const on: DiscordConfig = {
   folders: [
     {
       path: 'F:\\Anime',
-      shownText: 'fileName',
       anilist: null,
-      episodeRegex: 'E(\\d+)',
+      nameRegex: 'E(\\d+)',
+      line1: '{{ anilist or file }}',
+      line2: '',
     },
   ],
   files: [],
-  defaultEpisodeRegex: 'E(\\d+)',
+  defaultNameRegex: 'E(\\d+)',
 }
 const off: DiscordConfig = { ...on, enabled: false }
+
+const entry: AnilistEntry = { id: 101633, title: 'BanG Dream! 2nd Season', coverUrl: null }
+const form: FolderForm = {
+  anilist: entry,
+  nameRegex: '',
+  line1: '{{ anilist }}',
+  line2: '',
+}
 
 describe('useDiscordStore', () => {
   let emit: (config: DiscordConfig) => void
@@ -90,25 +97,15 @@ describe('useDiscordStore', () => {
     expect(store.loadError).toBeNull()
   })
 
-  it('changes only when the event comes', async () => {
+  it.each([entry, null])('saves a folder, which changes only when the event comes: %j', async (anilist) => {
     const store = useDiscordStore()
     await store.start()
-    await store.setFolderText('F:\\Anime', 'title')
-    expect(setDiscordFolderText).toHaveBeenCalledWith('F:\\Anime', 'title')
-    expect(store.config).toEqual(on)
-  })
-
-  it('saves an AniList entry, which also changes only when the event comes', async () => {
-    const entry: AnilistEntry = { id: 101633, title: 'BanG Dream! 2nd Season', coverUrl: null }
-    const store = useDiscordStore()
-    await store.start()
-    await store.setFolderAnilist('F:\\Anime', entry, '')
-    expect(setDiscordFolderAnilist).toHaveBeenCalledWith('F:\\Anime', entry, '')
+    await store.setFolder('F:\\Anime', { ...form, anilist })
+    expect(setDiscordFolder).toHaveBeenCalledExactlyOnceWith('F:\\Anime', { ...form, anilist })
     expect(store.config).toEqual(on)
   })
 
   it('saves and removes the entry of a file, which also changes only when the event comes', async () => {
-    const entry: AnilistEntry = { id: 101633, title: 'BanG Dream! 2nd Season', coverUrl: null }
     const store = useDiscordStore()
     await store.start()
     await store.setFileAnilist('F:\\Anime\\OP.mkv', entry)
@@ -118,20 +115,28 @@ describe('useDiscordStore', () => {
     expect(store.config).toEqual(on)
   })
 
-  it('passes on the answers for the AniList form without keeping them', async () => {
-    const entry: AnilistEntry = { id: 101633, title: 'BanG Dream! 2nd Season', coverUrl: null }
-    const preview = {
+  it('passes on the answers for the forms without keeping them', async () => {
+    const preview: FolderPreview = {
+      nameRegexError: null,
+      line1Error: null,
+      line2Error: null,
+      groups: [],
       files: [
-        { name: 'a - 02.mkv', episode: 2 },
+        {
+          name: 'a - 02.mkv',
+          index: 2,
+          line1: entry.title,
+          line2: null,
+        },
       ],
     }
     vi.mocked(fetchAnilistEntry).mockResolvedValue(entry)
-    vi.mocked(previewEpisodes).mockResolvedValue(preview)
+    vi.mocked(previewDiscordFolder).mockResolvedValue(preview)
     const store = useDiscordStore()
     await store.start()
     await expect(store.fetchEntry('101633')).resolves.toEqual(entry)
-    await expect(store.previewFolder('F:\\Anime', '(1)')).resolves.toEqual(preview)
-    expect(previewEpisodes).toHaveBeenCalledWith('F:\\Anime', '(1)')
+    await expect(store.previewFolder('F:\\Anime', form)).resolves.toEqual(preview)
+    expect(previewDiscordFolder).toHaveBeenCalledWith('F:\\Anime', form)
     expect(store.config).toEqual(on)
   })
 

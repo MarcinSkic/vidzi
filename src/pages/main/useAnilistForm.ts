@@ -15,6 +15,8 @@ interface AnilistFormOptions {
   owners: () => EntryOwner[]
   fetchEntry: (link: string) => Promise<AnilistEntry>
   save: (entry: AnilistEntry) => Promise<void>
+  /** Given only when the entry is optional: saves the rest of the form. */
+  saveWithoutEntry?: () => Promise<void>
   onFetched: () => void
   onSaved: () => void
 }
@@ -28,6 +30,7 @@ export function useAnilistForm({
   owners,
   fetchEntry,
   save,
+  saveWithoutEntry,
   onFetched,
   onSaved,
 }: AnilistFormOptions) {
@@ -47,14 +50,20 @@ export function useAnilistForm({
   /** The link that gave the current entry. */
   const entryLink = shallowRef(link.value)
 
-  /** Saving now would save the old entry, although the field shows a link to another one. */
+  const isEntryOptional = saveWithoutEntry !== undefined
+
+  /** Saving now would save the old entry, or none, although the field shows a link to another one. */
   const isLinkUnused = computed(() => {
     const typed = link.value.trim()
-    return entry.value !== null && typed !== '' && typed !== entryLink.value
+    return (entry.value !== null || isEntryOptional) && typed !== '' && typed !== entryLink.value
   })
 
-  const canSave = computed(() =>
-    entry.value !== null && !isFetching.value && !isTitleTooShort.value && !isLinkUnused.value)
+  const canSave = computed(() => {
+    const isEntryReady = entry.value === null
+      ? isEntryOptional
+      : !isTitleTooShort.value
+    return isEntryReady && !isFetching.value && !isLinkUnused.value
+  })
 
   /** What the form has put into the title field; anything else there comes from the user. */
   let filledTitle = title.value
@@ -97,6 +106,22 @@ export function useAnilistForm({
     isFetching.value = false
   }
 
+  /** Leaves the form without an entry; nothing is saved yet. A fetch under way no longer counts. */
+  function removeEntry(): void {
+    if (isSaving.value)
+      return
+    latestFetch++
+    isFetching.value = false
+    fetchError.value = null
+    saveError.value = null
+    link.value = ''
+    entryLink.value = ''
+    title.value = ''
+    filledTitle = ''
+    hasFetched = false
+    entry.value = null
+  }
+
   /**
    * What the user has not changed here is taken as it is saved now: another form with the same
    * entry may have changed it since this one was opened.
@@ -114,18 +139,24 @@ export function useAnilistForm({
     }
   }
 
+  /** The entry as it would be saved now. */
+  const currentEntry = computed(() => entry.value && entryToSave(entry.value))
+
   async function submit(): Promise<void> {
-    if (entry.value === null || !canSave.value || isSaving.value)
+    if (!canSave.value || isSaving.value)
       return
     isSaving.value = true
     saveError.value = null
     try {
-      await save(entryToSave(entry.value))
+      if (currentEntry.value !== null)
+        await save(currentEntry.value)
+      else
+        await saveWithoutEntry?.()
       if (!isClosed)
         onSaved()
     }
     catch (error) {
-      logError('Saving an AniList entry failed')
+      logError('Saving the Discord settings of a folder or file failed')
       saveError.value = errorMessage(error)
     }
     finally {
@@ -141,6 +172,7 @@ export function useAnilistForm({
   return {
     link,
     entry,
+    currentEntry,
     title,
     isFetching,
     fetchError,
@@ -150,6 +182,7 @@ export function useAnilistForm({
     isLinkUnused,
     canSave,
     fetchFromAnilist,
+    removeEntry,
     submit,
   }
 }

@@ -1,7 +1,6 @@
 <script setup lang="ts">
-import type { ShownText } from '@/types/discord'
 import { FolderPlus } from '@lucide/vue'
-import { computed, ref, useTemplateRef } from 'vue'
+import { ref, useTemplateRef } from 'vue'
 import { toast } from 'vue-sonner'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -16,8 +15,6 @@ const discord = useDiscordStore()
 const foldersHeading = useTemplateRef('foldersHeading')
 
 const isAdding = ref(false)
-
-const isTitleUsed = computed(() => discord.config?.folders.some(folder => folder.shownText === 'title') ?? false)
 
 async function setEnabled(enabled: boolean): Promise<void> {
   try {
@@ -47,17 +44,6 @@ async function addFolders(): Promise<void> {
   }
   finally {
     isAdding.value = false
-  }
-}
-
-async function setFolderText(path: string, shownText: ShownText): Promise<void> {
-  try {
-    await discord.setFolderText(path, shownText)
-  }
-  catch (error) {
-    // Without the message, as above.
-    logError('Changing the text of a Discord folder failed')
-    toast.error(`Could not change the folder: ${errorMessage(error)}`)
   }
 }
 
@@ -92,10 +78,11 @@ async function removeFolder(path: string): Promise<void> {
         <span aria-hidden="true" class="text-sm text-muted-foreground">{{ discord.config.enabled ? 'On' : 'Off' }}</span>
       </div>
       <p id="discord-explanation" class="text-sm text-muted-foreground">
-        While a file plays, your Discord profile shows its name, its title, or the anime from AniList
-        that you choose for the folder, with its cover and the episode number. Only files from the
-        folders below and their subfolders are shown. For a folder inside another, the setting of the
-        inner one applies. An AniList entry set for a single file goes before the setting of its folder.
+        While a file plays, your Discord profile shows one or two lines of text, made from the name of
+        the file, its title, or the anime from AniList that you choose for the folder, with its cover.
+        Only files from the folders below and their subfolders are shown. For a folder inside another,
+        the setting of the inner one applies. A single file can have its own AniList entry, which goes
+        before the one of its folder: right-click a scrobble in History.
       </p>
     </div>
 
@@ -119,15 +106,11 @@ async function removeFolder(path: string): Promise<void> {
           v-for="folder in discord.config.folders"
           :key="folder.path"
           :folder="folder"
-          @select-text="shownText => setFolderText(folder.path, shownText)"
           @remove="removeFolder(folder.path)"
         />
       </ul>
       <p v-else class="rounded-md border px-3 py-6 text-center text-sm text-muted-foreground">
         No folders yet. Nothing is shown on Discord until you add one.
-      </p>
-      <p v-if="isTitleUsed" class="text-sm text-muted-foreground">
-        In folders set to Title, files without a title are not shown.
       </p>
     </section>
   </div>

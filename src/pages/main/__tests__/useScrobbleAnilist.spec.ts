@@ -14,13 +14,14 @@ const config: DiscordConfig = {
   folders: [
     {
       path: 'F:\\Anime',
-      shownText: 'anilist',
       anilist: entry,
-      episodeRegex: '',
+      nameRegex: '',
+      line1: '{{ anilist or file }}',
+      line2: '',
     },
   ],
   files: [],
-  defaultEpisodeRegex: '',
+  defaultNameRegex: '',
 }
 
 function scrobble(location: string | null): ScrobbleModel {

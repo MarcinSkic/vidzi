@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use tauri::{AppHandle, State};
 
 use crate::anilist::{self, AnilistEntry};
-use crate::db::discord::{DiscordConfig, ShownText};
+use crate::db::discord::{DiscordConfig, FolderForm};
 use crate::db::filters::{self, Filters};
 use crate::db::paging::{PageRequest, PageResult};
 use crate::db::scrobbles::{
@@ -20,7 +20,7 @@ use crate::db::scrobbles::{
     ScrobbleModel, ScrobblesByPeriod, TotalTime,
 };
 use crate::db::{self, csv_import, with_db};
-use crate::discord::preview::EpisodePreview;
+use crate::discord::preview::FolderPreview;
 use crate::discord::state::{self, DiscordState};
 use crate::error::AppError;
 use crate::paths::AppDirs;
@@ -68,14 +68,15 @@ pub async fn add_discord_folders(app: AppHandle, paths: Vec<String>) -> Result<(
     state::add_folders(&app, paths).await
 }
 
-/// What is shown for the files of the folder. AniList only when the folder already has an entry.
+/// Saves the form of a folder: its AniList entry, the file name regex and the templates of both lines.
+/// The title belongs to the entry, so it changes in all folders and files with the same one.
 #[tauri::command]
-pub async fn set_discord_folder_text(
+pub async fn set_discord_folder(
     app: AppHandle,
     path: String,
-    shown_text: ShownText,
+    form: FolderForm,
 ) -> Result<(), AppError> {
-    state::set_folder_text(&app, path, shown_text).await
+    state::set_folder(&app, path, form).await
 }
 
 #[tauri::command]
@@ -90,19 +91,7 @@ pub async fn fetch_anilist_entry(link: String) -> Result<AnilistEntry, AppError>
     anilist::fetch(&link).await
 }
 
-/// Saves the form of a folder and switches the folder to AniList. The title belongs to the entry,
-/// so it changes in all folders and files with the same one.
-#[tauri::command]
-pub async fn set_discord_folder_anilist(
-    app: AppHandle,
-    path: String,
-    entry: AnilistEntry,
-    episode_regex: String,
-) -> Result<(), AppError> {
-    state::set_folder_anilist(&app, path, entry, episode_regex).await
-}
-
-/// Gives a single file its own entry, which goes before the setting of its folder. The file has to be
+/// Gives a single file its own entry, which goes before the one of its folder. The file has to be
 /// inside a folder from the list. The title belongs to the entry here too.
 #[tauri::command]
 pub async fn set_discord_file_anilist(
@@ -113,20 +102,21 @@ pub async fn set_discord_file_anilist(
     state::set_file_anilist(&app, path, entry).await
 }
 
-/// From now on the setting of the folder decides about the file again.
+/// From now on the entry of the folder, if any, counts for the file again.
 #[tauri::command]
 pub async fn remove_discord_file(app: AppHandle, path: String) -> Result<(), AppError> {
     state::remove_file(&app, path).await
 }
 
-/// The videos directly in a folder from the list, with the episode numbers that `regex` finds.
+/// The videos directly in a folder from the list, with what the form would show for them. A mistake
+/// in the form is not an error here: it comes back next to the field it is about.
 #[tauri::command]
-pub async fn preview_episodes(
+pub async fn preview_discord_folder(
     app: AppHandle,
     path: String,
-    regex: String,
-) -> Result<EpisodePreview, AppError> {
-    state::preview_episodes(&app, &path, regex).await
+    form: FolderForm,
+) -> Result<FolderPreview, AppError> {
+    state::preview_folder(&app, &path, form).await
 }
 
 /// One page of the history. Without `page`: the first 100 rows; without `sort`: newest first.
