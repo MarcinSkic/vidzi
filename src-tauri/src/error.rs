@@ -63,19 +63,32 @@ pub enum AppError {
     #[error("this folder is no longer on the list")]
     DiscordFolderNotFound,
 
-    #[error("choose the AniList entry of this folder first")]
-    DiscordFolderWithoutAnilist,
-
     /// Without the path, so that it cannot get into the log.
     #[error(
         "only a file inside one of the folders on the Discord list can have its own AniList entry"
     )]
     DiscordFileOutsideFolders,
 
-    #[error(
-        "the episode pattern needs a group in round brackets around the number, e.g. \"E(\\d+)\""
-    )]
+    #[error("the name pattern needs a group in round brackets around the number, e.g. \"E(\\d+)\"")]
     EpisodeRegexWithoutGroup,
+
+    #[error(
+        "a group in the name pattern cannot be called \"{0}\", templates use this name already"
+    )]
+    ReservedGroupName(String),
+
+    #[error("the first line cannot be empty")]
+    EmptyFirstLine,
+
+    #[error("the template is too long")]
+    TemplateTooLong,
+
+    /// Shown in the window only, like the one below: both can quote the template.
+    #[error("invalid template: {0}")]
+    InvalidTemplate(String),
+
+    #[error("unknown field \"{name}\"; available: {available}")]
+    UnknownTemplateField { name: String, available: String },
 
     #[error(
         "this is not a link to an anime on AniList (it should look like https://anilist.co/anime/101633)"

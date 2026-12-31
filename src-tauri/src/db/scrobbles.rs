@@ -35,6 +35,10 @@ pub struct Scrobble {
     pub live: Option<bool>,
     /// `None` for CSV imports and rows from before this column.
     pub player: Option<Player>,
+    /// The number and the title of the AniList entry that the file or its folder had (#37); `None`
+    /// without one.
+    pub anilist_id: Option<i64>,
+    pub anilist_title: Option<String>,
 }
 
 impl Scrobble {
@@ -60,6 +64,8 @@ impl Scrobble {
             location: None,
             live: None,
             player: None,
+            anilist_id: None,
+            anilist_title: None,
         }
     }
 }
@@ -179,8 +185,8 @@ pub struct ScrobblesByPeriod {
 pub fn insert(conn: &Connection, scrobble: &Scrobble) -> Result<(), AppError> {
     conn.execute(
         "INSERT INTO scrobbles (id, file_name, title, played_at, created_at, video_duration, scrobble_duration, in_repeat,
-                                source, location, live, player)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                                source, location, live, player, anilist_id, anilist_title)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             scrobble.id,
             scrobble.file_name,
@@ -194,6 +200,8 @@ pub fn insert(conn: &Connection, scrobble: &Scrobble) -> Result<(), AppError> {
             scrobble.location,
             scrobble.live,
             scrobble.player,
+            scrobble.anilist_id,
+            scrobble.anilist_title,
         ],
     )?;
     Ok(())
@@ -206,8 +214,8 @@ pub fn insert_or_set_duration(conn: &Connection, scrobble: &Scrobble) -> Result<
     // `excluded` is SQLite's name for the row that could not be inserted.
     conn.execute(
         "INSERT INTO scrobbles (id, file_name, title, played_at, created_at, video_duration, scrobble_duration, in_repeat,
-                                source, location, live, player)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                                source, location, live, player, anilist_id, anilist_title)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
          ON CONFLICT (id) DO UPDATE
          SET scrobble_duration = COALESCE(excluded.scrobble_duration, scrobble_duration)",
         params![
@@ -223,6 +231,8 @@ pub fn insert_or_set_duration(conn: &Connection, scrobble: &Scrobble) -> Result<
             scrobble.location,
             scrobble.live,
             scrobble.player,
+            scrobble.anilist_id,
+            scrobble.anilist_title,
         ],
     )?;
     Ok(())
@@ -309,7 +319,7 @@ pub const DEFAULT_FILES_SORT: FilesSort = Sort {
 
 /// Column list read by [`read_scrobble`].
 const SCROBBLE_SELECT: &str = "SELECT id, file_name, title, in_repeat, video_duration, scrobble_duration, played_at, created_at,
-            source, location, live, player
+            source, location, live, player, anilist_id, anilist_title
      FROM scrobbles";
 
 /// AVG skips NULLs, so `CASE … END` without ELSE leaves zero durations out of the average.
@@ -529,6 +539,8 @@ fn read_scrobble(row: &Row) -> rusqlite::Result<Scrobble> {
         location: row.get(9)?,
         live: row.get(10)?,
         player: row.get(11)?,
+        anilist_id: row.get(12)?,
+        anilist_title: row.get(13)?,
     })
 }
 
@@ -876,7 +888,7 @@ mod tests {
         conn.execute_batch(
             r"INSERT INTO scrobbles VALUES ('0a1b2c3d-0000-0000-0000-000000000001', 'a.mkv', 'A',
                 '2026-12-01T12:15:01.000Z', '2026-12-01T12:16:00.000Z', 91.7, 90.9, 1,
-                'file', 'F:\Films\a.mkv', 0, 'mpv');",
+                'file', 'F:\Films\a.mkv', 0, 'mpv', 1, 'Season');",
         )
         .unwrap();
         let rows = list(&conn, &Filters::default()).unwrap();
@@ -910,7 +922,19 @@ mod tests {
             scrobble.location = Some("http://example.com/a.mp4".into());
             scrobble.live = Some(true);
             scrobble.player = Some(Player::Vlc);
+            scrobble.anilist_id = Some(101633);
+            scrobble.anilist_title = Some("Season".into());
             insert_row(&conn, &scrobble).unwrap();
+
+            // The window does not get these two yet.
+            let anilist: (i64, String) = conn
+                .query_row(
+                    "SELECT anilist_id, anilist_title FROM scrobbles",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(anilist, (101633, "Season".to_string()));
 
             let rows = list(&conn, &Filters::default()).unwrap();
             assert_eq!(rows, vec![ScrobbleModel::from(scrobble)]);

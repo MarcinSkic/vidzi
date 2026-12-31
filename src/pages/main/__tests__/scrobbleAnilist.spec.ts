@@ -9,9 +9,10 @@ const config: DiscordConfig = {
   folders: [
     {
       path: 'F:\\Anime',
-      shownText: 'fileName',
       anilist: null,
-      episodeRegex: '',
+      nameRegex: '',
+      line1: '{{ anilist or file }}',
+      line2: '',
     },
   ],
   files: [
@@ -25,7 +26,7 @@ const config: DiscordConfig = {
       anilist: { id: 2, title: 'Ending', coverUrl: null },
     },
   ],
-  defaultEpisodeRegex: '',
+  defaultNameRegex: '',
 }
 
 function scrobble(location: string | null, source: ScrobbleModel['source'] = 'file'): ScrobbleModel {

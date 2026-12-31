@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 
 use rusqlite::{Connection, ErrorCode};
 
+use crate::anilist::AnilistEntry;
 use crate::db::scrobbles::{self, Scrobble};
 use crate::error::AppError;
 use crate::time::format_utc;
@@ -59,6 +60,8 @@ impl PendingWrite {
                     "location": scrobble.location,
                     "live": scrobble.live.map(i32::from),
                     "player": scrobble.player,
+                    "anilist_id": scrobble.anilist_id,
+                    "anilist_title": scrobble.anilist_title,
                 });
                 format!("new scrobble {columns}")
             }
@@ -110,6 +113,22 @@ impl WriteQueue {
                 id,
                 seconds: new_seconds,
             }),
+        }
+    }
+
+    /// Adds the AniList entry to the scrobbles that have no row yet. To be called before every
+    /// `flush`. `entry_of` knows which file has which one. An entry once filled in stays,
+    /// whatever changes in the settings. A scrobble without one is asked about again at every attempt,
+    /// so it still gets an entry chosen while it waits.
+    pub fn fill_anilist(&mut self, entry_of: impl Fn(&Scrobble) -> Option<AnilistEntry>) {
+        for write in &mut self.pending {
+            if let PendingWrite::Insert(scrobble) = write
+                && scrobble.anilist_id.is_none()
+                && let Some(entry) = entry_of(scrobble)
+            {
+                scrobble.anilist_id = Some(entry.id);
+                scrobble.anilist_title = Some(entry.title);
+            }
         }
     }
 
@@ -187,6 +206,8 @@ mod tests {
             location: Some(format!(r"F:\Films\{id}.mkv")),
             live: None,
             player: Some(Player::Vlc),
+            anilist_id: None,
+            anilist_title: None,
         }
     }
 
@@ -298,6 +319,40 @@ mod tests {
         assert_eq!(watched(&conn), [("a".to_string(), Some(40))]);
     }
 
+    /// As the service does it: filled in before each attempt.
+    #[test]
+    fn anilist_entry_is_filled_in_and_kept_until_a_retry_works() {
+        let conn = open_in_memory();
+        block_writes(&conn, true);
+        let entry = |title: &str| {
+            Some(AnilistEntry {
+                id: 1,
+                title: title.to_string(),
+                cover_url: None,
+            })
+        };
+        let mut queue = WriteQueue::new();
+        queue.push_insert(scrobble("a"));
+        queue.push_insert(scrobble("b"));
+        queue.push_duration("c".to_string(), 20.0);
+        queue.fill_anilist(|scrobble| entry("Season").filter(|_| scrobble.id == "a"));
+        assert!(queue.flush(&conn).error.is_some());
+
+        // Changed in the window in the meantime: only the one without an entry gets it.
+        block_writes(&conn, false);
+        queue.fill_anilist(|_| entry("Other"));
+        assert!(queue.flush(&conn).error.is_none());
+        let mut statement = conn
+            .prepare("SELECT anilist_id, anilist_title FROM scrobbles ORDER BY id")
+            .unwrap();
+        let rows: Vec<(i64, String)> = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, [(1, "Season".to_string()), (1, "Other".to_string())]);
+    }
+
     /// The write reached the database, but the queue never learned about it (the blocking task
     /// died), so it is carried out again.
     #[test]
@@ -347,6 +402,8 @@ mod tests {
         let mut waiting = scrobble("a");
         waiting.scrobble_duration = Some(63.5);
         waiting.live = Some(true);
+        waiting.anilist_id = Some(1);
+        waiting.anilist_title = Some("Season".to_string());
         let text = PendingWrite::Insert(waiting).describe();
         let json = text.strip_prefix("new scrobble ").unwrap();
         let columns: serde_json::Value = serde_json::from_str(json).unwrap();
@@ -364,7 +421,9 @@ mod tests {
                 "source": "file",
                 "location": r"F:\Films\a.mkv",
                 "live": 1,
-                "player": "vlc"
+                "player": "vlc",
+                "anilist_id": 1,
+                "anilist_title": "Season"
             })
         );
     }

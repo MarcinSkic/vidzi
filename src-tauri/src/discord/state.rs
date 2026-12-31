@@ -4,7 +4,6 @@
 //!
 //! Every change is sent to the window as the `discord-changed` event and shown in the tray menu.
 
-use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -12,12 +11,14 @@ use rusqlite::Connection;
 use tauri::{AppHandle, Emitter, Manager};
 
 use super::client::DiscordPresence;
-use super::episode::EpisodeFinder;
-use super::presence::{Content, is_same_path, presence_content};
-use super::preview::{self, EpisodePreview};
+use super::name_parts::NameParser;
+use super::presence::{Content, entry_for_scrobble, is_same_path, presence_content};
+use super::preview::{self, FolderPreview};
 use super::progress::{Shown, Times};
+use super::template::Renderer;
 use crate::anilist::AnilistEntry;
-use crate::db::discord::{self, DiscordConfig, ShownText};
+use crate::db::discord::{self, DiscordConfig, FolderForm};
+use crate::db::scrobbles::Scrobble;
 use crate::db::with_db;
 use crate::error::AppError;
 use crate::scrobbler::engine::StatusUpdate;
@@ -39,7 +40,8 @@ struct Inner {
     /// The status of the main scrobble, only while it plays.
     playing: Option<StatusUpdate>,
     presence: DiscordPresence,
-    episodes: EpisodeFinder,
+    names: NameParser,
+    renderer: Renderer,
     /// Counts the requests to switch on or off, so that an older one can tell that it is out of
     /// date. Not just the value clicked last: after a failed "on", an older "off" that comes to its
     /// turn later could not tell that "on" has already been given up.
@@ -58,7 +60,12 @@ impl Inner {
         let status = self.playing.as_ref()?;
         let scrobble = status.current_scrobble.as_ref()?;
         Some(Shown {
-            content: presence_content(Some(scrobble), &self.config, &mut self.episodes)?,
+            content: presence_content(
+                Some(scrobble),
+                &self.config,
+                &mut self.names,
+                &self.renderer,
+            )?,
             location: scrobble.location.clone(),
             times: status.position.as_ref().map(Times::new),
         })
@@ -72,7 +79,8 @@ impl DiscordState {
                 config,
                 playing: None,
                 presence,
-                episodes: EpisodeFinder::default(),
+                names: NameParser::default(),
+                renderer: Renderer::default(),
                 enabled_requests: 0,
             })),
             announcing: Arc::new(Mutex::new(())),
@@ -98,9 +106,14 @@ impl DiscordState {
         let scrobble = status?.current_scrobble.as_ref();
         let mut guard = self.lock();
         // Through the guard Rust sees only the whole `Inner` as borrowed. With a plain reference to it,
-        // two of its fields can be used at once.
+        // several of its fields can be used at once.
         let inner = &mut *guard;
-        presence_content(scrobble, &inner.config, &mut inner.episodes)
+        presence_content(scrobble, &inner.config, &mut inner.names, &inner.renderer)
+    }
+
+    /// The AniList entry to be saved with a new scrobble, also while Discord is switched off.
+    pub fn anilist_entry_of(&self, scrobble: &Scrobble) -> Option<AnilistEntry> {
+        entry_for_scrobble(scrobble, &self.lock().config)
     }
 
     /// The app is closing: the thread ends, and the activity disappears with it. Not waited for.
@@ -212,47 +225,28 @@ pub async fn add_folders(app: &AppHandle, paths: Vec<String>) -> Result<(), AppE
     change_lists(app, move |conn| discord::add_folders(conn, &paths)).await
 }
 
-pub async fn set_folder_text(
-    app: &AppHandle,
-    path: String,
-    shown_text: ShownText,
-) -> Result<(), AppError> {
-    change_lists(app, move |conn| {
-        discord::set_folder_text(conn, &path, shown_text)
-    })
-    .await
-}
-
-/// Saves the entry and the pattern, and shows them for the files of the folder.
-pub async fn set_folder_anilist(
-    app: &AppHandle,
-    path: String,
-    entry: AnilistEntry,
-    episode_regex: String,
-) -> Result<(), AppError> {
-    change_lists(app, move |conn| {
-        discord::set_folder_anilist(conn, &path, entry, &episode_regex)
-    })
-    .await
+/// Saves the whole form and shows the result for the files of the folder.
+pub async fn set_folder(app: &AppHandle, path: String, form: FolderForm) -> Result<(), AppError> {
+    change_lists(app, move |conn| discord::set_folder(conn, &path, form)).await
 }
 
 /// Only for a folder on the list, so that the window cannot look into any other.
-pub async fn preview_episodes(
+pub async fn preview_folder(
     app: &AppHandle,
     path: &str,
-    pattern: String,
-) -> Result<EpisodePreview, AppError> {
-    let folders = app.state::<DiscordState>().snapshot().folders;
-    let folder = folders
+    form: FolderForm,
+) -> Result<FolderPreview, AppError> {
+    let config = app.state::<DiscordState>().snapshot();
+    let folder = config
+        .folders
         .into_iter()
         .find(|folder| is_same_path(&folder.path, path))
         .ok_or(AppError::DiscordFolderNotFound)?;
+    let own_files = config.files;
     // Reading a folder blocks, for seconds when its disk has to wake up. `move` gives the closure
-    // its own `folder` and `pattern`, because it runs on another thread.
-    tauri::async_runtime::spawn_blocking(move || {
-        preview::preview(Path::new(&folder.path), &pattern)
-    })
-    .await?
+    // its own `folder`, `form` and `own_files`, because it runs on another thread.
+    tauri::async_runtime::spawn_blocking(move || preview::preview(folder.path, form, &own_files))
+        .await?
 }
 
 pub async fn remove_folder(app: &AppHandle, path: String) -> Result<(), AppError> {
@@ -293,6 +287,7 @@ mod tests {
     use super::*;
     use crate::db::scrobbles::ScrobbleModel;
     use crate::db::{open, open_in_memory};
+    use crate::discord::name_parts::DEFAULT_PATTERN;
     use crate::media_source::SourceKind;
     use crate::scrobbler::engine::PlaybackPosition;
     use crate::time::parse_utc;
@@ -353,6 +348,24 @@ mod tests {
             .collect()
     }
 
+    /// The form of `F:\Anime`, with the default regex and without a second line.
+    fn form(entry_title: Option<&str>, line1: &str) -> FolderForm {
+        FolderForm {
+            anilist: entry_title.map(|title| AnilistEntry {
+                id: 1,
+                title: title.to_string(),
+                cover_url: None,
+            }),
+            name_regex: DEFAULT_PATTERN.to_string(),
+            line1: line1.to_string(),
+            line2: String::new(),
+        }
+    }
+
+    fn set(state: &DiscordState, conn: &mut Connection, form: FolderForm) -> Result<(), AppError> {
+        state.save_lists(conn, |conn| discord::set_folder(conn, r"F:\Anime", form))
+    }
+
     fn some(text: &str) -> Option<String> {
         Some(text.to_string())
     }
@@ -409,9 +422,7 @@ mod tests {
         add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
         assert_eq!(sent(&receiver), [some("a1")]);
 
-        let to_title =
-            |conn: &Connection| discord::set_folder_text(conn, r"F:\Anime", ShownText::Title);
-        state.save_lists(&mut conn, to_title).unwrap();
+        set(&state, &mut conn, form(None, "{{ title }}")).unwrap();
         assert_eq!(sent(&receiver), [some("Title")]);
 
         let request = state.request_enabled(false);
@@ -429,7 +440,7 @@ mod tests {
     }
 
     #[test]
-    fn anilist_works_at_once_and_a_bad_form_changes_nothing() {
+    fn form_works_at_once_and_a_bad_one_changes_nothing() {
         let mut conn = open_in_memory();
         let (state, receiver) = state(&conn);
         add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
@@ -437,14 +448,10 @@ mod tests {
         assert_eq!(sent(&receiver), [some("a - 02")]);
 
         let save = |conn: &mut Connection, title: &str, pattern: &str| {
-            let entry = AnilistEntry {
-                id: 1,
-                title: title.to_string(),
-                cover_url: None,
-            };
-            state.save_lists(conn, |conn| {
-                discord::set_folder_anilist(conn, r"F:\Anime", entry, pattern)
-            })
+            let mut form = form(Some(title), "{{ anilist }}");
+            form.name_regex = pattern.to_string();
+            form.line2 = "Episode {{ index }}".to_string();
+            set(&state, conn, form)
         };
         assert!(save(&mut conn, "Season", "(").is_err());
         assert!(save(&mut conn, " ", "").is_err());
@@ -493,20 +500,10 @@ mod tests {
         save(&mut conn, r"F:\Anime\a1.mkv", "Corrected").unwrap();
         assert_eq!(sent(&receiver), [some("Corrected")]);
         // the same entry in a folder: its new title is also the one of the file
-        let to_folder = |conn: &Connection| {
-            let entry = AnilistEntry {
-                id: 1,
-                title: "Season".to_string(),
-                cover_url: None,
-            };
-            discord::set_folder_anilist(conn, r"F:\Anime", entry, "")
-        };
-        state.save_lists(&mut conn, to_folder).unwrap();
+        set(&state, &mut conn, form(Some("Season"), "{{ anilist }}")).unwrap();
         assert_eq!(sent(&receiver), [some("Season")]);
 
-        let to_per_file =
-            |conn: &Connection| discord::set_folder_text(conn, r"F:\Anime", ShownText::PerFile);
-        state.save_lists(&mut conn, to_per_file).unwrap();
+        set(&state, &mut conn, form(None, "{{ anilist }}")).unwrap();
         assert!(sent(&receiver).is_empty(), "the entry of the file stays");
         let remove = |conn: &Connection| discord::remove_file(conn, r"F:\Anime\a1.mkv");
         state.save_lists(&mut conn, remove).unwrap();
@@ -525,9 +522,7 @@ mod tests {
             cover_url: None,
         };
         add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
-        let to_folder =
-            |conn: &Connection| discord::set_folder_anilist(conn, r"F:\Anime", entry("Season"), "");
-        state.save_lists(&mut conn, to_folder).unwrap();
+        set(&state, &mut conn, form(Some("Season"), "{{ anilist }}")).unwrap();
         state.update(Some(&scrobble(r"F:\Anime\a1.mkv")), true);
         assert_eq!(sent(&receiver), [some("Season")]);
         let before = state.snapshot();

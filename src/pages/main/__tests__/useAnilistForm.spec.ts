@@ -26,17 +26,22 @@ function deferred<T>() {
 describe('useAnilistForm', () => {
   const fetchEntry = vi.fn<(link: string) => Promise<AnilistEntry>>()
   const save = vi.fn<(entry: AnilistEntry) => Promise<void>>()
+  const saveWithoutEntry = vi.fn<() => Promise<void>>()
   const onFetched = vi.fn()
   const onSaved = vi.fn()
   let scope: EffectScope
 
-  function openForm(edited: EntryOwner, others: EntryOwner[] = []) {
+  /** The form of a file, which needs an entry; with `isEntryOptional` the one of a folder. */
+  function openForm(edited: EntryOwner, others: EntryOwner[] = [], isEntryOptional = false) {
     return scope.run(() => useAnilistForm({
       initialEntry: edited.anilist,
       // The other ones first: they are the ones that change while the form is open.
       owners: () => [...others, edited],
       fetchEntry,
       save,
+      saveWithoutEntry: isEntryOptional
+        ? saveWithoutEntry
+        : undefined,
       onFetched,
       onSaved,
     }))!
@@ -51,6 +56,7 @@ describe('useAnilistForm', () => {
     vi.useFakeTimers()
     vi.resetAllMocks()
     save.mockResolvedValue()
+    saveWithoutEntry.mockResolvedValue()
     scope = effectScope()
   })
 
@@ -74,6 +80,53 @@ describe('useAnilistForm', () => {
     await form.submit()
     expect(save).toHaveBeenCalledExactlyOnceWith({ ...second, title: 'Better' })
     expect(onSaved).toHaveBeenCalledOnce()
+  })
+
+  it('does not save a file without an entry', async () => {
+    const form = openForm(empty)
+    form.link.value = 'anilist.co/anime/2'
+    expect(form.isLinkUnused.value).toBe(false)
+    expect(form.canSave.value).toBe(false)
+    await form.submit()
+    expect(save).not.toHaveBeenCalled()
+    expect(onSaved).not.toHaveBeenCalled()
+  })
+
+  it('saves a folder without an entry, but not with a link that was not fetched', async () => {
+    const form = openForm(empty, [], true)
+    form.link.value = 'anilist.co/anime/2'
+    expect(form.isLinkUnused.value).toBe(true)
+    await form.submit()
+    expect(saveWithoutEntry).not.toHaveBeenCalled()
+
+    form.link.value = ' '
+    await form.submit()
+    expect(saveWithoutEntry).toHaveBeenCalledOnce()
+    expect(save).not.toHaveBeenCalled()
+    expect(onSaved).toHaveBeenCalledOnce()
+  })
+
+  it('removes the entry, also while another one is being fetched', async () => {
+    const fetching = deferred<AnilistEntry>()
+    fetchEntry.mockReturnValue(fetching.promise)
+    const form = openForm(withEntry, [], true)
+    void form.fetchFromAnilist()
+    form.removeEntry()
+    fetching.resolve(second)
+    await settle()
+    expect(form.currentEntry.value).toBeNull()
+    expect(form.link.value).toBe('')
+    expect(form.isFetching.value).toBe(false)
+    await form.submit()
+    expect(saveWithoutEntry).toHaveBeenCalledOnce()
+    expect(save).not.toHaveBeenCalled()
+  })
+
+  it('tells what would be saved while the title is edited', () => {
+    const form = openForm(withEntry)
+    expect(form.currentEntry.value).toEqual(first)
+    form.title.value = ' Mine '
+    expect(form.currentEntry.value).toEqual({ ...first, title: 'Mine' })
   })
 
   it('fills in the title corrected elsewhere', async () => {

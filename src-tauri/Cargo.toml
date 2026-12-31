@@ -57,6 +57,10 @@ reqwest = { version = "0.13", default-features = false, features = ["native-tls"
 # Shows on Discord what is being watched (#22), through the named pipe of the Discord app. Its calls
 # block without a time limit, so they stay on the thread in `discord/client.rs`.
 discord-rich-presence = "1.2"
+# Puts together the lines shown on Discord from a template the user writes (#37), in the syntax of
+# Jinja2. Without the default features it brings no other crates. `builtins` = the usual filters, e.g.
+# `int`; `fuel` = a limit of work, so that an endless loop in a template ends with an error.
+minijinja = { version = "3.1", default-features = false, features = ["builtins", "fuel"] }
 # Already pulled in by Tauri (its async runtime); listed directly for the features Tauri does
 # not enable: `time` (interval, timeout), `macros` (`tokio::select!`). `sync` = oneshot channels,
 # `net` = named pipes (mpv), `io-util` = reading them line by line, `rt` = starting tasks.

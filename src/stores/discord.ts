@@ -1,5 +1,5 @@
 import type { UnlistenFn } from '@tauri-apps/api/event'
-import type { AnilistEntry, DiscordConfig, EpisodePreview, ShownText } from '@/types/discord'
+import type { AnilistEntry, DiscordConfig, FolderForm, FolderPreview } from '@/types/discord'
 import { defineStore } from 'pinia'
 import { onScopeDispose, ref } from 'vue'
 import { errorMessage } from '@/lib/errors'
@@ -9,13 +9,12 @@ import {
   getDiscordConfig,
   logError,
   onDiscordChanged,
-  previewEpisodes,
+  previewDiscordFolder,
   removeDiscordFile,
   removeDiscordFolder,
   setDiscordEnabled,
   setDiscordFileAnilist,
-  setDiscordFolderAnilist,
-  setDiscordFolderText,
+  setDiscordFolder,
 } from '@/services/tauri'
 
 /**
@@ -74,26 +73,22 @@ export const useDiscordStore = defineStore('discord', () => {
     await addDiscordFolders(paths)
   }
 
-  async function setFolderText(path: string, shownText: ShownText): Promise<void> {
-    await setDiscordFolderText(path, shownText)
-  }
-
-  async function setFolderAnilist(path: string, entry: AnilistEntry, episodeRegex: string): Promise<void> {
-    await setDiscordFolderAnilist(path, entry, episodeRegex)
+  async function setFolder(path: string, form: FolderForm): Promise<void> {
+    await setDiscordFolder(path, form)
   }
 
   async function setFileAnilist(path: string, entry: AnilistEntry): Promise<void> {
     await setDiscordFileAnilist(path, entry)
   }
 
-  // The next two only read, for the AniList forms, which keep the answers until they are saved.
+  // The next two only read, for the forms of a folder and a file, which keep the answers until they are saved.
 
   async function fetchEntry(link: string): Promise<AnilistEntry> {
     return fetchAnilistEntry(link)
   }
 
-  async function previewFolder(path: string, episodeRegex: string): Promise<EpisodePreview> {
-    return previewEpisodes(path, episodeRegex)
+  async function previewFolder(path: string, form: FolderForm): Promise<FolderPreview> {
+    return previewDiscordFolder(path, form)
   }
 
   async function removeFolder(path: string): Promise<void> {
@@ -117,8 +112,7 @@ export const useDiscordStore = defineStore('discord', () => {
     start,
     setEnabled,
     addFolders,
-    setFolderText,
-    setFolderAnilist,
+    setFolder,
     setFileAnilist,
     fetchEntry,
     previewFolder,
