@@ -83,14 +83,15 @@ pub async fn remove_discord_folder(app: AppHandle, path: String) -> Result<(), A
     state::remove_folder(&app, path).await
 }
 
-/// Asks AniList about the anime under `link`, for the form of a folder. Saves nothing.
+/// Asks AniList about the anime under `link`, for the form of a folder or a file. Saves
+/// nothing.
 #[tauri::command]
 pub async fn fetch_anilist_entry(link: String) -> Result<AnilistEntry, AppError> {
     anilist::fetch(&link).await
 }
 
 /// Saves the form of a folder and switches the folder to AniList. The title belongs to the entry,
-/// so it changes in all folders with the same one.
+/// so it changes in all folders and files with the same one.
 #[tauri::command]
 pub async fn set_discord_folder_anilist(
     app: AppHandle,
@@ -99,6 +100,23 @@ pub async fn set_discord_folder_anilist(
     episode_regex: String,
 ) -> Result<(), AppError> {
     state::set_folder_anilist(&app, path, entry, episode_regex).await
+}
+
+/// Gives a single file its own entry, which goes before the setting of its folder. The file has to be
+/// inside a folder from the list. The title belongs to the entry here too.
+#[tauri::command]
+pub async fn set_discord_file_anilist(
+    app: AppHandle,
+    path: String,
+    entry: AnilistEntry,
+) -> Result<(), AppError> {
+    state::set_file_anilist(&app, path, entry).await
+}
+
+/// From now on the setting of the folder decides about the file again.
+#[tauri::command]
+pub async fn remove_discord_file(app: AppHandle, path: String) -> Result<(), AppError> {
+    state::remove_file(&app, path).await
 }
 
 /// The videos directly in a folder from the list, with the episode numbers that `regex` finds.

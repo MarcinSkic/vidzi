@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { anilistEntrySchema, discordConfigSchema, episodePreviewSchema } from '../discord'
+import { anilistEntrySchema, discordConfigSchema, discordFileSchema, episodePreviewSchema } from '../discord'
 
 const entry = { id: 101633, title: 'BanG Dream! 2nd Season', coverUrl: 'https://s4.anilist.co/101633.jpg' }
 const folder = {
@@ -11,7 +11,12 @@ const folder = {
 
 describe('discordConfigSchema', () => {
   it.each([
-    { enabled: false, folders: [], defaultEpisodeRegex: 'E(\\d+)' },
+    {
+      enabled: false,
+      folders: [],
+      files: [],
+      defaultEpisodeRegex: 'E(\\d+)',
+    },
     {
       enabled: true,
       folders: [
@@ -28,6 +33,10 @@ describe('discordConfigSchema', () => {
           shownText: 'anilist',
           anilist: { ...entry, coverUrl: null },
         },
+        { ...folder, path: 'H:\\', shownText: 'perFile' },
+      ],
+      files: [
+        { path: 'H:\\OP.mkv', anilist: entry },
       ],
       defaultEpisodeRegex: 'E(\\d+)',
     },
@@ -40,6 +49,7 @@ describe('discordConfigSchema', () => {
       discordConfigSchema.safeParse({
         enabled: true,
         folders: [row],
+        files: [],
         defaultEpisodeRegex: '',
       }).success
     expect(isAccepted(folder)).toBe(true)
@@ -47,8 +57,28 @@ describe('discordConfigSchema', () => {
     expect(isAccepted({ ...folder, shownText: undefined })).toBe(false)
     expect(isAccepted({ ...folder, anilist: undefined })).toBe(false)
     expect(isAccepted({ ...folder, episodeRegex: null })).toBe(false)
-    expect(discordConfigSchema.safeParse({ folders: [], defaultEpisodeRegex: '' }).success).toBe(false)
-    expect(discordConfigSchema.safeParse({ enabled: true, folders: [] }).success).toBe(false)
+    expect(isAccepted({ ...folder, shownText: 'per_file' })).toBe(false)
+  })
+
+  it.each([
+    'enabled',
+    'folders',
+    'files',
+    'defaultEpisodeRegex',
+  ])('rejects settings without %s', (field) => {
+    const config: Record<string, unknown> = {
+      enabled: true,
+      folders: [],
+      files: [],
+      defaultEpisodeRegex: '',
+    }
+    expect(discordConfigSchema.safeParse(config).success).toBe(true)
+    delete config[field]
+    expect(discordConfigSchema.safeParse(config).success).toBe(false)
+  })
+
+  it('rejects a file without an entry', () => {
+    expect(discordFileSchema.safeParse({ path: 'F:\\OP.mkv', anilist: null }).success).toBe(false)
   })
 })
 

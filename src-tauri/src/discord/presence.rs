@@ -1,8 +1,10 @@
 //! Decides what Discord may show. This is about privacy, so there is one rule for every doubt:
 //! show nothing. Pure: no I/O, and the disk is never asked whether a path exists.
 
+use serde::Serialize;
+
 use super::episode::EpisodeFinder;
-use crate::db::discord::{DiscordConfig, ShownText};
+use crate::db::discord::{DiscordConfig, DiscordFolder, ShownText};
 use crate::db::scrobbles::ScrobbleModel;
 use crate::media_source::SourceKind;
 use crate::text::{cut_to_utf16, utf16_len};
@@ -15,14 +17,18 @@ const TEXT_MAX_UTF16: usize = 128;
 /// something else, e.g. `\\?\F:\…` or `a.mkv:stream`.
 const FORBIDDEN_IN_NAMES: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
 
-/// What Discord shows about a file, apart from the progress bar. No `Debug`, so that the names
-/// cannot get to the log by mistake.
-#[derive(Clone, PartialEq)]
+/// What Discord shows about a file, apart from the progress bar. The window gets the same with the
+/// status, there as `title`, `detail` and `coverUrl`. No `Debug`, so that the names cannot get to the
+/// log by mistake.
+#[derive(Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 #[cfg_attr(test, derive(Debug))]
 pub struct Content {
     /// The first line.
+    #[serde(rename = "title")]
     pub text: String,
     /// The second line: `Episode 2`.
+    #[serde(rename = "detail")]
     pub state: Option<String>,
     /// The address of the picture.
     pub cover_url: Option<String>,
@@ -38,8 +44,9 @@ impl Content {
     }
 }
 
-/// What to show on Discord while `playing` plays: its file name without the extension, its title,
-/// or the AniList entry with the number of the episode, as chosen for its folder. Only for a file
+/// What to show on Discord while `playing` plays (the window also asks about a paused one): its file
+/// name without the extension, its title, or the AniList entry with the number of the episode, as
+/// chosen for its folder. An AniList entry of the file itself goes before all of that. Only for a file
 /// inside one of the folders (or their subfolders). `None` = show nothing.
 ///
 /// The name, also the one searched for the number, is cut out of `location`, the same text that was
@@ -55,11 +62,7 @@ pub fn presence_content(
         return None;
     }
     let location = scrobble.location.as_deref()?;
-    // The address of a folder, whose name must not be taken for a file name.
-    if location.ends_with(['\\', '/']) {
-        return None;
-    }
-    let file = path_parts(location)?;
+    let file = file_parts(location)?;
     // With a folder inside another one, the deepest (the one with the most parts) decides, also when
     // it then shows nothing.
     let folder = config
@@ -68,8 +71,20 @@ pub fn presence_content(
         .filter(|folder| is_inside(&file, &folder.path))
         .max_by_key(|folder| path_parts(&folder.path).map(|parts| parts.len()))?;
 
-    // A name without an extension may also be a folder that the player has opened, so there is no
-    // file to talk about, not even by its title.
+    // Only after the folders: an entry must not make a file outside them visible, e.g. when its
+    // folder has been removed from the list.
+    let own_entry = config
+        .files
+        .iter()
+        .find(|own| is_same_path(&own.path, location));
+    if let Some(own) = own_entry {
+        return Some(Content {
+            text: fit_text(&own.anilist.title)?,
+            state: None,
+            cover_url: own.anilist.cover_url.clone(),
+        });
+    }
+
     let full_name = file.last()?;
     let (name, _) = name_and_extension(full_name)?;
     match folder.shown_text {
@@ -94,7 +109,31 @@ pub fn presence_content(
                 cover_url: entry.cover_url.clone(),
             })
         }
+        // Only files with their own entry are shown, and this one has none.
+        ShownText::PerFile => None,
     }
+}
+
+/// Whether the path is one of a file that the folders allow to show.
+pub fn is_file_in_folders(path: &str, folders: &[DiscordFolder]) -> bool {
+    let Some(file) = file_parts(path) else {
+        return false;
+    };
+    folders.iter().any(|folder| is_inside(&file, &folder.path))
+}
+
+/// The parts of a path that leads to a file, `None` when it may lead to a folder. The disk is not
+/// asked, so only the text tells.
+fn file_parts(path: &str) -> Option<Vec<String>> {
+    // The address of a folder, whose name must not be taken for a file name.
+    if path.ends_with(['\\', '/']) {
+        return None;
+    }
+    let parts = path_parts(path)?;
+    // A name without an extension may also be a folder that the player has opened, so there is no
+    // file to talk about, not even by its title.
+    name_and_extension(parts.last()?)?;
+    Some(parts)
 }
 
 /// `Episode 1.mkv` → `Episode 1` and `mkv`. `None` when either would be empty.
@@ -124,8 +163,9 @@ fn is_inside(file: &[String], folder: &str) -> bool {
     file.len() > folder.len() && starts_with(file, &folder)
 }
 
-/// Whether both paths lead to the same folder: letter case, `/` and a final `\` do not matter.
-pub fn is_same_folder(a: &str, b: &str) -> bool {
+/// Whether both paths lead to the same folder or file: letter case, `/` and a final `\` do not
+/// matter.
+pub fn is_same_path(a: &str, b: &str) -> bool {
     match (path_parts(a), path_parts(b)) {
         (Some(a), Some(b)) => a.len() == b.len() && starts_with(&a, &b),
         _ => false,
@@ -150,11 +190,21 @@ pub fn normalise_folder(path: &str) -> Option<String> {
     if parts.iter().any(|part| part.ends_with([' ', '.'])) {
         return None;
     }
-    match parts.as_slice() {
-        [drive] => Some(format!(r"{drive}\")),
+    Some(join_parts(&parts))
+}
+
+/// The path of a file in the form it is stored in: `\` only. `None` when it is not one of a file.
+pub fn normalise_file(path: &str) -> Option<String> {
+    Some(join_parts(&file_parts(path)?))
+}
+
+/// The opposite of `path_parts`.
+fn join_parts(parts: &[String]) -> String {
+    match parts {
+        [drive] => format!(r"{drive}\"),
         // The first part of a network path is already `\\`.
-        [root, names @ ..] if root == r"\\" => Some(format!("{root}{}", names.join(r"\"))),
-        _ => Some(parts.join(r"\")),
+        [root, names @ ..] if root == r"\\" => format!("{root}{}", names.join(r"\")),
+        _ => parts.join(r"\"),
     }
 }
 
@@ -208,7 +258,7 @@ fn is_plain_name(name: &str) -> bool {
 mod tests {
     use super::*;
     use crate::anilist::AnilistEntry;
-    use crate::db::discord::DiscordFolder;
+    use crate::db::discord::DiscordFile;
     use crate::discord::episode::DEFAULT_PATTERN;
 
     const TITLE: &str = "Secret title";
@@ -247,6 +297,7 @@ mod tests {
                 .iter()
                 .map(|(path, shown_text)| folder(path, *shown_text))
                 .collect(),
+            files: Vec::new(),
             default_episode_regex: DEFAULT_PATTERN.to_string(),
         }
     }
@@ -365,8 +416,14 @@ mod tests {
 
     #[test]
     fn only_files_with_a_known_path_are_shown() {
-        for shown_text in [ShownText::FileName, ShownText::Title, ShownText::Anilist] {
-            let config = config(&[(r"F:\Anime", shown_text)]);
+        for shown_text in [
+            ShownText::FileName,
+            ShownText::Title,
+            ShownText::Anilist,
+            ShownText::PerFile,
+        ] {
+            let mut config = config(&[(r"F:\Anime", shown_text)]);
+            config.files = vec![own_entry(r"F:\Anime\a1.mkv", "Opening")];
             let path = Some(r"F:\Anime\a1.mkv");
             for scrobble in [
                 scrobble(path, Some(SourceKind::Stream)),
@@ -486,6 +543,17 @@ mod tests {
         }
     }
 
+    fn own_entry(path: &str, title: &str) -> DiscordFile {
+        DiscordFile {
+            path: path.to_string(),
+            anilist: AnilistEntry {
+                id: 2,
+                title: title.to_string(),
+                cover_url: Some(COVER.to_string()),
+            },
+        }
+    }
+
     fn content(location: &str, config: &DiscordConfig) -> Option<Content> {
         let scrobble = scrobble(Some(location), Some(SourceKind::File));
         presence_content(Some(&scrobble), config, &mut EpisodeFinder::default())
@@ -601,6 +669,89 @@ mod tests {
             content(ova, &config),
             Some(Content::only_text("Show OVA - 01"))
         );
+    }
+
+    #[test]
+    fn entry_of_the_file_goes_before_any_setting_of_the_folder() {
+        let file = r"F:\Openings\Show - 02.mkv";
+        let shown = Some(Content {
+            text: "Opening".to_string(),
+            state: None,
+            cover_url: Some(COVER.to_string()),
+        });
+        let mut config = config(&[(r"F:\", ShownText::FileName)]);
+        config.files = vec![own_entry(file, " Opening ")];
+        assert_eq!(content(file, &config), shown);
+        for shown_text in [
+            ShownText::FileName,
+            ShownText::Title,
+            ShownText::Anilist,
+            ShownText::PerFile,
+        ] {
+            let mut folder = anilist_folder(r"F:\Openings", "Season");
+            folder.shown_text = shown_text;
+            config.folders.truncate(1);
+            config.folders.push(folder);
+            assert_eq!(content(file, &config), shown, "{shown_text:?}");
+        }
+        // never the setting of the folder instead
+        config.folders.truncate(1);
+        config.files = vec![own_entry(file, "x")];
+        assert_eq!(content(file, &config), None);
+    }
+
+    #[test]
+    fn per_file_mode_shows_only_files_with_an_entry() {
+        // the entry of the folder is only kept for later
+        let mut folder = anilist_folder(r"F:\Anime\Openings", "Season");
+        folder.shown_text = ShownText::PerFile;
+        let mut config = config(&[(r"F:\Anime", ShownText::FileName)]);
+        config.folders.push(folder);
+        config.files = vec![own_entry(r"F:\Anime\Openings\OP1.mkv", "Opening")];
+        assert!(content(r"F:\Anime\Openings\OP1.mkv", &config).is_some());
+        for other in [
+            r"F:\Anime\Openings\OP2.mkv",
+            r"F:\Anime\Openings\OP1.mp4",
+            r"F:\Anime\Openings\More\OP1.mkv",
+        ] {
+            assert_eq!(content(other, &config), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn entry_of_a_file_is_found_by_any_spelling() {
+        let mut config = config(&[(r"F:\Anime", ShownText::PerFile)]);
+        config.files = vec![own_entry(r"F:\Anime\Żółw OP.mkv", "Opening")];
+        for location in [
+            r"f:\ANIME\ŻÓŁW op.MKV",
+            "F:/Anime/Żółw OP.mkv",
+            r"F:\Anime\\Żółw OP.mkv",
+        ] {
+            assert!(content(location, &config).is_some(), "{location}");
+        }
+    }
+
+    #[test]
+    fn entry_of_a_file_does_not_go_around_the_rules() {
+        let mut config = config(&[(r"F:\Anime", ShownText::FileName)]);
+        for location in [
+            r"F:\Private\a1.mkv",
+            r"F:\Anime2\a1.mkv",
+            r"F:\Anime\..\Private\a1.mkv",
+            r"F:\Anime\Show",
+            r"F:\Anime\Show 1.5\",
+        ] {
+            config.files = vec![own_entry(location, "Opening")];
+            assert_eq!(content(location, &config), None, "{location}");
+        }
+        let file = r"F:\Anime\a1.mkv";
+        config.files = vec![own_entry(file, "Opening")];
+        assert!(content(file, &config).is_some());
+        config.enabled = false;
+        assert_eq!(content(file, &config), None);
+        config.enabled = true;
+        config.folders.clear();
+        assert_eq!(content(file, &config), None);
     }
 
     #[test]

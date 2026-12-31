@@ -1,8 +1,9 @@
 <script setup lang="ts" generic="TData">
 import type { ColumnDef, PaginationState, SortingState } from '@tanstack/vue-table'
 import { FlexRender, functionalUpdate, getCoreRowModel, useVueTable } from '@tanstack/vue-table'
-import { computed } from 'vue'
+import { computed, ref, shallowRef } from 'vue'
 import { Button } from '@/components/ui/button'
+import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from '@/components/ui/context-menu'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { groupHeadings } from './rowGroups'
 
@@ -19,11 +20,18 @@ const props = defineProps<{
   rowsLabel: string
   /** The group of a row; a heading is shown above the first row of each group. */
   groupLabel?: (row: TData) => string
+  /** What a row is still known by after a refresh; needed only to mark the row of an open menu. */
+  rowKey?: (row: TData) => string
 }>()
 
 const emit = defineEmits<{
   'update:pagination': [value: PaginationState]
   'update:sorting': [value: SortingState]
+}>()
+
+const slots = defineSlots<{
+  /** The items of the menu under the right button; without them the rows have no menu. */
+  rowMenu?: (props: { row: TData }) => unknown
 }>()
 
 const table = useVueTable({
@@ -48,6 +56,41 @@ const pageCount = computed(() => Math.max(1, table.getPageCount()))
 const headings = computed(() => props.groupLabel
   ? groupHeadings(props.data, props.groupLabel)
   : [])
+
+const isMenuOpen = ref(false)
+/**
+ * The row that the menu was opened for. One menu for the whole table, with its own copy: the rows
+ * change while it is open, and an action must not reach another one.
+ */
+const menuRow = shallowRef<TData | null>(null)
+
+function isRowOfOpenMenu(row: TData): boolean {
+  if (!isMenuOpen.value || menuRow.value === null)
+    return false
+  return props.rowKey
+    ? props.rowKey(row) === props.rowKey(menuRow.value)
+    : row === menuRow.value
+}
+
+/**
+ * On touch and pen the trigger opens the menu by its own timer, which starts here. A mouse opens it
+ * only through `contextmenu`, so its other clicks must not change the row.
+ */
+function onRowPointerDown(event: PointerEvent, row: TData): void {
+  if (event.pointerType === 'mouse')
+    return
+  // This press closes the open menu; its row stays until then.
+  if (isMenuOpen.value)
+    refuseLongPress(event)
+  else
+    menuRow.value = row
+}
+
+/** The trigger starts no timer for a press that is already handled. */
+function refuseLongPress(event: PointerEvent): void {
+  if (event.pointerType !== 'mouse')
+    event.preventDefault()
+}
 </script>
 
 <template>
@@ -71,27 +114,45 @@ const headings = computed(() => props.groupLabel
             </TableHead>
           </TableRow>
         </TableHeader>
-        <TableBody>
-          <template v-if="table.getRowModel().rows.length > 0">
-            <template v-for="row in table.getRowModel().rows" :key="row.id">
-              <TableRow v-if="headings[row.index]" class="bg-muted hover:bg-muted">
-                <TableCell :colspan="columns.length" class="px-3 py-2 font-semibold">
-                  {{ headings[row.index] }}
+        <ContextMenu v-model:open="isMenuOpen">
+          <ContextMenuTrigger as-child :disabled="!slots.rowMenu">
+            <TableBody>
+              <template v-if="table.getRowModel().rows.length > 0">
+                <template v-for="row in table.getRowModel().rows" :key="row.id">
+                  <!-- `stop`: these rows are inside the trigger, but have no menu. -->
+                  <TableRow
+                    v-if="headings[row.index]"
+                    class="bg-muted hover:bg-muted"
+                    @contextmenu.stop="isMenuOpen = false"
+                    @pointerdown="refuseLongPress"
+                  >
+                    <TableCell :colspan="columns.length" class="px-3 py-2 font-semibold">
+                      {{ headings[row.index] }}
+                    </TableCell>
+                  </TableRow>
+                  <!-- `selected` marks the row of the open menu. -->
+                  <TableRow
+                    :data-state="isRowOfOpenMenu(row.original) ? 'selected' : undefined"
+                    @contextmenu="menuRow = row.original"
+                    @pointerdown="onRowPointerDown($event, row.original)"
+                  >
+                    <TableCell v-for="cell in row.getVisibleCells()" :key="cell.id" class="px-3">
+                      <FlexRender :render="cell.column.columnDef.cell" :props="cell.getContext()" />
+                    </TableCell>
+                  </TableRow>
+                </template>
+              </template>
+              <TableRow v-else @contextmenu.stop="isMenuOpen = false" @pointerdown="refuseLongPress">
+                <TableCell :colspan="columns.length" class="h-24 text-center text-muted-foreground">
+                  {{ isLoading ? 'Loading…' : 'No results.' }}
                 </TableCell>
               </TableRow>
-              <TableRow>
-                <TableCell v-for="cell in row.getVisibleCells()" :key="cell.id" class="px-3">
-                  <FlexRender :render="cell.column.columnDef.cell" :props="cell.getContext()" />
-                </TableCell>
-              </TableRow>
-            </template>
-          </template>
-          <TableRow v-else>
-            <TableCell :colspan="columns.length" class="h-24 text-center text-muted-foreground">
-              {{ isLoading ? 'Loading…' : 'No results.' }}
-            </TableCell>
-          </TableRow>
-        </TableBody>
+            </TableBody>
+          </ContextMenuTrigger>
+          <ContextMenuContent>
+            <slot v-if="menuRow !== null" name="rowMenu" :row="menuRow" />
+          </ContextMenuContent>
+        </ContextMenu>
       </Table>
     </div>
 

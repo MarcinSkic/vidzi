@@ -27,10 +27,10 @@ ordering. Never format by hand, and never file a review finding the linter would
 | `src/types/` | **Zod schemas of the Rust contract** — status, scrobble, grouped-by-file, by period, total time, filters, update, Discord |
 | `src/services/tauri.ts` | **the only module calling `invoke` / `listen`** from `@tauri-apps/api` |
 | `src/stores/` | Pinia stores — `status` (event-driven), `stats` (filters + data + measure of the bars), `update` and `discord` (event-driven), `theme` (System / Light / Dark) |
-| `src/lib/` | pure utilities reused across the app — `cn()`, time formatting, filter → UTC, TanStack sorting → `sort`, `localStorage` (`storage.ts`), plays or time (`measure.ts`), ranges and bars of the chart (`periods.ts`), its axis (`chartScale.ts`) |
+| `src/lib/` | pure utilities reused across the app — `cn()`, time formatting, filter → UTC, TanStack sorting → `sort`, `localStorage` (`storage.ts`), Windows paths compared as in Rust (`paths.ts`), plays or time (`measure.ts`), ranges and bars of the chart (`periods.ts`), its axis (`chartScale.ts`) |
 | `src/composables/` | reactive logic reused by stores/components — `useLiveRefresh` (refetch on `scrobbles-changed` while visible) |
 | `src/components/ui/` | shadcn-vue primitives — **generated** |
-| `src/pages/main/` | the main window: `MainPage` (tabs Statistics and Discord; the hidden one stays mounted, so filters, sorting and pages are kept), `UpdateAlert` (a newer version), `StatusCard` (+ `statusMessages.ts`, which messages to show), `FiltersForm` + `DateField`, `TotalTime`, `MeasureSwitch`, `PeriodChart` (range, arrows, folding) + `PeriodBars` (bars and axis), `ValueBar` (a value on a pale bar, in the chart and in Files), `CsvImportButton`, `ThemeSwitch`, `DiscordTab` (switch, folders) + `DiscordFolderRow` + `DiscordAnilistForm` (the AniList entry and the episode pattern of a folder, under its row; `useAnilistForm.ts` its state and saving, `anilistEntries.ts` entries shared by folders, `useEpisodePreview.ts` the pattern and what it finds, `episodePreview.ts` the summary of that) + `AnilistCover`, generic `DataTable` + `SortableHeader`, `columns.ts` (History / Files column definitions and widths), `rowGroups.ts` (headings between rows), `useFiltersForm.ts` (when the filters apply), `importFolder.ts` (the last CSV folder) |
+| `src/pages/main/` | the main window: `MainPage` (tabs Statistics and Discord; the hidden one stays mounted, so filters, sorting and pages are kept), `UpdateAlert` (a newer version), `StatusCard` (+ `statusMessages.ts`, which messages to show) + `CurrentScrobble` (cover, lines, bar; `scrobbleDisplay.ts` which lines and how far the bar is) + `ScrobbleAnilistButton` (opens `FileAnilistDialog` for the current file), `FiltersForm` + `DateField`, `TotalTime`, `MeasureSwitch`, `PeriodChart` (range, arrows, folding) + `PeriodBars` (bars and axis), `ValueBar` (a value on a pale bar, in the chart and in Files), `CsvImportButton`, `ThemeSwitch`, `DiscordTab` (switch, folders) + `DiscordFolderRow` + `DiscordAnilistForm` (the AniList entry and the episode pattern of a folder, under its row; `useEpisodePreview.ts` the pattern and what it finds, `episodePreview.ts` the summary of that), `ScrobbleMenu` (menu of a row in History; `useScrobbleAnilist.ts` and `scrobbleAnilist.ts` when an entry can be set, also for the button in the card) + `FileAnilistDialog` (the AniList entry of one file), `AnilistForm` (link, cover and title, shared by both forms; `useAnilistForm.ts` its state and saving, `anilistEntries.ts` entries shared by folders and files), `CoverImage` (a cover from an address, nothing when it is missing or cannot be downloaded; size and border come from the parent), generic `DataTable` + `SortableHeader`, `columns.ts` (History / Files column definitions and widths), `rowGroups.ts` (headings between rows), `useFiltersForm.ts` (when the filters apply), `importFolder.ts` (the last CSV folder) |
 
 There is one window, so there are no feature slices yet. When a second window or a stats area
 appears, give it its own folder under `src/pages/`; code used by several pages is promoted to
@@ -109,6 +109,12 @@ appears, give it its own folder under `src/pages/`; code used by several pages i
 - grid parent: use `minmax(0,1fr)` instead of `1fr` for the track **and** `min-h-0` on the grid
   item;
 - padding goes on an element inside the slot — the root has `overflow-hidden` and clips it.
+
+### Dialog
+
+- The first field gets the focus in `@open-auto-focus`, not in `onMounted`: until then the menu that opened the dialog still holds the focus.
+- When the opener is gone after closing (a menu item, a table row), `@close-auto-focus` has to move the focus to something that always exists. A tab that is not selected is a bad choice: focusing it switches to it.
+- Content that can be higher than a small window needs its own `max-height` and `overflow-y-auto`.
 
 ## Error handling and feedback
 

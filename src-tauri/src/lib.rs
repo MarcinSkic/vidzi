@@ -87,6 +87,8 @@ pub fn run() {
             commands::remove_discord_folder,
             commands::fetch_anilist_entry,
             commands::set_discord_folder_anilist,
+            commands::set_discord_file_anilist,
+            commands::remove_discord_file,
             commands::preview_episodes,
         ])
         // `setup` runs once, after the plugins above, when the event loop starts.

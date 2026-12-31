@@ -144,9 +144,12 @@ async fn run(
         // the save went. VLC reports every second, also when it is closed, so there is always a
         // next round that retries the waiting writes.
         save_if_due(app, &mut tracker.queue, &mut save).await;
+        let shown = tracker.shown();
         status.apply(
             app,
-            tracker.shown().as_ref(),
+            shown.as_ref(),
+            // Asked only now, so that a choice changed in the window during the save already counts.
+            discord.content_of(shown.as_ref()),
             tracker.others(),
             &tracker.queue,
             tracker.warnings(),

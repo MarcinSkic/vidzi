@@ -13,7 +13,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use super::client::DiscordPresence;
 use super::episode::EpisodeFinder;
-use super::presence::{is_same_folder, presence_content};
+use super::presence::{Content, is_same_path, presence_content};
 use super::preview::{self, EpisodePreview};
 use super::progress::{Shown, Times};
 use crate::anilist::AnilistEntry;
@@ -92,6 +92,17 @@ impl DiscordState {
         inner.refresh();
     }
 
+    /// What Discord shows about this scrobble while it plays, for the window. Also for a paused one,
+    /// about which Discord itself gets nothing. Changes nothing and sends nothing.
+    pub fn content_of(&self, status: Option<&StatusUpdate>) -> Option<Content> {
+        let scrobble = status?.current_scrobble.as_ref();
+        let mut guard = self.lock();
+        // Through the guard Rust sees only the whole `Inner` as borrowed. With a plain reference to it,
+        // two of its fields can be used at once.
+        let inner = &mut *guard;
+        presence_content(scrobble, &inner.config, &mut inner.episodes)
+    }
+
     /// The app is closing: the thread ends, and the activity disappears with it. Not waited for.
     pub fn stop(&self) {
         self.lock().presence.stop();
@@ -130,13 +141,13 @@ impl DiscordState {
         Ok(())
     }
 
-    /// A change of the folders, on the database thread: all of it or nothing, first in the
+    /// A change of the folders or the files, on the database thread: all of it or nothing, first in the
     /// database, then in memory. Whoever calls this holds the app's only connection until the end,
     /// so two changes get to the memory in the same order as to the database.
     ///
-    /// Only the folders are taken over: after a failed save of "off" the database still says "on",
+    /// Only those two lists are taken over: after a failed save of "off" the database still says "on",
     /// and that must not come back this way.
-    fn save_folders(
+    fn save_lists(
         &self,
         conn: &mut Connection,
         change: impl FnOnce(&Connection) -> Result<(), AppError>,
@@ -145,10 +156,13 @@ impl DiscordState {
         let tx = conn.transaction()?;
         change(&tx)?;
         // Read before the commit, so that no error can come between the two.
+        // Both, because an entry changed in one list may also be in the other.
         let folders = discord::load_folders(&tx)?;
+        let files = discord::load_files(&tx)?;
         tx.commit()?;
         let mut inner = self.lock();
         inner.config.folders = folders;
+        inner.config.files = files;
         inner.refresh();
         Ok(())
     }
@@ -195,7 +209,7 @@ pub async fn set_enabled(app: &AppHandle, enabled: bool) -> Result<(), AppError>
 
 /// All or nothing.
 pub async fn add_folders(app: &AppHandle, paths: Vec<String>) -> Result<(), AppError> {
-    change_folders(app, move |conn| discord::add_folders(conn, &paths)).await
+    change_lists(app, move |conn| discord::add_folders(conn, &paths)).await
 }
 
 pub async fn set_folder_text(
@@ -203,7 +217,7 @@ pub async fn set_folder_text(
     path: String,
     shown_text: ShownText,
 ) -> Result<(), AppError> {
-    change_folders(app, move |conn| {
+    change_lists(app, move |conn| {
         discord::set_folder_text(conn, &path, shown_text)
     })
     .await
@@ -216,7 +230,7 @@ pub async fn set_folder_anilist(
     entry: AnilistEntry,
     episode_regex: String,
 ) -> Result<(), AppError> {
-    change_folders(app, move |conn| {
+    change_lists(app, move |conn| {
         discord::set_folder_anilist(conn, &path, entry, &episode_regex)
     })
     .await
@@ -231,7 +245,7 @@ pub async fn preview_episodes(
     let folders = app.state::<DiscordState>().snapshot().folders;
     let folder = folders
         .into_iter()
-        .find(|folder| is_same_folder(&folder.path, path))
+        .find(|folder| is_same_path(&folder.path, path))
         .ok_or(AppError::DiscordFolderNotFound)?;
     // Reading a folder blocks, for seconds when its disk has to wake up. `move` gives the closure
     // its own `folder` and `pattern`, because it runs on another thread.
@@ -242,16 +256,32 @@ pub async fn preview_episodes(
 }
 
 pub async fn remove_folder(app: &AppHandle, path: String) -> Result<(), AppError> {
-    change_folders(app, move |conn| discord::remove_folder(conn, &path)).await
+    change_lists(app, move |conn| discord::remove_folder(conn, &path)).await
 }
 
-async fn change_folders(
+/// Gives a single file its own entry and shows it, also when the file is playing now.
+pub async fn set_file_anilist(
+    app: &AppHandle,
+    path: String,
+    entry: AnilistEntry,
+) -> Result<(), AppError> {
+    change_lists(app, move |conn| {
+        discord::set_file_anilist(conn, &path, entry)
+    })
+    .await
+}
+
+pub async fn remove_file(app: &AppHandle, path: String) -> Result<(), AppError> {
+    change_lists(app, move |conn| discord::remove_file(conn, &path)).await
+}
+
+async fn change_lists(
     app: &AppHandle,
     change: impl FnOnce(&Connection) -> Result<(), AppError> + Send + 'static,
 ) -> Result<(), AppError> {
     let state = app.state::<DiscordState>().inner().clone();
     let for_db = state.clone();
-    with_db(app, move |conn| for_db.save_folders(conn, change)).await?;
+    with_db(app, move |conn| for_db.save_lists(conn, change)).await?;
     state.announce(app);
     Ok(())
 }
@@ -312,7 +342,7 @@ mod tests {
 
     fn add(state: &DiscordState, conn: &mut Connection, paths: &[&str]) -> Result<(), AppError> {
         let paths: Vec<String> = paths.iter().map(|path| path.to_string()).collect();
-        state.save_folders(conn, move |conn| discord::add_folders(conn, &paths))
+        state.save_lists(conn, move |conn| discord::add_folders(conn, &paths))
     }
 
     /// Only the texts.
@@ -344,6 +374,30 @@ mod tests {
         assert_eq!(sent(&receiver), [some("a1"), None, some("a1"), None]);
     }
 
+    #[test]
+    fn content_for_the_window_does_not_depend_on_playing_and_sends_nothing() {
+        let mut conn = open_in_memory();
+        let (state, receiver) = state(&conn);
+        add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
+        let safe = scrobble(r"F:\Anime\a1.mkv");
+        let private = scrobble(r"F:\Private\a1.mkv");
+
+        state.update(Some(&safe), true);
+        let shown = state.content_of(Some(&safe));
+        assert_eq!(shown, Some(Content::only_text("a1")));
+        assert_eq!(sent(&receiver), [some("a1")]);
+
+        state.update(Some(&safe), false);
+        assert_eq!(state.content_of(Some(&safe)), shown);
+        assert_eq!(sent(&receiver), [None], "Discord gets nothing while paused");
+
+        assert_eq!(state.content_of(Some(&private)), None);
+        assert_eq!(state.content_of(None), None);
+        state.request_enabled(false);
+        assert_eq!(state.content_of(Some(&safe)), None);
+        assert!(sent(&receiver).is_empty());
+    }
+
     /// Without any new event of the players.
     #[test]
     fn every_change_reaches_discord_at_once() {
@@ -357,7 +411,7 @@ mod tests {
 
         let to_title =
             |conn: &Connection| discord::set_folder_text(conn, r"F:\Anime", ShownText::Title);
-        state.save_folders(&mut conn, to_title).unwrap();
+        state.save_lists(&mut conn, to_title).unwrap();
         assert_eq!(sent(&receiver), [some("Title")]);
 
         let request = state.request_enabled(false);
@@ -369,7 +423,7 @@ mod tests {
         assert_eq!(sent(&receiver), [some("Title")]);
 
         let remove = |conn: &Connection| discord::remove_folder(conn, r"F:\Anime");
-        state.save_folders(&mut conn, remove).unwrap();
+        state.save_lists(&mut conn, remove).unwrap();
         assert_eq!(sent(&receiver), [None]);
         assert_eq!(state.snapshot(), discord::load(&conn).unwrap());
     }
@@ -388,7 +442,7 @@ mod tests {
                 title: title.to_string(),
                 cover_url: None,
             };
-            state.save_folders(conn, |conn| {
+            state.save_lists(conn, |conn| {
                 discord::set_folder_anilist(conn, r"F:\Anime", entry, pattern)
             })
         };
@@ -411,6 +465,85 @@ mod tests {
         let shown = receiver.try_recv().unwrap().unwrap();
         assert_eq!(shown.content.state, None);
         assert_eq!(state.snapshot(), discord::load(&conn).unwrap());
+    }
+
+    #[test]
+    fn entry_of_the_playing_file_works_at_once() {
+        let mut conn = open_in_memory();
+        let (state, receiver) = state(&conn);
+        add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
+        state.update(Some(&scrobble(r"F:\Anime\a1.mkv")), true);
+        assert_eq!(sent(&receiver), [some("a1")]);
+
+        let save = |conn: &mut Connection, path: &str, title: &str| {
+            let entry = AnilistEntry {
+                id: 1,
+                title: title.to_string(),
+                cover_url: None,
+            };
+            state.save_lists(conn, |conn| discord::set_file_anilist(conn, path, entry))
+        };
+        assert!(save(&mut conn, r"F:\Anime\a1.mkv", " ").is_err());
+        assert!(save(&mut conn, r"F:\Private\a1.mkv", "Opening").is_err());
+        assert!(state.snapshot().files.is_empty());
+        assert!(sent(&receiver).is_empty());
+
+        save(&mut conn, "f:/anime/A1.mkv", "Opening").unwrap();
+        assert_eq!(sent(&receiver), [some("Opening")]);
+        save(&mut conn, r"F:\Anime\a1.mkv", "Corrected").unwrap();
+        assert_eq!(sent(&receiver), [some("Corrected")]);
+        // the same entry in a folder: its new title is also the one of the file
+        let to_folder = |conn: &Connection| {
+            let entry = AnilistEntry {
+                id: 1,
+                title: "Season".to_string(),
+                cover_url: None,
+            };
+            discord::set_folder_anilist(conn, r"F:\Anime", entry, "")
+        };
+        state.save_lists(&mut conn, to_folder).unwrap();
+        assert_eq!(sent(&receiver), [some("Season")]);
+
+        let to_per_file =
+            |conn: &Connection| discord::set_folder_text(conn, r"F:\Anime", ShownText::PerFile);
+        state.save_lists(&mut conn, to_per_file).unwrap();
+        assert!(sent(&receiver).is_empty(), "the entry of the file stays");
+        let remove = |conn: &Connection| discord::remove_file(conn, r"F:\Anime\a1.mkv");
+        state.save_lists(&mut conn, remove).unwrap();
+        assert_eq!(sent(&receiver), [None]);
+        assert_eq!(state.snapshot(), discord::load(&conn).unwrap());
+    }
+
+    /// The AniList entry is written first, so it has to be taken back as well.
+    #[test]
+    fn failed_save_of_a_file_changes_nothing() {
+        let mut conn = open_in_memory();
+        let (state, receiver) = state(&conn);
+        let entry = |title: &str| AnilistEntry {
+            id: 1,
+            title: title.to_string(),
+            cover_url: None,
+        };
+        add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
+        let to_folder =
+            |conn: &Connection| discord::set_folder_anilist(conn, r"F:\Anime", entry("Season"), "");
+        state.save_lists(&mut conn, to_folder).unwrap();
+        state.update(Some(&scrobble(r"F:\Anime\a1.mkv")), true);
+        assert_eq!(sent(&receiver), [some("Season")]);
+        let before = state.snapshot();
+
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER refuse BEFORE INSERT ON discord_files
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .unwrap();
+        let to_file = |conn: &Connection| {
+            discord::set_file_anilist(conn, r"F:\Anime\a1.mkv", entry("Opening"))
+        };
+        assert!(state.save_lists(&mut conn, to_file).is_err());
+        assert_eq!(state.snapshot(), before);
+        assert_eq!(discord::load(&conn).unwrap(), before);
+        assert!(sent(&receiver).is_empty());
     }
 
     #[test]

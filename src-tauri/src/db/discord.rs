@@ -1,6 +1,6 @@
 //! What the user chose in the window about Discord (#33): whether anything is shown at all, from
-//! which folders, and the AniList entries of those folders (#35). Only the database; what is in use
-//! at the moment is in `discord::state`.
+//! which folders, and the AniList entries of those folders (#35) and of single files (#39). Only the
+//! database; what is in use at the moment is in `discord::state`.
 
 use chrono::Utc;
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef};
@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::anilist::AnilistEntry;
 use crate::discord::episode::{DEFAULT_PATTERN, EpisodePattern};
-use crate::discord::presence::{is_same_folder, normalise_folder};
+use crate::discord::presence::{
+    is_file_in_folders, is_same_path, normalise_file, normalise_folder,
+};
 use crate::error::AppError;
 use crate::time::format_utc;
 
@@ -20,6 +22,9 @@ pub struct DiscordConfig {
     pub enabled: bool,
     /// Sorted by path, whatever the letter case.
     pub folders: Vec<DiscordFolder>,
+    /// Sorted like the folders. Also files whose folder is no longer on the list: they are not shown,
+    /// but the entry works again when the folder is back.
+    pub files: Vec<DiscordFile>,
     /// Always [`DEFAULT_PATTERN`], so that the window can offer it again after a change.
     pub default_episode_regex: String,
 }
@@ -37,14 +42,25 @@ pub struct DiscordFolder {
     pub episode_regex: String,
 }
 
-/// What Discord shows for a file. `fileName` / `title` / `anilist` in the window, `file_name` /
-/// `title` / `anilist` in the database.
+/// A file with its own AniList entry, which goes before the setting of its folder.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscordFile {
+    /// As `normalise_file` writes it.
+    pub path: String,
+    pub anilist: AnilistEntry,
+}
+
+/// What Discord shows for the files of a folder. `fileName` / `title` / `anilist` / `perFile` in the
+/// window, `file_name` / `title` / `anilist` / `per_file` in the database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ShownText {
     FileName,
     Title,
     Anilist,
+    /// Only the files with their own entry are shown, see [`DiscordFile`].
+    PerFile,
 }
 
 impl ToSql for ShownText {
@@ -53,6 +69,7 @@ impl ToSql for ShownText {
             ShownText::FileName => "file_name",
             ShownText::Title => "title",
             ShownText::Anilist => "anilist",
+            ShownText::PerFile => "per_file",
         }))
     }
 }
@@ -63,6 +80,7 @@ impl FromSql for ShownText {
             "file_name" => Ok(ShownText::FileName),
             "title" => Ok(ShownText::Title),
             "anilist" => Ok(ShownText::Anilist),
+            "per_file" => Ok(ShownText::PerFile),
             // The `CHECK` of the table keeps such values out.
             other => Err(FromSqlError::Other(
                 format!("unknown shown_text \"{other}\"").into(),
@@ -80,6 +98,7 @@ pub fn load(conn: &Connection) -> Result<DiscordConfig, AppError> {
     Ok(DiscordConfig {
         enabled,
         folders: load_folders(conn)?,
+        files: load_files(conn)?,
         default_episode_regex: DEFAULT_PATTERN.to_string(),
     })
 }
@@ -113,6 +132,27 @@ pub fn load_folders(conn: &Connection) -> Result<Vec<DiscordFolder>, AppError> {
     // Not `ORDER BY`: SQLite ignores the letter case only of ASCII letters.
     folders.sort_by_key(|folder| folder.path.to_lowercase());
     Ok(folders)
+}
+
+pub fn load_files(conn: &Connection) -> Result<Vec<DiscordFile>, AppError> {
+    let mut statement = conn.prepare(
+        "SELECT f.path, e.id, e.title, e.cover_url
+         FROM discord_files f JOIN anilist_entries e ON e.id = f.anilist_id",
+    )?;
+    let mut files = statement
+        .query_map([], |row| {
+            Ok(DiscordFile {
+                path: row.get(0)?,
+                anilist: AnilistEntry {
+                    id: row.get(1)?,
+                    title: row.get(2)?,
+                    cover_url: row.get(3)?,
+                },
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    files.sort_by_key(|file| file.path.to_lowercase());
+    Ok(files)
 }
 
 pub fn set_enabled(conn: &Connection, enabled: bool) -> Result<(), AppError> {
@@ -162,9 +202,8 @@ pub fn set_folder_text(
     Ok(())
 }
 
-/// Gives the folder an entry and a pattern, and switches it to AniList. An entry that is already in
-/// the table gets the new title and cover, so they change in the other folders with it too. Two
-/// writes, so the caller has to use a transaction.
+/// Gives the folder an entry and a pattern, and switches it to AniList. Two writes, so the caller has
+/// to use a transaction.
 pub fn set_folder_anilist(
     conn: &Connection,
     path: &str,
@@ -177,6 +216,46 @@ pub fn set_folder_anilist(
     let Some(folder) = find(conn, path)? else {
         return Err(AppError::DiscordFolderNotFound);
     };
+    save_entry(conn, &entry)?;
+    // NULL for the default one, so that a better default in a later version works here as well.
+    let own_regex = (episode_regex != DEFAULT_PATTERN).then_some(episode_regex);
+    conn.execute(
+        "UPDATE discord_folders SET shown_text = ?2, anilist_id = ?3, episode_regex = ?4
+         WHERE path = ?1",
+        params![folder.path, ShownText::Anilist, entry.id, own_regex],
+    )?;
+    Ok(())
+}
+
+/// Gives a single file its own entry. Only a file that the folders on the list allow to show; they are
+/// read here, so that it is the same transaction. Two writes, so the caller has to use one.
+pub fn set_file_anilist(
+    conn: &Connection,
+    path: &str,
+    entry: AnilistEntry,
+) -> Result<(), AppError> {
+    let entry = entry.validated()?;
+    let new = normalise_file(path).ok_or(AppError::DiscordFileOutsideFolders)?;
+    if !is_file_in_folders(&new, &load_folders(conn)?) {
+        return Err(AppError::DiscordFileOutsideFolders);
+    }
+    save_entry(conn, &entry)?;
+    // The same file in another letter case keeps its row, and only the entry changes.
+    let saved_path = match find_file(conn, &new)? {
+        Some(file) => file.path,
+        None => new,
+    };
+    conn.execute(
+        "INSERT INTO discord_files (path, anilist_id) VALUES (?1, ?2)
+         ON CONFLICT (path) DO UPDATE SET anilist_id = excluded.anilist_id",
+        params![saved_path, entry.id],
+    )?;
+    Ok(())
+}
+
+/// Writes an entry already checked by `validated`. One that is already in the table gets the new title
+/// and cover, so they change in every folder and file with it.
+fn save_entry(conn: &Connection, entry: &AnilistEntry) -> Result<(), AppError> {
     conn.execute(
         "INSERT INTO anilist_entries (id, title, cover_url, fetched_at) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (id) DO UPDATE SET title = excluded.title, cover_url = excluded.cover_url,
@@ -188,21 +267,23 @@ pub fn set_folder_anilist(
             format_utc(Utc::now())
         ],
     )?;
-    // NULL for the default one, so that a better default in a later version works here as well.
-    let own_regex = (episode_regex != DEFAULT_PATTERN).then_some(episode_regex);
-    conn.execute(
-        "UPDATE discord_folders SET shown_text = ?2, anilist_id = ?3, episode_regex = ?4
-         WHERE path = ?1",
-        params![folder.path, ShownText::Anilist, entry.id, own_regex],
-    )?;
     Ok(())
 }
 
 /// A folder that is not there is no error: the user has what they wanted. Its AniList entry stays,
-/// another folder may have it too.
+/// another folder may have it too. So do the entries of its files, for when the folder is back.
 pub fn remove_folder(conn: &Connection, path: &str) -> Result<(), AppError> {
     if let Some(folder) = find(conn, path)? {
         conn.execute("DELETE FROM discord_folders WHERE path = ?1", [folder.path])?;
+    }
+    Ok(())
+}
+
+/// Also works for a file whose folder is no longer on the list. As with folders, a missing one is no
+/// error, and the AniList entry stays.
+pub fn remove_file(conn: &Connection, path: &str) -> Result<(), AppError> {
+    if let Some(file) = find_file(conn, path)? {
+        conn.execute("DELETE FROM discord_files WHERE path = ?1", [file.path])?;
     }
     Ok(())
 }
@@ -213,8 +294,16 @@ fn find(conn: &Connection, path: &str) -> Result<Option<DiscordFolder>, AppError
     let folder = load_folders(conn)?
         .into_iter()
         // The text alone too, so that even a row that is not a valid path can be removed.
-        .find(|folder| folder.path == path || is_same_folder(&folder.path, path));
+        .find(|folder| folder.path == path || is_same_path(&folder.path, path));
     Ok(folder)
+}
+
+/// The file as it is written in the table, by the same rules as `find`.
+fn find_file(conn: &Connection, path: &str) -> Result<Option<DiscordFile>, AppError> {
+    let file = load_files(conn)?
+        .into_iter()
+        .find(|file| file.path == path || is_same_path(&file.path, path));
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -354,7 +443,12 @@ mod tests {
             episode_regex: r"#(\d+)".to_string(),
         };
         assert_eq!(load_folders(&conn).unwrap(), [expected.clone()]);
-        for shown_text in [ShownText::FileName, ShownText::Anilist, ShownText::Title] {
+        for shown_text in [
+            ShownText::FileName,
+            ShownText::Anilist,
+            ShownText::PerFile,
+            ShownText::Title,
+        ] {
             set_folder_text(&conn, r"F:\Anime", shown_text).unwrap();
             expected.shown_text = shown_text;
             assert_eq!(load_folders(&conn).unwrap(), [expected.clone()]);
@@ -449,12 +543,120 @@ mod tests {
         assert_eq!(load_folders(&conn).unwrap()[0].anilist, None);
     }
 
+    /// The paths of the files with the titles of their entries.
+    fn files(conn: &Connection) -> Vec<(String, String)> {
+        let files = load_files(conn).unwrap();
+        files
+            .into_iter()
+            .map(|file| (file.path, file.anilist.title))
+            .collect()
+    }
+
+    fn file(path: &str, title: &str) -> (String, String) {
+        (path.to_string(), title.to_string())
+    }
+
+    #[test]
+    fn per_file_needs_no_entry_of_the_folder() {
+        let conn = open_in_memory();
+        add(&conn, &[r"F:\a"]).unwrap();
+        set_folder_text(&conn, r"F:\a", ShownText::PerFile).unwrap();
+        let folder = load_folders(&conn).unwrap().remove(0);
+        assert_eq!(folder.shown_text, ShownText::PerFile);
+        assert_eq!(folder.anilist, None);
+    }
+
+    #[test]
+    fn files_are_normalised_sorted_and_saved_once() {
+        let conn = open_in_memory();
+        add(&conn, &[r"F:\Anime", r"\\nas\films"]).unwrap();
+        for path in [
+            "F:/Anime//b.mkv",
+            r"\\nas\films\c.mkv",
+            r"F:\Anime\Show\Żółw.mkv",
+            r"F:\Anime\A.mkv",
+        ] {
+            set_file_anilist(&conn, path, entry(1, "Old")).unwrap();
+        }
+        set_file_anilist(&conn, "f:/ANIME/show/ŻÓŁW.MKV", entry(2, " New ")).unwrap();
+        assert_eq!(
+            files(&conn),
+            [
+                file(r"\\nas\films\c.mkv", "Old"),
+                file(r"F:\Anime\A.mkv", "Old"),
+                file(r"F:\Anime\b.mkv", "Old"),
+                file(r"F:\Anime\Show\Żółw.mkv", "New"),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_a_file_inside_a_listed_folder_can_have_an_entry() {
+        let conn = open_in_memory();
+        add(&conn, &[r"F:\Anime"]).unwrap();
+        for path in [
+            "",
+            "a.mkv",
+            r"F:\Private\a.mkv",
+            r"F:\Anime2\a.mkv",
+            r"F:\Anime\..\Private\a.mkv",
+            r"F:\Anime",
+            r"F:\Anime\Show",
+            r"F:\Anime\Show 1.5\",
+            r"\\?\F:\Anime\a.mkv",
+            "https://example.com/a.mkv",
+        ] {
+            let error = set_file_anilist(&conn, path, entry(1, "AB")).unwrap_err();
+            assert!(
+                matches!(error, AppError::DiscordFileOutsideFolders),
+                "{path}: {error}"
+            );
+        }
+        let error = set_file_anilist(&conn, r"F:\Anime\a.mkv", entry(1, " ")).unwrap_err();
+        assert!(matches!(error, AppError::InvalidAnilistEntry));
+        assert!(files(&conn).is_empty());
+        assert_eq!(entries_count(&conn), 0);
+    }
+
+    #[test]
+    fn entry_shared_by_a_folder_and_a_file_has_one_title() {
+        let conn = open_in_memory();
+        add(&conn, &[r"F:\a"]).unwrap();
+        set_folder_anilist(&conn, r"F:\a", entry(1, "Old"), "").unwrap();
+        set_file_anilist(&conn, r"F:\a\OP.mkv", entry(1, "From the file")).unwrap();
+        let of_folder = load_folders(&conn).unwrap().remove(0).anilist;
+        assert_eq!(of_folder, Some(entry(1, "From the file")));
+
+        set_folder_anilist(&conn, r"F:\a", entry(1, "From the folder"), "").unwrap();
+        assert_eq!(files(&conn), [file(r"F:\a\OP.mkv", "From the folder")]);
+        assert_eq!(entries_count(&conn), 1);
+    }
+
+    #[test]
+    fn removed_folder_leaves_its_files_and_they_can_still_be_removed() {
+        let conn = open_in_memory();
+        add(&conn, &[r"F:\a"]).unwrap();
+        for path in [r"F:\a\1.mkv", r"F:\a\2.mkv"] {
+            set_file_anilist(&conn, path, entry(1, "AB")).unwrap();
+        }
+        remove_folder(&conn, r"F:\a").unwrap();
+        assert_eq!(files(&conn).len(), 2);
+        // twice: a missing one is no error
+        for _ in 0..2 {
+            remove_file(&conn, "f:/A/1.MKV").unwrap();
+            assert_eq!(files(&conn), [file(r"F:\a\2.mkv", "AB")]);
+        }
+        assert_eq!(entries_count(&conn), 1);
+    }
+
     #[test]
     fn config_has_the_shape_the_window_expects() {
         let conn = open_in_memory();
-        add(&conn, &[r"F:\a", r"F:\b", r"F:\c"]).unwrap();
+        add(&conn, &[r"F:\a", r"F:\b", r"F:\c", r"F:\d"]).unwrap();
         set_folder_text(&conn, r"F:\b", ShownText::Title).unwrap();
         set_folder_anilist(&conn, r"F:\c", entry(1, "CD"), "").unwrap();
+        set_folder_text(&conn, r"F:\d", ShownText::PerFile).unwrap();
+        set_file_anilist(&conn, r"F:\d\OP.mkv", entry(2, "EF")).unwrap();
         assert_eq!(
             serde_json::to_value(load(&conn).unwrap()).unwrap(),
             serde_json::json!({
@@ -481,6 +683,22 @@ mod tests {
                             "coverUrl": "https://s4.anilist.co/a.jpg"
                         },
                         "episodeRegex": ""
+                    },
+                    {
+                        "path": r"F:\d",
+                        "shownText": "perFile",
+                        "anilist": null,
+                        "episodeRegex": DEFAULT_PATTERN
+                    }
+                ],
+                "files": [
+                    {
+                        "path": r"F:\d\OP.mkv",
+                        "anilist": {
+                            "id": 2,
+                            "title": "EF",
+                            "coverUrl": "https://s4.anilist.co/a.jpg"
+                        }
                     }
                 ],
                 "defaultEpisodeRegex": DEFAULT_PATTERN
@@ -488,5 +706,7 @@ mod tests {
         );
         let read: ShownText = serde_json::from_str("\"fileName\"").unwrap();
         assert_eq!(read, ShownText::FileName);
+        let read: ShownText = serde_json::from_str("\"perFile\"").unwrap();
+        assert_eq!(read, ShownText::PerFile);
     }
 }

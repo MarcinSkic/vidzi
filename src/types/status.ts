@@ -13,9 +13,20 @@ const otherScrobbleSchema = z.object({
   saved: z.boolean(),
 })
 
+/** What Discord shows about the current scrobble. The Rust side is `Content` in `discord/presence.rs`. */
+export const shownOnDiscordSchema = z.object({
+  title: z.string(),
+  /** The second line, e.g. `Episode 2`. */
+  detail: z.string().nullable(),
+  coverUrl: z.string().nullable(),
+})
+export type ShownOnDiscord = z.infer<typeof shownOnDiscordSchema>
+
 export const statusSchema = z.object({
   message: z.string(),
   currentScrobble: scrobbleModelSchema.nullable(),
+  /** Also during a pause, when Discord itself shows nothing. Null when it may not be shown there. */
+  discord: shownOnDiscordSchema.nullable(),
   // Null before the first poll.
   scrobbleDuration: z.number().nullable(),
   // Also null while the length of the file is unknown, and for a live stream, which has none.

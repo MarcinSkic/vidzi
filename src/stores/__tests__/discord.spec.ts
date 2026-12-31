@@ -6,7 +6,9 @@ import {
   getDiscordConfig,
   onDiscordChanged,
   previewEpisodes,
+  removeDiscordFile,
   setDiscordEnabled,
+  setDiscordFileAnilist,
   setDiscordFolderAnilist,
   setDiscordFolderText,
 } from '@/services/tauri'
@@ -19,8 +21,10 @@ vi.mock('@/services/tauri', () => ({
   logError: vi.fn(),
   onDiscordChanged: vi.fn(),
   previewEpisodes: vi.fn(),
+  removeDiscordFile: vi.fn(),
   removeDiscordFolder: vi.fn(),
   setDiscordEnabled: vi.fn(),
+  setDiscordFileAnilist: vi.fn(),
   setDiscordFolderAnilist: vi.fn(),
   setDiscordFolderText: vi.fn(),
 }))
@@ -35,6 +39,7 @@ const on: DiscordConfig = {
       episodeRegex: 'E(\\d+)',
     },
   ],
+  files: [],
   defaultEpisodeRegex: 'E(\\d+)',
 }
 const off: DiscordConfig = { ...on, enabled: false }
@@ -99,6 +104,17 @@ describe('useDiscordStore', () => {
     await store.start()
     await store.setFolderAnilist('F:\\Anime', entry, '')
     expect(setDiscordFolderAnilist).toHaveBeenCalledWith('F:\\Anime', entry, '')
+    expect(store.config).toEqual(on)
+  })
+
+  it('saves and removes the entry of a file, which also changes only when the event comes', async () => {
+    const entry: AnilistEntry = { id: 101633, title: 'BanG Dream! 2nd Season', coverUrl: null }
+    const store = useDiscordStore()
+    await store.start()
+    await store.setFileAnilist('F:\\Anime\\OP.mkv', entry)
+    expect(setDiscordFileAnilist).toHaveBeenCalledExactlyOnceWith('F:\\Anime\\OP.mkv', entry)
+    await store.removeFile('F:\\Anime\\OP.mkv')
+    expect(removeDiscordFile).toHaveBeenCalledExactlyOnceWith('F:\\Anime\\OP.mkv')
     expect(store.config).toEqual(on)
   })
 
