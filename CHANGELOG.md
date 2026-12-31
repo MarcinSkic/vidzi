@@ -1,5 +1,33 @@
 <div align="right">
 
+## v1.5.0 (2026-12-31)
+
+</div>
+
+## Your own text on Discord
+
+- Each folder has a template for the first and the second line, so you decide what Discord shows. The ready ones work as before: file name, title, AniList title with the episode number
+- Templates can use the file name, the title, the AniList title, the episode number and any part of the file name found by your regex. The syntax is that of [Jinja](https://jinja.palletsprojects.com/en/stable/templates/)
+- Give alternatives, e.g. `{{ anilist or file }}` shows the file name when there is no AniList title
+- Shift the episode number, e.g. `{{ index - 12 }}` for a second season numbered from 13
+- The new "Opening / Ending" template turns `0160. Oshi No Ko S2 OP2` into "Oshi No Ko S2" and "Opening 2"
+- The form shows the result on files from the folder before you save
+
+## AniList entries of single files
+
+- A file can have its own AniList entry, e.g. in a folder with openings from many shows. Right-click it in History, or use the button next to the current scrobble
+- The entry of a file goes before the one of its folder. The file still has to be in a folder on the Discord list
+- The window shows the same title, second line and cover as Discord
+
+## Before you update
+
+- Your folders keep their settings. **After the update, version 1.4.0 and older cannot open the database**, so copy `tracker.db` first if you may want to go back
+- If you wrote your own regex with a named group for the episode number, name that group `index`, e.g. `E(?<index>\d+)`
+
+**Full Changelog**: https://github.com/MarcinSkic/vidzi/compare/v1.4.0...v1.5.0
+
+<div align="right">
+
 ## v1.4.0 (2026-12-30)
 
 </div>
