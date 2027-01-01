@@ -9,8 +9,11 @@ export interface FolderPreset {
   nameRegex?: string
 }
 
-/** `0160. Show S2 OP2`: the season stays in the name. A file without a type has only the name. */
-const OPENING_REGEX = String.raw`^(?:\d{4}\.? )?(?<name>.+?)(?: ?(?<type>OPED|OP|ED|IN)(?<number>\d*))?$`
+/**
+ * `0160. Show S2 OP2`: the season stays in the name. A file without a type has only the name.
+ * `Show EP3 ED`: a song of one episode. Not the group `index`, because episode 0 would count as none.
+ */
+const OPENING_REGEX = String.raw`^(?:\d{4}\.? )?(?<name>.+?)(?: EP(?<episode>\d+))?(?: ?(?<type>OPED|OP|ED|IN)(?<number>\d*))?$`
 
 export const FOLDER_PRESETS: FolderPreset[] = [
   { name: 'File name', line1: '{{ anilist or file }}', line2: '' },
@@ -20,7 +23,7 @@ export const FOLDER_PRESETS: FolderPreset[] = [
   {
     name: 'Opening / Ending',
     line1: '{{ anilist or name }}',
-    line2: '{{ {\'OP\': \'Opening\', \'ED\': \'Ending\', \'IN\': \'Insert\', \'OPED\': \'Opening / Ending\'}[type] }} {{ number or \'\' }}',
+    line2: '{% if episode %}Episode {{ episode }} {% endif %}{{ {\'OP\': \'Opening\', \'ED\': \'Ending\', \'IN\': \'Insert\', \'OPED\': \'Opening / Ending\'}[type] }} {{ number or \'\' }}',
     nameRegex: OPENING_REGEX,
   },
 ]
