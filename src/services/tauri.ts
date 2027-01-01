@@ -48,11 +48,21 @@ export async function getDiscordConfig(): Promise<DiscordConfig> {
   return discordConfigSchema.parse(await invoke<unknown>('get_discord_config'))
 }
 
-// The six changes return nothing; the new state comes through `onDiscordChanged`.
+// The changes return nothing; the new state comes through `onDiscordChanged`.
 
 /** Off works at once, even when this rejects because it could not be saved. */
 export async function setDiscordEnabled(enabled: boolean): Promise<void> {
   await invoke('set_discord_enabled', { enabled })
+}
+
+/** How long a paused file stays on Discord; 0 = it disappears at once. */
+export async function setDiscordPauseMinutes(minutes: number): Promise<void> {
+  await invoke('set_discord_pause_minutes', { minutes })
+}
+
+/** Adds one folder together with its form, or nothing. */
+export async function addDiscordFolder(path: string, form: FolderForm): Promise<void> {
+  await invoke('add_discord_folder', { path, form })
 }
 
 /** All or nothing. A rejection quotes the folder, so its message must not be logged. */

@@ -250,6 +250,25 @@ function periodEnd(start: CalendarDate, level: Period): CalendarDate {
   }
 }
 
+/**
+ * How many days an average per day is counted over: all of the range, but none after today. Without a
+ * first day in the filters, from `firstDay`, the day of the first scrobble. `null` when there is no
+ * average to show: no such day, a range in the future, or a single day, which is its own average.
+ */
+export function averageDays(range: ChartRange, firstDay: string | null, today: CalendarDate): number | null {
+  const from = range.kind === 'all'
+    ? firstDay === null
+      ? null
+      : parseDate(firstDay)
+    : range.from
+  const to = range.to
+    ? earlier(range.to, today)
+    : today
+  if (from === null || from.compare(to) >= 0)
+    return null
+  return countDays({ from, to })
+}
+
 function periodLabel(start: CalendarDate, level: Period): string {
   switch (level) {
     case 'year':

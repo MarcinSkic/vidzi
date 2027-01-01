@@ -11,6 +11,7 @@ vi.mock('@/services/tauri', () => ({}))
 const entry = { id: 1, title: 'Opening', coverUrl: null }
 const config: DiscordConfig = {
   enabled: true,
+  pauseMinutes: 2,
   folders: [
     {
       path: 'F:\\Anime',

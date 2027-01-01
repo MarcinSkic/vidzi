@@ -6,13 +6,14 @@ import { TYPING_PAUSE_MS } from './useFiltersForm'
 
 /**
  * What the form of a folder would show for its files: at once when it opens, then after a pause in
- * changes. `form` and `ownFiles` have to read reactive state, because their changes are watched.
+ * changes. `path`, `form` and `ownFiles` have to read reactive state, because their changes are watched.
  * `ownFiles` are the files with their own entry: Rust knows them, but they change the answer.
  */
 export function useFolderPreview(
+  path: () => string,
   form: () => FolderForm,
   ownFiles: () => DiscordFile[],
-  load: (form: FolderForm) => Promise<FolderPreview>,
+  load: (path: string, form: FolderForm) => Promise<FolderPreview>,
 ) {
   /** The newest answer with the form it is about, which can be older than what is in the fields now. */
   const answer = shallowRef<{ form: FolderForm, preview: FolderPreview } | null>(null)
@@ -32,7 +33,7 @@ export function useFolderPreview(
     const requestedForm = form()
     isPreviewing.value = true
     try {
-      const preview = await load(requestedForm)
+      const preview = await load(path(), requestedForm)
       if (request !== latestRequest)
         return
       answer.value = { form: requestedForm, preview }
@@ -50,6 +51,7 @@ export function useFolderPreview(
   // As text, to compare the content: every `discord-changed` event brings new objects, also when only
   // the switch has changed.
   watch(() => JSON.stringify([
+    path(),
     form(),
     ownFiles(),
   ]), () => {

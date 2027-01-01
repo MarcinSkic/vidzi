@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { fileNameOf, isFileInFolder, isSamePath } from '../paths'
+import { fileNameOf, foldersOf, isFileInFolder, isSamePath } from '../paths'
 
 // The cases of the tests in `discord/presence.rs`, which has to give the same answers.
 
@@ -78,5 +78,36 @@ describe('fileNameOf', () => {
     'F:\\',
   ])('%s is not a file that can be used', (path) => {
     expect(fileNameOf(path)).toBeNull()
+  })
+})
+
+describe('foldersOf', () => {
+  it.each([
+    [
+      'F:\\Anime\\Show\\S1\\a.mkv',
+      ['F:\\Anime\\Show\\S1', 'F:\\Anime\\Show', 'F:\\Anime'],
+    ],
+    [
+      'F:/Anime/a.mkv',
+      ['F:\\Anime'],
+    ],
+    [
+      'F:\\a.mkv',
+      ['F:\\'],
+    ],
+    [
+      '\\\\nas\\films\\Show\\a.mkv',
+      ['\\\\nas\\films\\Show', '\\\\nas\\films'],
+    ],
+    // Rust refuses folders with a name like this, but not the ones above it
+    [
+      'F:\\Anime\\Show.\\S1\\a.mkv',
+      ['F:\\Anime'],
+    ],
+    ['F:\\Show \\a.mkv', []],
+    ['F:\\Anime\\', []],
+    ['https://example.com/a.mkv', []],
+  ])('%s', (path, expected) => {
+    expect(foldersOf(path)).toEqual(expected)
   })
 })

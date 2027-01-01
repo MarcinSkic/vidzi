@@ -20,6 +20,8 @@ const props = defineProps<{
   rowsLabel: string
   /** The group of a row; a heading is shown above the first row of each group. */
   groupLabel?: (row: TData) => string
+  /** What the heading says at its right end; `null` = nothing. */
+  groupSummary?: (row: TData) => string | null
   /** What a row is still known by after a refresh; needed only to mark the row of an open menu. */
   rowKey?: (row: TData) => string
 }>()
@@ -127,7 +129,12 @@ function refuseLongPress(event: PointerEvent): void {
                     @pointerdown="refuseLongPress"
                   >
                     <TableCell :colspan="columns.length" class="px-3 py-2 font-semibold">
-                      {{ headings[row.index] }}
+                      <div class="flex flex-wrap justify-between gap-x-4">
+                        <span>{{ headings[row.index] }}</span>
+                        <span v-if="groupSummary?.(row.original)" class="font-normal text-muted-foreground tabular-nums">
+                          {{ groupSummary(row.original) }}
+                        </span>
+                      </div>
                     </TableCell>
                   </TableRow>
                   <!-- `selected` marks the row of the open menu. -->

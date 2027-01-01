@@ -64,6 +64,8 @@ export const scrobblesByPeriodSchema = z.object({
   periods: z.array(periodStatsSchema),
   /** Matching scrobbles without a date, which belong to no period. */
   undated: z.number().int().nonnegative(),
+  /** The local day of the first scrobble with a date; `null` = there is none. */
+  firstDay: z.iso.date().nullable(),
 })
 export type ScrobblesByPeriod = z.infer<typeof scrobblesByPeriodSchema>
 
@@ -75,7 +77,13 @@ function pageResultSchema<T extends z.ZodType>(itemSchema: T) {
   })
 }
 
-export const scrobblesPageSchema = pageResultSchema(scrobbleModelSchema)
+export const scrobblesPageSchema = pageResultSchema(scrobbleModelSchema).extend({
+  /**
+   * The local days of the items, each with all its matching scrobbles, also those on other pages.
+   * Empty when the page is not sorted by date.
+   */
+  days: z.array(periodStatsSchema),
+})
 export type ScrobblesPage = z.infer<typeof scrobblesPageSchema>
 
 export const filesPageSchema = pageResultSchema(groupedByFileSchema)

@@ -16,8 +16,8 @@ use crate::db::discord::{DiscordConfig, FolderForm};
 use crate::db::filters::{self, Filters};
 use crate::db::paging::{PageRequest, PageResult};
 use crate::db::scrobbles::{
-    self, DEFAULT_FILES_SORT, DEFAULT_HISTORY_SORT, FilesSort, GroupedByFile, HistorySort, Period,
-    ScrobbleModel, ScrobblesByPeriod, TotalTime,
+    self, DEFAULT_FILES_SORT, DEFAULT_HISTORY_SORT, FilesSort, GroupedByFile, HistoryPage,
+    HistorySort, Period, ScrobblesByPeriod, TotalTime,
 };
 use crate::db::{self, csv_import, with_db};
 use crate::discord::preview::FolderPreview;
@@ -61,11 +61,27 @@ pub async fn set_discord_enabled(app: AppHandle, enabled: bool) -> Result<(), Ap
     state::set_enabled(&app, enabled).await
 }
 
+/// How long a paused file stays on Discord; 0 = it disappears at once.
+#[tauri::command]
+pub async fn set_discord_pause_minutes(app: AppHandle, minutes: u32) -> Result<(), AppError> {
+    state::set_pause_minutes(&app, minutes).await
+}
+
 /// Adds the folders picked in the window, or none if one of them cannot be used. Those already on
 /// the list are skipped.
 #[tauri::command]
 pub async fn add_discord_folders(app: AppHandle, paths: Vec<String>) -> Result<(), AppError> {
     state::add_folders(&app, paths).await
+}
+
+/// Adds one folder together with its form, or nothing when there is a mistake in either.
+#[tauri::command]
+pub async fn add_discord_folder(
+    app: AppHandle,
+    path: String,
+    form: FolderForm,
+) -> Result<(), AppError> {
+    state::add_folder(&app, path, form).await
 }
 
 /// Saves the form of a folder: its AniList entry, the file name regex and the templates of both lines.
@@ -108,7 +124,7 @@ pub async fn remove_discord_file(app: AppHandle, path: String) -> Result<(), App
     state::remove_file(&app, path).await
 }
 
-/// The videos directly in a folder from the list, with what the form would show for them. A mistake
+/// The videos directly in a folder, also one that is not on the list yet, with what the form would show for them. A mistake
 /// in the form is not an error here: it comes back next to the field it is about.
 #[tauri::command]
 pub async fn preview_discord_folder(
@@ -126,12 +142,12 @@ pub async fn get_scrobbles(
     filters: Filters,
     page: Option<PageRequest>,
     sort: Option<HistorySort>,
-) -> Result<PageResult<ScrobbleModel>, AppError> {
+) -> Result<HistoryPage, AppError> {
     let page = page.unwrap_or_default();
     let sort = sort.unwrap_or(DEFAULT_HISTORY_SORT);
     // `move`: the closure takes `filters` with it to the database thread.
     with_db(&app, move |conn| {
-        scrobbles::list_page(conn, &filters, sort, page)
+        scrobbles::history_page(conn, &filters, sort, page)
     })
     .await
 }

@@ -140,6 +140,12 @@ const MIGRATION_STEPS: &[M] = &[
         DROP TABLE discord_folders;
         ALTER TABLE discord_folders_new RENAME TO discord_folders;",
     ),
+    // v7 (#32) — how long a paused file stays on Discord. 0 = not at all. The upper limit is
+    // `MAX_PAUSE_MINUTES` in `db/discord.rs`.
+    M::up(
+        "ALTER TABLE discord_settings ADD COLUMN pause_minutes INTEGER NOT NULL DEFAULT 2
+            CHECK (pause_minutes BETWEEN 0 AND 1440);",
+    ),
 ];
 
 pub const MIGRATIONS: Migrations = Migrations::from_slice(MIGRATION_STEPS);
@@ -280,7 +286,7 @@ mod tests {
     #[test]
     fn fresh_database_gets_the_newest_schema() {
         let conn = open_in_memory();
-        assert_eq!(user_version(&conn), 6);
+        assert_eq!(user_version(&conn), 7);
 
         let columns: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info('scrobbles') ORDER BY cid")
@@ -381,7 +387,7 @@ mod tests {
         assert_eq!(user_version(&conn), 1);
 
         migrate(&mut conn).unwrap();
-        assert_eq!(user_version(&conn), 6);
+        assert_eq!(user_version(&conn), 7);
         let rows = scrobbles::list(&conn, &filters::Filters::default()).unwrap();
         let a = scrobbles::ScrobbleModel {
             id: "0a1b2c3d-0000-0000-0000-000000000001".into(),
@@ -422,7 +428,7 @@ mod tests {
         )
         .unwrap();
         migrate(&mut conn).unwrap();
-        assert_eq!(user_version(&conn), 6);
+        assert_eq!(user_version(&conn), 7);
         let after = scrobbles::list(&conn, &filters::Filters::default()).unwrap();
         let expected = scrobbles::ScrobbleModel {
             id: "0a1b2c3d-0000-0000-0000-000000000001".into(),
@@ -454,9 +460,10 @@ mod tests {
         .unwrap();
 
         migrate(&mut conn).unwrap();
-        assert_eq!(user_version(&conn), 6);
+        assert_eq!(user_version(&conn), 7);
         let config = discord::load(&conn).unwrap();
         assert!(!config.enabled);
+        assert_eq!(config.pause_minutes, 2);
         let folder = |path: &str, line1: &str| discord::DiscordFolder {
             path: path.to_string(),
             anilist: None,
@@ -487,7 +494,7 @@ mod tests {
         .unwrap();
 
         migrate(&mut conn).unwrap();
-        assert_eq!(user_version(&conn), 6);
+        assert_eq!(user_version(&conn), 7);
         let config = discord::load(&conn).unwrap();
         assert!(!config.enabled && config.files.is_empty());
         let rows: Vec<(&str, &str)> = config
@@ -535,7 +542,7 @@ mod tests {
         .unwrap();
 
         migrate(&mut conn).unwrap();
-        assert_eq!(user_version(&conn), 6);
+        assert_eq!(user_version(&conn), 7);
         let config = discord::load(&conn).unwrap();
         let season = AnilistEntry {
             id: 1,
@@ -583,8 +590,10 @@ mod tests {
             "INSERT INTO discord_folders (path, line1, anilist_id) VALUES ('F:', 'a', 1)",
             "INSERT INTO discord_files VALUES ('F:\\a.mkv', 1)",
             "INSERT INTO discord_files VALUES ('F:\\a.mkv', NULL)",
-            "INSERT INTO discord_settings VALUES (2, 1)",
+            "INSERT INTO discord_settings (id) VALUES (2)",
             "UPDATE discord_settings SET enabled = 2",
+            "UPDATE discord_settings SET pause_minutes = -1",
+            "UPDATE discord_settings SET pause_minutes = 1441",
         ] {
             assert!(conn.execute(sql, []).is_err(), "{sql}");
         }

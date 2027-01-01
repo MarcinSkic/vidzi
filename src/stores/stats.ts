@@ -86,7 +86,7 @@ export const useStatsStore = defineStore('stats', () => {
     ],
   })
 
-  const history = ref<ScrobblesPage>({ items: [], total: 0 })
+  const history = ref<ScrobblesPage>({ items: [], total: 0, days: [] })
   const files = ref<FilesPage>({ items: [], total: 0 })
   const totalTime = ref<TotalTime | null>(null)
   // Shallow, because `ref` would lose the type of `CalendarDate`.

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { FolderPreset, FolderTexts } from './folderPresets'
-import type { AnilistEntry, DiscordFolder } from '@/types/discord'
+import type { AnilistEntry, DiscordFolder, FolderForm } from '@/types/discord'
 import { computed, onMounted, shallowRef, useId, useTemplateRef } from 'vue'
 import { Button } from '@/components/ui/button'
 import { isFileInFolder } from '@/lib/paths'
@@ -12,12 +12,16 @@ import FolderPreviewList from './FolderPreviewList.vue'
 import { useFolderPreview } from './useFolderPreview'
 
 const props = defineProps<{
+  /** Its path can change while the form is open; what is typed in the form stays. */
   folder: DiscordFolder
+  save: (form: FolderForm) => Promise<void>
 }>()
 
 const emit = defineEmits<{
   close: []
 }>()
+
+defineExpose({ focusFirstField })
 
 /** What the lines can use besides the groups of the pattern. */
 const FIELDS: { name: string, meaning: string }[] = [
@@ -35,7 +39,7 @@ const id = useId()
 const anilistForm = useTemplateRef('anilistForm')
 const regexField = useTemplateRef('regexField')
 
-// All of this is read only once: later changes of the folder must not replace what the user types.
+// The rest is read only once: later changes of the folder must not replace what the user types.
 const entry = shallowRef(props.folder.anilist)
 const texts = shallowRef<FolderTexts>({
   nameRegex: props.folder.nameRegex,
@@ -52,9 +56,10 @@ const {
   loadError,
   isPreviewing,
 } = useFolderPreview(
+  () => props.folder.path,
   () => ({ anilist: entry.value, ...texts.value }),
   () => discord.config?.files.filter(file => isFileInFolder(file.path, props.folder.path)) ?? [],
-  form => discord.previewFolder(props.folder.path, form),
+  discord.previewFolder,
 )
 
 const hasFieldError = computed(() =>
@@ -63,7 +68,12 @@ const hasFieldError = computed(() =>
 const defaultNameRegex = computed(() => discord.config?.defaultNameRegex ?? null)
 const applyPreset = createPresetFiller(() => defaultNameRegex.value)
 
-onMounted(() => anilistForm.value?.focusFirstField())
+onMounted(focusFirstField)
+
+/** For a dialog, which can take the focus only after it has opened. */
+function focusFirstField(): void {
+  anilistForm.value?.focusFirstField()
+}
 
 function edit(change: Partial<FolderTexts>): void {
   texts.value = {
@@ -84,8 +94,8 @@ function restoreDefaultRegex(): void {
   regexField.value?.focus()
 }
 
-async function save(anilist: AnilistEntry | null): Promise<void> {
-  await discord.setFolder(props.folder.path, { anilist, ...texts.value })
+async function saveWith(anilist: AnilistEntry | null): Promise<void> {
+  await props.save({ anilist, ...texts.value })
 }
 </script>
 
@@ -96,8 +106,8 @@ async function save(anilist: AnilistEntry | null): Promise<void> {
       v-slot="{ isSaving }"
       :path="folder.path"
       :initial-entry="folder.anilist"
-      :save="save"
-      :save-without-entry="() => save(null)"
+      :save="saveWith"
+      :save-without-entry="() => saveWith(null)"
       @entry-change="newEntry => entry = newEntry"
       @close="emit('close')"
     >

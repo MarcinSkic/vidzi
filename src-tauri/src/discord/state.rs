@@ -7,12 +7,15 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
+use chrono::{TimeDelta, Utc};
 use rusqlite::Connection;
 use tauri::{AppHandle, Emitter, Manager};
 
 use super::client::DiscordPresence;
 use super::name_parts::NameParser;
-use super::presence::{Content, entry_for_scrobble, is_same_path, presence_content};
+use super::presence::{
+    Content, entry_for_scrobble, is_same_path, normalise_folder, presence_content,
+};
 use super::preview::{self, FolderPreview};
 use super::progress::{Shown, Times};
 use super::template::Renderer;
@@ -22,6 +25,7 @@ use crate::db::scrobbles::Scrobble;
 use crate::db::with_db;
 use crate::error::AppError;
 use crate::scrobbler::engine::StatusUpdate;
+use crate::scrobbler::tracker::Playback;
 use crate::tray;
 
 /// Name of the Tauri event carrying a [`DiscordConfig`].
@@ -37,8 +41,9 @@ pub struct DiscordState {
 
 struct Inner {
     config: DiscordConfig,
-    /// The status of the main scrobble, only while it plays.
-    playing: Option<StatusUpdate>,
+    /// The status of the main scrobble.
+    status: Option<StatusUpdate>,
+    playback: Playback,
     presence: DiscordPresence,
     names: NameParser,
     renderer: Renderer,
@@ -49,7 +54,8 @@ struct Inner {
 }
 
 impl Inner {
-    /// To be called after every change of `config` or `playing`. Never waits for Discord.
+    /// To be called after every change of `config`, `status` or `playback`, and as time passes
+    /// during a pause. Never waits for Discord.
     fn refresh(&mut self) {
         let shown = self.shown();
         self.presence.show(shown, Instant::now());
@@ -57,7 +63,19 @@ impl Inner {
 
     /// The times come from when the player answered, so they are right whenever this is called.
     fn shown(&mut self) -> Option<Shown> {
-        let status = self.playing.as_ref()?;
+        let status = self.status.as_ref()?;
+        let times = match self.playback {
+            Playback::Playing => status.position.as_ref().map(Times::new),
+            Playback::Paused { since } => {
+                let limit = TimeDelta::minutes(i64::from(self.config.pause_minutes));
+                if Utc::now() - since >= limit {
+                    return None;
+                }
+                // Discord moves the bar by itself and cannot stop it, so there is none.
+                None
+            }
+            Playback::Nothing => return None,
+        };
         let scrobble = status.current_scrobble.as_ref()?;
         Some(Shown {
             content: presence_content(
@@ -67,7 +85,7 @@ impl Inner {
                 &self.renderer,
             )?,
             location: scrobble.location.clone(),
-            times: status.position.as_ref().map(Times::new),
+            times,
         })
     }
 }
@@ -77,7 +95,8 @@ impl DiscordState {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 config,
-                playing: None,
+                status: None,
+                playback: Playback::Nothing,
                 presence,
                 names: NameParser::default(),
                 renderer: Renderer::default(),
@@ -92,16 +111,17 @@ impl DiscordState {
         self.lock().config.clone()
     }
 
-    /// Called by the scrobbler after every event of the players.
-    pub fn update(&self, status: Option<&StatusUpdate>, is_playing: bool) {
+    /// Called by the scrobbler after every event of the players. They come every few seconds at most,
+    /// also during a pause, so nothing else has to watch for the end of the time after a pause.
+    pub fn update(&self, status: Option<&StatusUpdate>, playback: Playback) {
         let mut inner = self.lock();
-        // `filter` turns `Some` into `None` when nothing plays.
-        inner.playing = status.filter(|_| is_playing).cloned();
+        inner.status = status.cloned();
+        inner.playback = playback;
         inner.refresh();
     }
 
-    /// What Discord shows about this scrobble while it plays, for the window. Also for a paused one,
-    /// about which Discord itself gets nothing. Changes nothing and sends nothing.
+    /// What Discord shows about this scrobble while it plays, for the window. Also for one
+    /// paused so long that Discord itself gets nothing. Changes nothing and sends nothing.
     pub fn content_of(&self, status: Option<&StatusUpdate>) -> Option<Content> {
         let scrobble = status?.current_scrobble.as_ref();
         let mut guard = self.lock();
@@ -151,6 +171,16 @@ impl DiscordState {
             inner.config.enabled = enabled;
             inner.refresh();
         }
+        Ok(())
+    }
+
+    /// On the database thread. Whoever calls this holds the app's only connection until the end, so
+    /// two changes get to the memory in the same order as to the database.
+    fn save_pause_minutes(&self, conn: &Connection, minutes: u32) -> Result<(), AppError> {
+        discord::set_pause_minutes(conn, minutes)?;
+        let mut inner = self.lock();
+        inner.config.pause_minutes = minutes;
+        inner.refresh();
         Ok(())
     }
 
@@ -220,6 +250,23 @@ pub async fn set_enabled(app: &AppHandle, enabled: bool) -> Result<(), AppError>
     })
 }
 
+/// How long a paused file stays on Discord. Works at once, also for one that is paused now.
+pub async fn set_pause_minutes(app: &AppHandle, minutes: u32) -> Result<(), AppError> {
+    let state = app.state::<DiscordState>().inner().clone();
+    let for_db = state.clone();
+    with_db(app, move |conn| for_db.save_pause_minutes(conn, minutes)).await?;
+    state.announce(app);
+    Ok(())
+}
+
+/// A folder with its form, all or nothing, so that Discord never shows its files in another way.
+pub async fn add_folder(app: &AppHandle, path: String, form: FolderForm) -> Result<(), AppError> {
+    change_lists(app, move |conn| {
+        discord::add_folder_with_form(conn, path, form)
+    })
+    .await
+}
+
 /// All or nothing.
 pub async fn add_folders(app: &AppHandle, paths: Vec<String>) -> Result<(), AppError> {
     change_lists(app, move |conn| discord::add_folders(conn, &paths)).await
@@ -230,23 +277,27 @@ pub async fn set_folder(app: &AppHandle, path: String, form: FolderForm) -> Resu
     change_lists(app, move |conn| discord::set_folder(conn, &path, form)).await
 }
 
-/// Only for a folder on the list, so that the window cannot look into any other.
+/// Also for a folder that is not on the list yet, whose form is open before it is added. The window
+/// could look into any folder anyway, by adding it first.
 pub async fn preview_folder(
     app: &AppHandle,
     path: &str,
     form: FolderForm,
 ) -> Result<FolderPreview, AppError> {
     let config = app.state::<DiscordState>().snapshot();
-    let folder = config
+    let listed = config
         .folders
         .into_iter()
-        .find(|folder| is_same_path(&folder.path, path))
-        .ok_or(AppError::DiscordFolderNotFound)?;
+        .find(|folder| is_same_path(&folder.path, path));
+    let path = match listed {
+        Some(folder) => folder.path,
+        None => normalise_folder(path)
+            .ok_or_else(|| AppError::InvalidDiscordFolder(path.to_string()))?,
+    };
     let own_files = config.files;
     // Reading a folder blocks, for seconds when its disk has to wake up. `move` gives the closure
-    // its own `folder`, `form` and `own_files`, because it runs on another thread.
-    tauri::async_runtime::spawn_blocking(move || preview::preview(folder.path, form, &own_files))
-        .await?
+    // its own `path`, `form` and `own_files`, because it runs on another thread.
+    tauri::async_runtime::spawn_blocking(move || preview::preview(path, form, &own_files)).await?
 }
 
 pub async fn remove_folder(app: &AppHandle, path: String) -> Result<(), AppError> {
@@ -377,13 +428,13 @@ mod tests {
         add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
         let first = scrobble(r"F:\Anime\a1.mkv");
         let private = scrobble(r"F:\Private\a2.mkv");
-        state.update(None, false);
+        state.update(None, Playback::Nothing);
         for _ in 0..3 {
-            state.update(Some(&first), true);
+            state.update(Some(&first), Playback::Playing);
         }
-        state.update(Some(&first), false);
-        state.update(Some(&first), true);
-        state.update(Some(&private), true);
+        state.update(Some(&first), Playback::Nothing);
+        state.update(Some(&first), Playback::Playing);
+        state.update(Some(&private), Playback::Playing);
         assert_eq!(sent(&receiver), [some("a1"), None, some("a1"), None]);
     }
 
@@ -395,14 +446,14 @@ mod tests {
         let safe = scrobble(r"F:\Anime\a1.mkv");
         let private = scrobble(r"F:\Private\a1.mkv");
 
-        state.update(Some(&safe), true);
+        state.update(Some(&safe), Playback::Playing);
         let shown = state.content_of(Some(&safe));
         assert_eq!(shown, Some(Content::only_text("a1")));
         assert_eq!(sent(&receiver), [some("a1")]);
 
-        state.update(Some(&safe), false);
+        state.update(Some(&safe), Playback::Nothing);
         assert_eq!(state.content_of(Some(&safe)), shown);
-        assert_eq!(sent(&receiver), [None], "Discord gets nothing while paused");
+        assert_eq!(sent(&receiver), [None], "Discord gets nothing any more");
 
         assert_eq!(state.content_of(Some(&private)), None);
         assert_eq!(state.content_of(None), None);
@@ -411,12 +462,78 @@ mod tests {
         assert!(sent(&receiver).is_empty());
     }
 
+    fn paused_for(seconds: i64) -> Playback {
+        Playback::Paused {
+            since: Utc::now() - TimeDelta::seconds(seconds),
+        }
+    }
+
+    #[test]
+    fn pause_takes_the_bar_away_and_later_everything() {
+        let mut conn = open_in_memory();
+        let (state, receiver) = state(&conn);
+        add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
+        let file = at_position(scrobble(r"F:\Anime\a1.mkv"), 0, 10.0);
+        // (text, has a bar)
+        let shown = || -> Vec<Option<(String, bool)>> {
+            let messages = receiver.try_iter();
+            messages
+                .map(|shown| shown.map(|shown| (shown.content.text, shown.times.is_some())))
+                .collect()
+        };
+        let with_bar = Some(("a1".to_string(), true));
+        let without_bar = Some(("a1".to_string(), false));
+
+        state.update(Some(&file), Playback::Playing);
+        state.update(Some(&file), paused_for(0));
+        // the default is 2 minutes
+        state.update(Some(&file), paused_for(110));
+        assert_eq!(shown(), [with_bar.clone(), without_bar.clone()]);
+        state.update(Some(&file), paused_for(120));
+        assert_eq!(shown(), [None]);
+
+        // a longer time brings it back, 0 hides it at once
+        state.save_pause_minutes(&conn, 3).unwrap();
+        assert_eq!(shown(), [without_bar]);
+        state.save_pause_minutes(&conn, 0).unwrap();
+        assert_eq!(shown(), [None]);
+        state.update(Some(&file), paused_for(0));
+        assert!(shown().is_empty());
+        state.update(Some(&file), Playback::Playing);
+        assert_eq!(shown(), [with_bar]);
+
+        assert!(state.save_pause_minutes(&conn, u32::MAX).is_err());
+        assert_eq!(state.snapshot(), discord::load(&conn).unwrap());
+    }
+
+    #[test]
+    fn folder_is_added_with_its_form_or_not_at_all() {
+        let mut conn = open_in_memory();
+        let (state, receiver) = state(&conn);
+        state.update(Some(&scrobble(r"F:\Anime\a1.mkv")), Playback::Playing);
+        let add = |conn: &mut Connection, line1: &str| {
+            let form = form(None, line1);
+            state.save_lists(conn, |conn| {
+                discord::add_folder_with_form(conn, "F:/Anime/".to_string(), form)
+            })
+        };
+        assert!(add(&mut conn, "{{ anlist }}").is_err());
+        assert!(state.snapshot().folders.is_empty());
+        assert!(discord::load(&conn).unwrap().folders.is_empty());
+        assert!(sent(&receiver).is_empty());
+
+        add(&mut conn, "{{ title }}").unwrap();
+        // never the default line
+        assert_eq!(sent(&receiver), [some("Title")]);
+        assert_eq!(state.snapshot().folders[0].path, r"F:\Anime");
+    }
+
     /// Without any new event of the players.
     #[test]
     fn every_change_reaches_discord_at_once() {
         let mut conn = open_in_memory();
         let (state, receiver) = state(&conn);
-        state.update(Some(&scrobble(r"F:\Anime\a1.mkv")), true);
+        state.update(Some(&scrobble(r"F:\Anime\a1.mkv")), Playback::Playing);
         assert!(sent(&receiver).is_empty());
 
         add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
@@ -444,7 +561,7 @@ mod tests {
         let mut conn = open_in_memory();
         let (state, receiver) = state(&conn);
         add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
-        state.update(Some(&scrobble(r"F:\Anime\a - 02.mkv")), true);
+        state.update(Some(&scrobble(r"F:\Anime\a - 02.mkv")), Playback::Playing);
         assert_eq!(sent(&receiver), [some("a - 02")]);
 
         let save = |conn: &mut Connection, title: &str, pattern: &str| {
@@ -464,7 +581,7 @@ mod tests {
         assert_eq!(shown.content.text, "Season");
         assert_eq!(shown.content.state.as_deref(), Some("Episode 2"));
         // the next episode
-        state.update(Some(&scrobble(r"F:\Anime\a - 03.mkv")), true);
+        state.update(Some(&scrobble(r"F:\Anime\a - 03.mkv")), Playback::Playing);
         let shown = receiver.try_recv().unwrap().unwrap();
         assert_eq!(shown.content.state.as_deref(), Some("Episode 3"));
         // and only another pattern
@@ -479,7 +596,7 @@ mod tests {
         let mut conn = open_in_memory();
         let (state, receiver) = state(&conn);
         add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
-        state.update(Some(&scrobble(r"F:\Anime\a1.mkv")), true);
+        state.update(Some(&scrobble(r"F:\Anime\a1.mkv")), Playback::Playing);
         assert_eq!(sent(&receiver), [some("a1")]);
 
         let save = |conn: &mut Connection, path: &str, title: &str| {
@@ -523,7 +640,7 @@ mod tests {
         };
         add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
         set(&state, &mut conn, form(Some("Season"), "{{ anilist }}")).unwrap();
-        state.update(Some(&scrobble(r"F:\Anime\a1.mkv")), true);
+        state.update(Some(&scrobble(r"F:\Anime\a1.mkv")), Playback::Playing);
         assert_eq!(sent(&receiver), [some("Season")]);
         let before = state.snapshot();
 
@@ -557,27 +674,27 @@ mod tests {
             .unwrap()
             .timestamp_millis();
 
-        state.update(Some(&playing(0, 0.0)), true);
-        state.update(Some(&playing(20, 20.0)), true);
+        state.update(Some(&playing(0, 0.0)), Playback::Playing);
+        state.update(Some(&playing(20, 20.0)), Playback::Playing);
         // a change of the settings between two answers takes the times from the last one
         add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
         assert_eq!(starts(), [Some(start)]);
         // and one that changes nothing visible sends nothing
         add(&state, &mut conn, &[r"F:\Films"]).unwrap();
-        state.update(Some(&playing(21, 21.0)), true);
+        state.update(Some(&playing(21, 21.0)), Playback::Playing);
         assert!(starts().is_empty());
 
         // seek forward by 30 s
-        state.update(Some(&playing(22, 52.0)), true);
+        state.update(Some(&playing(22, 52.0)), Playback::Playing);
         assert_eq!(starts(), [Some(start - 30_000)]);
 
-        // a pause of 100 s
-        state.update(Some(&playing(23, 52.0)), false);
-        state.update(Some(&playing(123, 53.0)), true);
+        // stopped for 100 s
+        state.update(Some(&playing(23, 52.0)), Playback::Nothing);
+        state.update(Some(&playing(123, 53.0)), Playback::Playing);
         assert_eq!(starts(), [Some(start + 70_000)]);
 
         // another file without a length
-        state.update(Some(&scrobble(r"F:\Anime\a2.mkv")), true);
+        state.update(Some(&scrobble(r"F:\Anime\a2.mkv")), Playback::Playing);
         assert_eq!(starts(), [None]);
     }
 
@@ -598,7 +715,7 @@ mod tests {
         conn.busy_timeout(std::time::Duration::ZERO).unwrap();
         let (state, receiver) = state(&conn);
         add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
-        state.update(Some(&scrobble(r"F:\Anime\a1.mkv")), true);
+        state.update(Some(&scrobble(r"F:\Anime\a1.mkv")), Playback::Playing);
         assert_eq!(sent(&receiver), [some("a1")]);
 
         let other = Connection::open(&path).unwrap();
@@ -664,7 +781,7 @@ mod tests {
         let (state, receiver) = state(&conn);
         add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
         state.stop();
-        state.update(Some(&scrobble(r"F:\Anime\a1.mkv")), true);
+        state.update(Some(&scrobble(r"F:\Anime\a1.mkv")), Playback::Playing);
         // the other end is gone, which is what ends the thread
         assert!(receiver.recv().is_err());
     }

@@ -3,8 +3,8 @@ import type { DayRange } from '@/lib/periods'
 import { ArrowUp, ChevronLeft, ChevronRight } from '@lucide/vue'
 import { computed, ref, useTemplateRef } from 'vue'
 import { Button } from '@/components/ui/button'
-import { formatMeasure, MEASURE_COLUMN, playsText } from '@/lib/measure'
-import { chartRange, higherRange, periodBars, rangeLabel, shiftLabel, shiftRange } from '@/lib/periods'
+import { averageText, formatMeasure, MEASURE_COLUMN, playsText } from '@/lib/measure'
+import { averageDays, chartRange, higherRange, periodBars, rangeLabel, shiftLabel, shiftRange } from '@/lib/periods'
 import { readStored, writeStored } from '@/lib/storage'
 import { useStatsStore } from '@/stores/stats'
 import PeriodBars from './PeriodBars.vue'
@@ -39,6 +39,7 @@ const chart = computed(() => {
     level: loaded.level,
     bars: periodBars(range, loaded.level, loaded.periods, loaded.today),
     undated: loaded.undated,
+    averageDays: averageDays(range, loaded.firstDay, loaded.today),
     previous: shiftRange(range, -1, loaded.today),
     previousLabel: shiftLabel(range, -1),
     next: shiftRange(range, 1, loaded.today),
@@ -50,9 +51,13 @@ const chart = computed(() => {
 const totalText = computed(() => {
   const column = MEASURE_COLUMN[stats.measure]
   const total = (chart.value?.bars ?? []).reduce((sum, bar) => sum + bar[column], 0)
-  return stats.measure === 'plays'
+  const text = stats.measure === 'plays'
     ? playsText(total)
     : `${formatMeasure(total, 'time')} watched`
+  const days = chart.value?.averageDays ?? null
+  return days === null || total === 0
+    ? text
+    : `${text} · ${averageText(total, days, stats.measure)}`
 })
 
 const undatedText = computed(() => {

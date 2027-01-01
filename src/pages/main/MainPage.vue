@@ -14,9 +14,11 @@ import { useDiscordStore } from '@/stores/discord'
 import { useStatsStore } from '@/stores/stats'
 import { useStatusStore } from '@/stores/status'
 import { useUpdateStore } from '@/stores/update'
+import AddFolderDialog from './AddFolderDialog.vue'
 import { filesColumns, historyColumns } from './columns'
 import CsvImportButton from './CsvImportButton.vue'
 import DataTable from './DataTable.vue'
+import { daySummary } from './daySummary'
 import DiscordTab from './DiscordTab.vue'
 import FileAnilistDialog from './FileAnilistDialog.vue'
 import FiltersForm from './FiltersForm.vue'
@@ -37,6 +39,7 @@ const appName = ref('Vidzi')
 const filtersForm = useTemplateRef('filtersForm')
 const mainTabs = useTemplateRef('mainTabs')
 const fileAnilistDialog = useTemplateRef('fileAnilistDialog')
+const addFolderDialog = useTemplateRef('addFolderDialog')
 
 const filesColumnsWithBars = computed(() => filesColumns(stats.measure, stats.files.items))
 // Sorted by anything else, the days would be mixed.
@@ -71,11 +74,16 @@ async function openFolder(open: () => Promise<void>, what: string): Promise<void
 }
 
 /** `opener` is the button that gets the focus back; the item of a menu is gone by then. */
-let anilistOpener: HTMLElement | null = null
+let dialogOpener: HTMLElement | null = null
 
 function editAnilist(path: string, opener: HTMLElement | null = null): void {
-  anilistOpener = opener
+  dialogOpener = opener
   fileAnilistDialog.value?.open(path)
+}
+
+function addFolder(folders: string[], opener: HTMLElement): void {
+  dialogOpener = opener
+  addFolderDialog.value?.open(folders)
 }
 
 /**
@@ -84,12 +92,12 @@ function editAnilist(path: string, opener: HTMLElement | null = null): void {
  * and focusing any other tab would switch to it.
  */
 function returnFocus(): void {
-  const isOpenerUsable = anilistOpener?.isConnected && anilistOpener.getAttribute('aria-disabled') !== 'true'
+  const isOpenerUsable = dialogOpener?.isConnected && dialogOpener.getAttribute('aria-disabled') !== 'true'
   const selectedTabs: HTMLElement[] = [
     ...mainTabs.value?.$el.querySelectorAll('[role=tab][data-state=active]') ?? [],
   ]
   const target = isOpenerUsable
-    ? anilistOpener
+    ? dialogOpener
     : selectedTabs.filter(tab => tab.checkVisibility()).at(-1)
   target?.focus({ preventScroll: true })
 }
@@ -139,7 +147,7 @@ function onFilesSorting(next: SortingState): void {
 
     <UpdateAlert />
 
-    <StatusCard @edit-anilist="editAnilist" />
+    <StatusCard @edit-anilist="editAnilist" @add-folder="addFolder" />
 
     <!-- Hidden, not unmounted: the filters, sorting and pages stay when the user comes back. -->
     <Tabs ref="mainTabs" default-value="statistics" :unmount-on-hide="false">
@@ -186,6 +194,7 @@ function onFilesSorting(next: SortingState): void {
                   :is-loading="stats.isLoading"
                   rows-label="scrobbles"
                   :group-label="isHistoryByDay ? row => formatLocalDay(row.playedAt) : undefined"
+                  :group-summary="row => daySummary(row, stats.history.days)"
                   :row-key="row => row.id"
                   @update:pagination="onHistoryPagination"
                   @update:sorting="onHistorySorting"
@@ -218,5 +227,6 @@ function onFilesSorting(next: SortingState): void {
     </Tabs>
 
     <FileAnilistDialog ref="fileAnilistDialog" @return-focus="returnFocus" />
+    <AddFolderDialog ref="addFolderDialog" @return-focus="returnFocus" />
   </main>
 </template>

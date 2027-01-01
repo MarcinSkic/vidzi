@@ -88,6 +88,18 @@ impl Activity {
     }
 }
 
+/// What the source shown does, for Discord.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Playback {
+    Playing,
+    Paused {
+        /// When the player first said so.
+        since: DateTime<Utc>,
+    },
+    /// Nothing to watch: stopped, closed, or the player has a problem.
+    Nothing,
+}
+
 #[derive(Debug)]
 struct Source {
     id: SourceId,
@@ -95,6 +107,8 @@ struct Source {
     activity: Activity,
     /// Number of the change that brought `activity`; a greater one is more recent.
     since: u64,
+    /// Since when it is paused. `None` also when it is stopped, unlike in `activity`.
+    paused_at: Option<DateTime<Utc>>,
     /// The last one from the engine, kept for when this source becomes the one shown.
     status: Option<StatusUpdate>,
     /// The last answer said that nothing is loaded, or that the player is closed.
@@ -198,6 +212,7 @@ impl Tracker {
             id,
             activity: Activity::Closed,
             since: self.changes,
+            paused_at: None,
             status: None,
             has_nothing_open: false,
         });
@@ -227,6 +242,15 @@ impl Tracker {
         // Not `TimedOut` or `Loading`: they say nothing about what is open.
         source.has_nothing_open =
             matches!(poll, PlayerPoll::NothingPlaying | PlayerPoll::Unreachable);
+        source.paused_at = match &poll {
+            PlayerPoll::Snapshot(snapshot) if snapshot.state == PlaybackState::Paused => {
+                // The first answer with the pause counts.
+                source.paused_at.or(Some(at))
+            }
+            // These say nothing about the pause, as in `Activity::after`.
+            PlayerPoll::TimedOut | PlayerPoll::Loading => source.paused_at,
+            _ => None,
+        };
         let activity = source.activity.after(&poll);
         if activity != source.activity {
             self.changes += 1;
@@ -261,12 +285,19 @@ impl Tracker {
         Some(status)
     }
 
-    /// Whether the source given by [`Tracker::shown`] plays. One that only does not answer for a
-    /// moment keeps its activity, so it still does.
-    pub fn shown_is_playing(&self) -> bool {
-        match self.most_important_first().first() {
-            Some(source) => source.activity == Activity::Playing,
-            None => false,
+    /// What the source given by [`Tracker::shown`] does. One that only does not answer for a
+    /// moment keeps its activity, so it still does the same.
+    pub fn shown_playback(&self) -> Playback {
+        let sources = self.most_important_first();
+        let Some(source) = sources.first() else {
+            return Playback::Nothing;
+        };
+        if source.activity == Activity::Playing {
+            return Playback::Playing;
+        }
+        match source.paused_at {
+            Some(since) => Playback::Paused { since },
+            None => Playback::Nothing,
         }
     }
 
@@ -762,31 +793,52 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn shown_is_playing_follows_the_source_shown() {
+    fn shown_playback_follows_the_source_shown() {
+        // The start of a pause, which has to be the time of its first answer.
+        let paused_at = |second| {
+            let Event::Poll { at, .. } = web(second, PlayerPoll::Loading) else {
+                unreachable!("`web` always makes a poll");
+            };
+            Playback::Paused { since: at }
+        };
         let mut tracker = Tracker::new(settings());
-        assert!(!tracker.shown_is_playing());
+        assert_eq!(tracker.shown_playback(), Playback::Nothing);
         tracker.handle(web(0, PlayerPoll::Unreachable));
-        assert!(!tracker.shown_is_playing());
+        assert_eq!(tracker.shown_playback(), Playback::Nothing);
         tracker.handle(web(1, playing("a", 0)));
-        assert!(tracker.shown_is_playing());
+        assert_eq!(tracker.shown_playback(), Playback::Playing);
         for trouble in [PlayerPoll::TimedOut, PlayerPoll::Loading] {
             tracker.handle(web(2, trouble));
-            assert!(tracker.shown_is_playing());
+            assert_eq!(tracker.shown_playback(), Playback::Playing);
         }
 
         // paused, but the other one is shown
         tracker.handle(event(mpv("1"), 3, playing("b", 0)));
         tracker.handle(web(3, paused("a")));
-        assert!(tracker.shown_is_playing());
+        assert_eq!(tracker.shown_playback(), Playback::Playing);
         tracker.handle(event(mpv("1"), 4, paused("b")));
-        assert!(!tracker.shown_is_playing());
-        // a pause stays a pause when the player stops answering
+        assert_eq!(tracker.shown_playback(), paused_at(4));
+        // a pause stays a pause, since the same time, when the player stops answering
         tracker.handle(event(mpv("1"), 5, PlayerPoll::TimedOut));
-        assert!(!tracker.shown_is_playing());
-        tracker.handle(web(6, playing("a", 1)));
-        assert!(tracker.shown_is_playing());
-        tracker.handle(web(7, PlayerPoll::NothingPlaying));
-        assert!(!tracker.shown_is_playing());
+        tracker.handle(event(mpv("1"), 6, paused("b")));
+        assert_eq!(tracker.shown_playback(), paused_at(4));
+        // the one shown next has been paused for longer
+        tracker.handle(event(mpv("1"), 7, PlayerPoll::Unreachable));
+        assert_eq!(tracker.shown_playback(), paused_at(3));
+
+        tracker.handle(web(8, playing("a", 1)));
+        assert_eq!(tracker.shown_playback(), Playback::Playing);
+        tracker.handle(web(9, paused("a")));
+        assert_eq!(tracker.shown_playback(), paused_at(9));
+        // stopped with the file still loaded is not a pause
+        let mut stopped = paused("a");
+        if let PlayerPoll::Snapshot(snapshot) = &mut stopped {
+            snapshot.state = PlaybackState::Stopped;
+        }
+        tracker.handle(web(10, stopped));
+        assert_eq!(tracker.shown_playback(), Playback::Nothing);
+        tracker.handle(web(11, PlayerPoll::NothingPlaying));
+        assert_eq!(tracker.shown_playback(), Playback::Nothing);
     }
 
     #[test]

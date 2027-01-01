@@ -36,6 +36,8 @@ export type DiscordFile = z.infer<typeof discordFileSchema>
 /** What the user chose about Discord. The Rust side is `DiscordConfig` in `db/discord.rs`. */
 export const discordConfigSchema = z.object({
   enabled: z.boolean(),
+  /** How long a paused file stays on Discord; 0 = it disappears at once. */
+  pauseMinutes: z.number().int().nonnegative(),
   folders: z.array(discordFolderSchema),
   /** Also those whose folder is no longer on the list; they are not shown. */
   files: z.array(discordFileSchema),

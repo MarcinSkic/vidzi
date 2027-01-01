@@ -43,13 +43,14 @@ function deferred<T>() {
 }
 
 describe('useFolderPreview', () => {
-  const load = vi.fn<(form: FolderForm) => Promise<FolderPreview>>()
+  const load = vi.fn<(path: string, form: FolderForm) => Promise<FolderPreview>>()
+  const path = shallowRef('F:\\Anime')
   const form = shallowRef(initialForm)
   const ownFiles = shallowRef<DiscordFile[]>([])
   let scope: EffectScope
 
   function open() {
-    return scope.run(() => useFolderPreview(() => form.value, () => ownFiles.value, load))!
+    return scope.run(() => useFolderPreview(() => path.value, () => form.value, () => ownFiles.value, load))!
   }
 
   /** Lets the watcher see the change. */
@@ -69,6 +70,7 @@ describe('useFolderPreview', () => {
     vi.useFakeTimers()
     vi.resetAllMocks()
     load.mockResolvedValue(previewOf('a.mkv'))
+    path.value = 'F:\\Anime'
     form.value = initialForm
     ownFiles.value = []
     scope = effectScope()
@@ -82,7 +84,7 @@ describe('useFolderPreview', () => {
   it('previews at once when it opens, also with an empty pattern', async () => {
     form.value = { ...initialForm, nameRegex: '' }
     const { previewed, isPreviewing } = open()
-    expect(load).toHaveBeenCalledExactlyOnceWith(form.value)
+    expect(load).toHaveBeenCalledExactlyOnceWith('F:\\Anime', form.value)
     expect(isPreviewing.value).toBe(true)
     await vi.advanceTimersByTimeAsync(0)
     expect(previewed.value).toEqual({ files: previewOf('a.mkv').files, line1: '{{ file }}', line2: '' })
@@ -104,7 +106,7 @@ describe('useFolderPreview', () => {
 
     await vi.advanceTimersByTimeAsync(1)
     expect(load).toHaveBeenCalledTimes(2)
-    expect(load).toHaveBeenLastCalledWith({ ...initialForm, nameRegex: '(1)', line2: '{{ index }}' })
+    expect(load).toHaveBeenLastCalledWith('F:\\Anime', { ...initialForm, nameRegex: '(1)', line2: '{{ index }}' })
     expect(previewed.value?.files[0]?.name).toBe('a.mkv')
     expect(isPreviewing.value).toBe(false)
   })
@@ -128,11 +130,20 @@ describe('useFolderPreview', () => {
     const anilist = { id: 1, title: 'Anime', coverUrl: null }
     await edit({ anilist })
     await pause()
-    expect(load).toHaveBeenLastCalledWith({ ...initialForm, anilist })
+    expect(load).toHaveBeenLastCalledWith('F:\\Anime', { ...initialForm, anilist })
     await edit({ anilist: null })
     await pause()
-    expect(load).toHaveBeenLastCalledWith(initialForm)
+    expect(load).toHaveBeenLastCalledWith('F:\\Anime', initialForm)
     expect(load).toHaveBeenCalledTimes(3)
+  })
+
+  it('previews again after another folder is chosen', async () => {
+    open()
+    path.value = 'F:\\'
+    await vi.advanceTimersByTimeAsync(0)
+    await pause()
+    expect(load).toHaveBeenLastCalledWith('F:\\', initialForm)
+    expect(load).toHaveBeenCalledTimes(2)
   })
 
   it('previews again after a change of the entries of files', async () => {

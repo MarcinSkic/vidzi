@@ -15,11 +15,16 @@ use crate::discord::template::{DEFAULT_LINE1, Renderer};
 use crate::error::AppError;
 use crate::time::format_utc;
 
+/// The longest time a paused file may stay on Discord: a day. Also in the `CHECK` of the table.
+pub const MAX_PAUSE_MINUTES: u32 = 1440;
+
 /// Also what the window gets.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscordConfig {
     pub enabled: bool,
+    /// How long a paused file stays on Discord. 0 = it disappears at once.
+    pub pause_minutes: u32,
     /// Sorted by path, whatever the letter case.
     pub folders: Vec<DiscordFolder>,
     /// Sorted like the folders. Also files whose folder is no longer on the list: they are not shown,
@@ -64,13 +69,18 @@ pub struct DiscordFile {
 }
 
 pub fn load(conn: &Connection) -> Result<DiscordConfig, AppError> {
-    let enabled = conn
-        .query_row("SELECT enabled FROM discord_settings", [], |row| row.get(0))
+    let (enabled, pause_minutes) = conn
+        .query_row(
+            "SELECT enabled, pause_minutes FROM discord_settings",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .optional()?
         // The migration adds the row. If it is gone, nobody knows what the user wants: show nothing.
-        .unwrap_or(false);
+        .unwrap_or((false, 0));
     Ok(DiscordConfig {
         enabled,
+        pause_minutes,
         folders: load_folders(conn)?,
         files: load_files(conn)?,
         default_name_regex: DEFAULT_PATTERN.to_string(),
@@ -141,6 +151,19 @@ pub fn set_enabled(conn: &Connection, enabled: bool) -> Result<(), AppError> {
     Ok(())
 }
 
+pub fn set_pause_minutes(conn: &Connection, minutes: u32) -> Result<(), AppError> {
+    if minutes > MAX_PAUSE_MINUTES {
+        return Err(AppError::InvalidPauseMinutes);
+    }
+    // A missing row means "off" (see `load`), and putting it back must not switch Discord on.
+    conn.execute(
+        "INSERT INTO discord_settings (id, enabled, pause_minutes) VALUES (1, 0, ?1)
+         ON CONFLICT (id) DO UPDATE SET pause_minutes = excluded.pause_minutes",
+        [minutes],
+    )?;
+    Ok(())
+}
+
 /// Adds the folders, with the default pattern and first line. One that is already there keeps its
 /// setting. Stops at the first invalid path, so the caller has to use a transaction.
 pub fn add_folders(conn: &Connection, paths: &[String]) -> Result<(), AppError> {
@@ -191,6 +214,18 @@ pub fn set_folder(conn: &Connection, path: &str, form: FolderForm) -> Result<(),
         ],
     )?;
     Ok(())
+}
+
+/// Adds a folder together with its form. Several writes, so the caller has to use a transaction:
+/// with a mistake in the form, the folder must not stay on the list.
+pub fn add_folder_with_form(
+    conn: &Connection,
+    path: String,
+    form: FolderForm,
+) -> Result<(), AppError> {
+    // `from_ref` makes a slice of one element without copying the text.
+    add_folders(conn, std::slice::from_ref(&path))?;
+    set_folder(conn, &path, form)
 }
 
 /// Gives a single file its own entry. Only a file that the folders on the list allow to show; they are
@@ -305,6 +340,27 @@ mod tests {
         assert!(!load(&conn).unwrap().enabled);
         set_enabled(&conn, true).unwrap();
         assert!(load(&conn).unwrap().enabled);
+    }
+
+    #[test]
+    fn pause_minutes_are_remembered_within_the_limits() {
+        let conn = open_in_memory();
+        assert_eq!(load(&conn).unwrap().pause_minutes, 2);
+        for minutes in [0, 15, MAX_PAUSE_MINUTES] {
+            set_pause_minutes(&conn, minutes).unwrap();
+            assert_eq!(load(&conn).unwrap().pause_minutes, minutes);
+        }
+        let error = set_pause_minutes(&conn, MAX_PAUSE_MINUTES + 1).unwrap_err();
+        assert!(matches!(error, AppError::InvalidPauseMinutes));
+        set_enabled(&conn, false).unwrap();
+        assert_eq!(load(&conn).unwrap().pause_minutes, MAX_PAUSE_MINUTES);
+
+        // putting back a missing row does not switch Discord on
+        conn.execute("DELETE FROM discord_settings", []).unwrap();
+        set_pause_minutes(&conn, 5).unwrap();
+        let config = load(&conn).unwrap();
+        assert!(!config.enabled);
+        assert_eq!(config.pause_minutes, 5);
     }
 
     #[test]
@@ -673,6 +729,7 @@ mod tests {
             serde_json::to_value(load(&conn).unwrap()).unwrap(),
             serde_json::json!({
                 "enabled": true,
+                "pauseMinutes": 2,
                 "folders": [
                     {
                         "path": r"F:\a",

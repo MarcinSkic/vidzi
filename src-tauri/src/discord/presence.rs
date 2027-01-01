@@ -344,6 +344,7 @@ mod tests {
     fn config(folders: &[(&str, &str)]) -> DiscordConfig {
         DiscordConfig {
             enabled: true,
+            pause_minutes: 2,
             folders: folders
                 .iter()
                 .map(|(path, line1)| folder(path, line1))

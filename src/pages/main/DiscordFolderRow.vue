@@ -84,6 +84,11 @@ async function closeForm(): Promise<void> {
     <p v-if="ownEntriesText !== null" class="text-sm text-muted-foreground">
       {{ ownEntriesText }}
     </p>
-    <DiscordFolderForm v-if="isFormOpen" :folder="folder" @close="closeForm" />
+    <DiscordFolderForm
+      v-if="isFormOpen"
+      :folder="folder"
+      :save="form => discord.setFolder(folder.path, form)"
+      @close="closeForm"
+    />
   </li>
 </template>

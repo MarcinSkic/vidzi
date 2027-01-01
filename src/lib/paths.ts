@@ -63,6 +63,37 @@ export function fileNameOf(path: string): string | null {
     : null
 }
 
+/**
+ * The folders that a file is in, from the nearest one, for choosing which to put on the list. Without
+ * the ones Rust would refuse, and without the whole drive, unless the file is directly on it.
+ */
+export function foldersOf(path: string): string[] {
+  const parts = pathParts(path)
+  if (parts === null || fileNameOf(path) === null)
+    return []
+  const [root = '', ...names] = parts.slice(0, -1)
+  // Windows drops spaces and dots at the end of a name, so Rust does not take such a folder.
+  const firstRefused = names.findIndex(name => /[. ]$/.test(name))
+  const usable = firstRefused === -1
+    ? names
+    : names.slice(0, firstRefused)
+  const isNetwork = root === '\\\\'
+  // A server alone is not a folder; its first one is the share.
+  const shortest = isNetwork
+    ? 2
+    : 1
+  const folders: string[] = []
+  for (let length = usable.length; length >= shortest; length--) {
+    const joined = usable.slice(0, length).join('\\')
+    folders.push(isNetwork
+      ? `${root}${joined}`
+      : `${root}\\${joined}`)
+  }
+  return names.length === 0 && !isNetwork
+    ? [`${root}\\`]
+    : folders
+}
+
 /** Whether the path is one of a file in the folder or its subfolders. */
 export function isFileInFolder(path: string, folder: string): boolean {
   const file = pathParts(path)

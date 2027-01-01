@@ -1,4 +1,6 @@
-use chrono::{DateTime, Utc};
+use std::collections::HashSet;
+
+use chrono::{DateTime, Local, Utc};
 use rusqlite::types::{Type, Value};
 use rusqlite::{Connection, Row, params, params_from_iter};
 use serde::{Deserialize, Serialize};
@@ -180,6 +182,8 @@ pub struct ScrobblesByPeriod {
     pub periods: Vec<PeriodStats>,
     /// Matching scrobbles without `played_at`, which belong to no period.
     pub undated: i64,
+    /// The local day of the first one with a date, e.g. `2026-12-30`. `None` = there is none.
+    pub first_day: Option<String>,
 }
 
 pub fn insert(conn: &Connection, scrobble: &Scrobble) -> Result<(), AppError> {
@@ -349,6 +353,46 @@ pub fn list_page(
     Ok(PageResult { items, total })
 }
 
+/// One page of the history for the window.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryPage {
+    pub items: Vec<ScrobbleModel>,
+    /// The number of all matching scrobbles.
+    pub total: i64,
+    /// The local days of `items`, each with all its matching scrobbles, also those on other pages.
+    /// Empty when the page is not sorted by date: then the window shows no days.
+    pub days: Vec<PeriodStats>,
+}
+
+/// [`list_page`] with the sums of its days.
+pub fn history_page(
+    conn: &Connection,
+    filters: &Filters,
+    sort: HistorySort,
+    page: PageRequest,
+) -> Result<HistoryPage, AppError> {
+    let PageResult { items, total } = list_page(conn, filters, sort, page)?;
+    let days = if sort.column == HistoryColumn::PlayedAt {
+        let shown: HashSet<String> = items
+            .iter()
+            .filter_map(|scrobble| local_day(scrobble.played_at.as_deref()?))
+            .collect();
+        let mut days = by_period(conn, filters, Period::Day)?.periods;
+        days.retain(|day| shown.contains(&day.period));
+        days
+    } else {
+        Vec::new()
+    };
+    Ok(HistoryPage { items, total, days })
+}
+
+/// Like the periods of [`by_period`]. `None` never happens for a time from `format_utc`.
+fn local_day(played_at: &str) -> Option<String> {
+    let local = parse_utc(played_at).ok()?.with_timezone(&Local);
+    Some(local.format("%Y-%m-%d").to_string())
+}
+
 /// Statistics per file, most played first.
 pub fn group_by_file(conn: &Connection, filters: &Filters) -> Result<Vec<GroupedByFile>, AppError> {
     select_grouped(conn, &build_where(filters)?, DEFAULT_FILES_SORT, None)
@@ -491,11 +535,13 @@ pub fn by_period(
     let sql = format!(
         "SELECT strftime('{}', played_at, 'localtime') AS period,
                 COUNT(*),
-                TOTAL(COALESCE(scrobble_duration, video_duration, 0))
+                TOTAL(COALESCE(scrobble_duration, video_duration, 0)),
+                strftime('{}', MIN(played_at), 'localtime')
          FROM scrobbles{}
          GROUP BY period
          ORDER BY period",
         period.sql(),
+        Period::Day.sql(),
         clause.sql
     );
     let mut statement = conn.prepare(&sql)?;
@@ -504,16 +550,23 @@ pub fn by_period(
     let mut result = ScrobblesByPeriod {
         periods: Vec::new(),
         undated: 0,
+        first_day: None,
     };
     while let Some(row) = rows.next()? {
         let name: Option<String> = row.get(0)?;
         let count: i64 = row.get(1)?;
         match name {
-            Some(period) => result.periods.push(PeriodStats {
-                period,
-                count,
-                total_scrobble_duration: row.get(2)?,
-            }),
+            Some(period) => {
+                // The periods come oldest first, so the first one has the first day.
+                if result.periods.is_empty() {
+                    result.first_day = row.get(3)?;
+                }
+                result.periods.push(PeriodStats {
+                    period,
+                    count,
+                    total_scrobble_duration: row.get(2)?,
+                });
+            }
             None => result.undated = count,
         }
     }
@@ -792,6 +845,10 @@ mod tests {
             counts(Period::Year),
             [("2025".into(), 1), ("2026".into(), 6)]
         );
+        for period in [Period::Year, Period::Month, Period::Day] {
+            let result = by_period(&conn, &Filters::default(), period).unwrap();
+            assert_eq!(result.first_day.as_deref(), Some("2025-12-31"));
+        }
         assert_eq!(
             counts(Period::Month),
             [
@@ -846,6 +903,51 @@ mod tests {
         let by_period = by_period(&conn, &Filters::default(), Period::Month).unwrap();
         assert!(by_period.periods.is_empty());
         assert_eq!(by_period.undated, 0);
+        assert_eq!(by_period.first_day, None);
+    }
+
+    /// Two days with two scrobbles each and one without a date; a page cuts the days.
+    #[test]
+    fn history_page_has_the_whole_days_of_its_scrobbles() {
+        let conn = open_in_memory();
+        for (name, local) in [
+            ("a.mkv", Some("2026-07-15T00:00:00")),
+            ("b.mkv", Some("2026-07-15T23:59:59.999")),
+            ("a.mkv", Some("2026-07-16T00:00:00")),
+            ("b.mkv", Some("2026-07-16T12:00:00")),
+            ("a.mkv", None),
+        ] {
+            let played_at = local.map(|text| local_to_utc(text.parse().unwrap()).0);
+            let scrobble = Scrobble::new(name.into(), None, false, Some(10.0), played_at);
+            insert(&conn, &scrobble).unwrap();
+        }
+        let days = |filters: &Filters, sort, index| -> Vec<(String, i64, f64)> {
+            let page = PageRequest {
+                page_index: index,
+                page_size: 1,
+            };
+            let days = history_page(&conn, filters, sort, page).unwrap().days;
+            days.into_iter()
+                .map(|day| (day.period, day.count, day.total_scrobble_duration))
+                .collect()
+        };
+        let all = Filters::default();
+        let newest_first = DEFAULT_HISTORY_SORT;
+        for (index, day) in [(0, "2026-07-16"), (1, "2026-07-16"), (2, "2026-07-15")] {
+            let expected = [(day.to_string(), 2, 20.0)];
+            assert_eq!(days(&all, newest_first, index), expected, "page {index}");
+        }
+        assert!(days(&all, newest_first, 4).is_empty(), "no date");
+        let only_a = regex("^a");
+        assert_eq!(
+            days(&only_a, newest_first, 0),
+            [("2026-07-16".to_string(), 1, 10.0)]
+        );
+        let by_name = HistorySort {
+            column: HistoryColumn::FileName,
+            direction: SortDirection::Asc,
+        };
+        assert!(days(&all, by_name, 0).is_empty());
     }
 
     #[test]
@@ -1266,13 +1368,15 @@ mod tests {
                 total_scrobble_duration: 90.5,
             }],
             undated: 3,
+            first_day: Some("2026-12-30".into()),
         })
         .unwrap();
         assert_eq!(
             json,
             serde_json::json!({
                 "periods": [{ "period": "2026-12", "count": 2, "totalScrobbleDuration": 90.5 }],
-                "undated": 3
+                "undated": 3,
+                "firstDay": "2026-12-30"
             })
         );
     }
