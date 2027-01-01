@@ -4,6 +4,7 @@ import { defineStore } from 'pinia'
 import { onScopeDispose, ref } from 'vue'
 import { errorMessage } from '@/lib/errors'
 import {
+  addDiscordFolder,
   addDiscordFolders,
   fetchAnilistEntry,
   getDiscordConfig,
@@ -15,6 +16,7 @@ import {
   setDiscordEnabled,
   setDiscordFileAnilist,
   setDiscordFolder,
+  setDiscordPauseMinutes,
 } from '@/services/tauri'
 
 /**
@@ -69,6 +71,14 @@ export const useDiscordStore = defineStore('discord', () => {
     await setDiscordEnabled(enabled)
   }
 
+  async function setPauseMinutes(minutes: number): Promise<void> {
+    await setDiscordPauseMinutes(minutes)
+  }
+
+  async function addFolder(path: string, form: FolderForm): Promise<void> {
+    await addDiscordFolder(path, form)
+  }
+
   async function addFolders(paths: string[]): Promise<void> {
     await addDiscordFolders(paths)
   }
@@ -111,6 +121,8 @@ export const useDiscordStore = defineStore('discord', () => {
     loadError,
     start,
     setEnabled,
+    setPauseMinutes,
+    addFolder,
     addFolders,
     setFolder,
     setFileAnilist,

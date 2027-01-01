@@ -68,6 +68,11 @@ pub enum AppError {
         "only a file inside one of the folders on the Discord list can have its own AniList entry"
     )]
     DiscordFileOutsideFolders,
+    #[error(
+        "the time after a pause must be from 0 to {} minutes",
+        crate::db::discord::MAX_PAUSE_MINUTES
+    )]
+    InvalidPauseMinutes,
 
     #[error("the name pattern needs a group in round brackets around the number, e.g. \"E(\\d+)\"")]
     EpisodeRegexWithoutGroup,

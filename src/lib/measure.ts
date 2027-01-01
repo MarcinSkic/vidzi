@@ -18,6 +18,17 @@ export function formatMeasure(value: number, measure: Measure): string {
     : formatDuration(value)
 }
 
+/** "4.0 / day" or "1h 20m / day". A small number of plays gets one more digit, not to end up as 0.0. */
+export function averageText(total: number, days: number, measure: Measure): string {
+  const average = total / days
+  if (measure === 'time')
+    return `${formatDuration(average)} / day`
+  const digits = average < 1
+    ? 2
+    : 1
+  return `${average.toLocaleString('en', { minimumFractionDigits: digits, maximumFractionDigits: digits })} / day`
+}
+
 export function playsText(count: number): string {
   return `${formatMeasure(count, 'plays')} ${count === 1
     ? 'play'

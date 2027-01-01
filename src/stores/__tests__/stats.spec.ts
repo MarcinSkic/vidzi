@@ -45,6 +45,7 @@ function historyPage(fileName: string, total = 250): ScrobblesPage {
       { ...scrobble, fileName },
     ],
     total,
+    days: [],
   }
 }
 const filesPage: FilesPage = { items: [], total: 0 }
@@ -53,6 +54,7 @@ const byPeriod: ScrobblesByPeriod = {
     { period: '2026', count: 3, totalScrobbleDuration: 240 },
   ],
   undated: 1,
+  firstDay: '2026-12-01',
 }
 const december = {
   fromDate: startOfLocalDayUtc({ year: 2026, month: 12, day: 1 }),
@@ -379,7 +381,7 @@ describe('stats store', () => {
     await stats.setHistorySorting([
       { id: 'title', desc: false },
     ])
-    slow.resolve({ periods: [], undated: 99 })
+    slow.resolve({ periods: [], undated: 99, firstDay: null })
     await filtering
 
     expect(stats.periods).toMatchObject({ filters: december, level: 'day', undated: 1 })

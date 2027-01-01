@@ -210,10 +210,9 @@ mod tests {
     use crate::discord::name_parts::{DEFAULT_PATTERN, NamePattern, RESERVED_GROUPS};
 
     // The ready set "Opening / Ending" of the window (`folderPresets.ts`).
-    const OPENING_REGEX: &str =
-        r"^(?:\d{4}\.? )?(?<name>.+?)(?: ?(?<type>OPED|OP|ED|IN)(?<number>\d*))?$";
+    const OPENING_REGEX: &str = r"^(?:\d{4}\.? )?(?<name>.+?)(?: EP(?<episode>\d+))?(?: ?(?<type>OPED|OP|ED|IN)(?<number>\d*))?$";
     const OPENING_LINE1: &str = "{{ anilist or name }}";
-    const OPENING_LINE2: &str = "{{ {'OP': 'Opening', 'ED': 'Ending', 'IN': 'Insert', 'OPED': 'Opening / Ending'}[type] }} {{ number or '' }}";
+    const OPENING_LINE2: &str = "{% if episode %}Episode {{ episode }} {% endif %}{{ {'OP': 'Opening', 'ED': 'Ending', 'IN': 'Insert', 'OPED': 'Opening / Ending'}[type] }} {{ number or '' }}";
 
     fn fields(regex: &str, file: &str) -> Fields {
         Fields {
@@ -264,6 +263,13 @@ mod tests {
             ("Show S1ED", "Show S1", Some("Ending ")),
             ("0385. Show! IN1", "Show!", Some("Insert 1")),
             ("0363. Show OPED1", "Show", Some("Opening / Ending 1")),
+            (
+                "0458. Show S2 EP13 ED1",
+                "Show S2",
+                Some("Episode 13 Ending 1"),
+            ),
+            ("0218. Show EP0 ED", "Show", Some("Episode 0 Ending ")),
+            ("0196. Show EP2 IN", "Show", Some("Episode 2 Insert ")),
             ("0017. Show Dance", "Show Dance", None),
         ] {
             let mut fields = fields(OPENING_REGEX, file);

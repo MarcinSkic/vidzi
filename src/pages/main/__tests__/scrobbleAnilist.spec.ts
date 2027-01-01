@@ -1,11 +1,12 @@
 import type { DiscordConfig } from '@/types/discord'
 import type { ScrobbleModel } from '@/types/scrobbles'
 import { describe, expect, it } from 'vitest'
-import { anilistObstacle, findDiscordFile } from '../scrobbleAnilist'
+import { addableFolders, anilistObstacle, findDiscordFile } from '../scrobbleAnilist'
 
 const config: DiscordConfig = {
   // Entries can also be prepared while Discord is off.
   enabled: false,
+  pauseMinutes: 2,
   folders: [
     {
       path: 'F:\\Anime',
@@ -106,5 +107,22 @@ describe('findDiscordFile', () => {
   it('finds nothing for another file or without the settings', () => {
     expect(findDiscordFile('F:\\Anime\\Show\\OP.mkv', config)).toBeNull()
     expect(findDiscordFile('F:\\Anime\\OP.mkv', null)).toBeNull()
+  })
+})
+
+describe('addableFolders', () => {
+  it('offers the folders of a file outside the list', () => {
+    expect(addableFolders(scrobble('X:\\New\\S1\\a.mkv'), config)).toEqual(['X:\\New\\S1', 'X:\\New'])
+  })
+
+  it('offers nothing without the settings, a file or a path', () => {
+    expect(addableFolders(scrobble('X:\\New\\a.mkv'), null)).toEqual([])
+    expect(addableFolders(scrobble('X:\\New\\a.mkv', 'stream'), config)).toEqual([])
+    expect(addableFolders(scrobble(null), config)).toEqual([])
+  })
+
+  it('offers nothing for a file already in a folder from the list', () => {
+    const [listed] = config.folders
+    expect(addableFolders(scrobble(`${listed?.path}\\Sub\\a.mkv`), config)).toEqual([])
   })
 })

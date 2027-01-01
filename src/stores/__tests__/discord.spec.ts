@@ -14,6 +14,7 @@ import {
 import { useDiscordStore } from '../discord'
 
 vi.mock('@/services/tauri', () => ({
+  addDiscordFolder: vi.fn(),
   addDiscordFolders: vi.fn(),
   fetchAnilistEntry: vi.fn(),
   getDiscordConfig: vi.fn(),
@@ -25,10 +26,12 @@ vi.mock('@/services/tauri', () => ({
   setDiscordEnabled: vi.fn(),
   setDiscordFileAnilist: vi.fn(),
   setDiscordFolder: vi.fn(),
+  setDiscordPauseMinutes: vi.fn(),
 }))
 
 const on: DiscordConfig = {
   enabled: true,
+  pauseMinutes: 2,
   folders: [
     {
       path: 'F:\\Anime',

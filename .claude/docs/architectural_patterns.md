@@ -189,7 +189,7 @@ The tray has a "Show window" / "Show on Discord" (with a check mark) / "Check fo
 
 ## Discord — `discord/`
 
-While the main scrobble plays, Discord shows one or two lines of text (#22, #33), made by the templates of its folder (#37), the cover of an AniList entry of the folder (#35) or of the file (#39), and a progress bar (#34). The rule for every doubt is to send nothing.
+While the main scrobble plays, and for a while after it is paused, Discord shows one or two lines of text (#22, #33), made by the templates of its folder (#37), the cover of an AniList entry of the folder (#35) or of the file (#39), and a progress bar (#34). The rule for every doubt is to send nothing.
 
 **What may be sent** (`presence.rs`, pure): only for a `source` of `file` with a `location` inside one of the chosen folders (whole folder names are compared, without letter case) and only when switched on. `find_file` is the only place with these rules: it gives the deepest matching folder, whose regex and templates count, also when they then show nothing, and the entry, the file's own or else the one of the folder. The path of the folder and the address are never sent. A path with `.` or `..`, a device path (`\\?\…`) and a name without an extension (it may be a folder) give nothing. Only the main scrobble counts: when it may not be shown, a safe one in another window is not shown instead.
 
@@ -215,11 +215,11 @@ The entry of a file belongs to the path, so a moved file has to get it again. It
 - **Saving** (`set_discord_folder`) checks the whole form (entry, regex, both lines), then writes the entry and the folder in one transaction. The title corrected by the user belongs to the entry, so it changes in all folders and files with it. `set_discord_file_anilist` saves the entry of a file. Taking the entry away from a folder, or removing the folder, leaves it in its table.
 - **The preview** (`preview.rs`) shows what an unsaved form would give for the videos (by extension) directly in a folder from the list. It reads their names on a blocking thread and then uses the same `find_file` and templates as a file that plays, also with the files' own entries. It cannot know the title in a file and puts `‹title›` there. A mistake in the form is not an error of the command but comes back next to its field, without files; the lines are checked only with a valid regex, because they may use its groups.
 
-**The window shows the same** (`Status.discord`): both lines and the cover, instead of the title or name of the file. It is the `Content` of `presence_content`; `DiscordState::content_of` asks it about the scrobble shown, also during a pause, when Discord itself gets nothing. `service::run` passes the answer to `StatusState::apply`, after the save, so a change made during the save counts. Neither knows why something is shown, and `discord/` does not know about `Status`. There is no event of its own: a change of the settings reaches the card with the next answer of a player. `CurrentScrobble` only displays the value and does not read the `discord` store. The tray tooltip still has the title or name of the file.
+**The window shows the same** (`Status.discord`): both lines and the cover, instead of the title or name of the file. It is the `Content` of `presence_content`; `DiscordState::content_of` asks it about the scrobble shown, also when it has been paused so long that Discord itself gets nothing. `service::run` passes the answer to `StatusState::apply`, after the save, so a change made during the save counts. Neither knows why something is shown, and `discord/` does not know about `Status`. There is no event of its own: a change of the settings reaches the card with the next answer of a player. `CurrentScrobble` only displays the value and does not read the `discord` store. The tray tooltip still has the title or name of the file.
 
 **The scrobble gets the entry too** (`entry_for_scrobble`), by the same rules, but also while Discord is off, and only when `file_name` is the last part of `location`; see the write queue above.
 
-**The state** (`state.rs`): `DiscordState` holds the user's choices, the status of the playing scrobble and the sender to the thread behind one lock. So a change is applied to what plays at once, without waiting for an event of the players: a poll of a VLC that hangs takes 5 s. `db/discord.rs` reads and writes the tables `discord_folders` (`path`, `anilist_id`, `name_regex`: NULL = the default pattern, empty = none, `line1`, `line2`: NULL = no second line), `discord_files` (`path`, `anilist_id`), `anilist_entries` (`id` from AniList, `title`, `cover_url`, `fetched_at` = the last save) and `discord_settings` (one row, `enabled`); paths are compared in Rust, by the rules of `presence.rs`, because `NOCASE` knows only ASCII.
+**The state** (`state.rs`): `DiscordState` holds the user's choices, the status of the playing scrobble and the sender to the thread behind one lock. So a change is applied to what plays at once, without waiting for an event of the players: a poll of a VLC that hangs takes 5 s. `db/discord.rs` reads and writes the tables `discord_folders` (`path`, `anilist_id`, `name_regex`: NULL = the default pattern, empty = none, `line1`, `line2`: NULL = no second line), `discord_files` (`path`, `anilist_id`), `anilist_entries` (`id` from AniList, `title`, `cover_url`, `fetched_at` = the last save) and `discord_settings` (one row, `enabled`, `pause_minutes`); paths are compared in Rust, by the rules of `presence.rs`, because `NOCASE` knows only ASCII.
 
 - A change goes to the database first, then to memory. Changes of the folders and files update both while holding the app's connection, so the order is the same in both.
 - **Switching off** works in memory at once, also when the save fails; the error is returned and "off" lasts until the next start. Requests are numbered and only the newest is written and applied, so "on" never overrides a later "off".
@@ -230,7 +230,7 @@ The entry of a file belongs to the path, so a moved file has to get it again. It
 
 - `Sent` decides what is worth sending. Another line or cover, another file (by `location`, which is only compared, never sent), or nothing to show goes at once. For the same file with the same content, only a correction: the start differs by more than 3 s (a seek, a loop, a stall, a speed other than 1×), the length by at least 1 s, or the bar appears or disappears.
 - At most one correction per 5 s, because Discord takes about 5 updates in 20 s. One that comes too soon is not remembered as sent, so the next event of the players finds the difference again.
-- A pause removes the activity, so after it everything is sent anew.
+- A pause (#32): Discord cannot stop the bar, so the activity stays without the times, with "Paused" at the end of the second line (`Content::paused`; only on Discord, not in the window), and after `pause_minutes` (default 2, 0 = at once) it is removed. The time counts from `Playback::Paused { since }`, the first answer of the player with the pause, which `Tracker::shown_playback` gives. The events of the players also come during a pause, so each of them checks whether the time is over. Stopped, closed or a problem (`Playback::Nothing`) removes it at once.
 
 **The thread** (`client.rs`): the calls of `discord-rich-presence` block without a time limit, so they run on a `std::thread`, which gets only what `Sent` lets through, over a channel. Nobody waits for it, also at exit. It connects only when there is something to show.
 
@@ -255,19 +255,19 @@ The entry of a file belongs to the path, so a moved file has to get it again. It
 | Command | Returns |
 |---|---|
 | `get_status` | `Status` |
-| `get_scrobbles(filters, page?, sort?)` | `PageResult<ScrobbleModel>`, newest first by default |
+| `get_scrobbles(filters, page?, sort?)` | `HistoryPage`: one page of `ScrobbleModel`, newest first by default, with `total` and `days` |
 | `get_scrobbles_by_file(filters, page?, sort?)` | `PageResult<GroupedByFile>`, most played first by default |
 | `get_total_time(filters)` | `TotalTime` |
-| `get_scrobbles_by_period(filters, period)` | `ScrobblesByPeriod`: plays and watched time per local `year`, `month` or `day`, oldest first, and the number of undated scrobbles |
+| `get_scrobbles_by_period(filters, period)` | `ScrobblesByPeriod`: plays and watched time per local `year`, `month` or `day`, oldest first, the number of undated scrobbles, and `firstDay`, the local day of the first dated one (for the average per day) |
 | `check_file_name_regex(pattern)` | what is wrong with the pattern, `null` when it is valid |
 | `import_csv(path)` | number of scrobbles added |
 | `open_data_dir`, `open_log_dir` | nothing; open Explorer on the folder of the database in use / the logs |
 | `get_update_status` | `UpdateStatus` |
 | `install_update` | nothing, at once; the outcome comes as `update-changed` |
 | `get_discord_config` | `DiscordConfig` |
-| `set_discord_enabled(enabled)`, `add_discord_folders(paths)`, `set_discord_folder(path, form)`, `remove_discord_folder(path)`, `set_discord_file_anilist(path, entry)`, `remove_discord_file(path)` | nothing; the new state comes as `discord-changed`. `form` is `FolderForm`: `anilist` (or `null`), `nameRegex`, `line1`, `line2`; a mistake in any of them is an error and saves nothing. So is an entry for a file outside the listed folders. Removing what is not there is no error |
+| `set_discord_enabled(enabled)`, `set_discord_pause_minutes(minutes)`, `add_discord_folder(path, form)`, `add_discord_folders(paths)`, `set_discord_folder(path, form)`, `remove_discord_folder(path)`, `set_discord_file_anilist(path, entry)`, `remove_discord_file(path)` | nothing; the new state comes as `discord-changed`. `form` is `FolderForm`: `anilist` (or `null`), `nameRegex`, `line1`, `line2`; a mistake in any of them is an error and saves nothing. So is an entry for a file outside the listed folders. Removing what is not there is no error |
 | `fetch_anilist_entry(link)` | `AnilistEntry` from AniList; saves nothing |
-| `preview_discord_folder(path, form)` | `FolderPreview`: `nameRegexError`, `line1Error` and `line2Error` (or `null`), the `groups` of the regex, and `files`, the videos directly in the folder, sorted by name, each with `index`, `line1` and `line2` (or `null`). An error only when the folder is not on the list or cannot be read |
+| `preview_discord_folder(path, form)` | `FolderPreview`: `nameRegexError`, `line1Error` and `line2Error` (or `null`), the `groups` of the regex, and `files`, the videos directly in the folder, sorted by name, each with `index`, `line1` and `line2` (or `null`). The folder may also be one that is not on the list yet. An error only when its path cannot be used or it cannot be read |
 
 Commands are thin; logic belongs in `db/`. Database commands are `async` and go through `db::with_db`, because a plain `fn` command runs on the main thread. Those that can fail return `Result<T, AppError>`; `AppError` (`error.rs`) serializes to its message text.
 
@@ -290,7 +290,7 @@ The table `scrobbles`, with indexes on `file_name` and `played_at`:
 | `player` | `vlc` or `mpv`; NULL for the CSV |
 | `anilist_id`, `anilist_title` | the AniList entry that the file or its folder had when the scrobble was saved; NULL without one and for the CSV |
 
-`source`, `location`, `live` and `player` came with v2 of the schema and are NULL in all rows from before it. v3 added the two tables of Discord (above), v4 `anilist_entries`, v5 `discord_files`, v6 the two AniList columns here and the templates of the folders, made from the modes there were before so that Discord shows the same.
+`source`, `location`, `live` and `player` came with v2 of the schema and are NULL in all rows from before it. v3 added the two tables of Discord (above), v4 `anilist_entries`, v5 `discord_files`, v6 the two AniList columns here and the templates of the folders, made from the modes there were before so that Discord shows the same, v7 `pause_minutes`.
 
 `anilist_id` has no foreign key on purpose: a broken one is a constraint violation, for which the write queue gives a scrobble up. `ScrobbleModel` does not carry the two columns yet; showing them in the history is [#38](https://github.com/MarcinSkic/vidzi/issues/38). The number of the episode is not stored (see Discord above).
 
@@ -307,6 +307,7 @@ The table `scrobbles`, with indexes on `file_name` and `played_at`:
 - **"Imported" means** no `played_at`, or no (or zero) `scrobble_duration` — how CSV rows look. It is inferred, not stored, so a live scrobble recorded with `saveDate` off also counts as imported, and so does every fresh one until its first watched-time update (at most about 20 s of playback). Rows without `played_at` never match a date filter.
 - Watched time in aggregates is `COALESCE(scrobble_duration, video_duration, 0)`.
 - `by_period` groups by `strftime(<format>, played_at, 'localtime')`, so a play at 0:30 counts for the local day, as in the window's date filters. The format comes from the enum `Period`, never from the frontend. One query gives everything: rows without `played_at` form the NULL group, returned as `undated`. Periods without scrobbles are left out; the frontend adds them.
+- `history_page` adds to a page sorted by date the sums of its local days (`days`), taken from `by_period`, so they cover the whole day, also its scrobbles on other pages, under the same filters.
 - `PageRequest` (100 rows by default, at most 1000) becomes `LIMIT`/`OFFSET`, and `PageResult` adds the `total` for the page count. Sort columns are enums (`HistoryColumn`, `FilesColumn`) mapped to fixed SQL. NULLs go last in both directions, and a unique tie-breaker keeps pages stable.
 
 ## CSV import — `db/csv_import.rs`

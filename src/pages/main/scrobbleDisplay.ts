@@ -1,6 +1,6 @@
 import type { ScrobbleModel } from '@/types/scrobbles'
 import type { ShownOnDiscord } from '@/types/status'
-import { formatDuration } from '@/lib/time'
+import { formatClock } from '@/lib/time'
 
 /** The lines about the current scrobble: the same as on Discord, if it is shown there. */
 export function scrobbleLines(scrobble: ScrobbleModel, discord: ShownOnDiscord | null) {
@@ -21,5 +21,5 @@ export function progressPercent(watched: number | null, total: number | null): n
 }
 
 export function progressText(watched: number | null, total: number | null): string {
-  return `${formatDuration(watched)} / ${formatDuration(total)}`
+  return `${formatClock(watched)} / ${formatClock(total)}`
 }

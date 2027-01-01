@@ -1,28 +1,46 @@
 import { describe, expect, it } from 'vitest'
-import { formatDuration, formatLocalDateTime, formatLocalDay, MISSING_VALUE } from '../time'
+import { formatClock, formatDuration, formatLocalDateTime, formatLocalDay, MISSING_VALUE } from '../time'
 
 describe('formatDuration', () => {
+  it.each([
+    [0, '0s'],
+    [45.9, '45s'],
+    [60, '1m 00s'],
+    [1385, '23m 05s'],
+    [3599, '59m 59s'],
+    [3600, '1h 00m'],
+    [16859, '4h 40m'],
+    [100 * 3600 + 5, '100h 00m'],
+    [-3, '0s'],
+    [null, MISSING_VALUE],
+    [Number.NaN, MISSING_VALUE],
+  ])('%s seconds', (seconds, expected) => {
+    expect(formatDuration(seconds)).toBe(expected)
+  })
+})
+
+describe('formatClock', () => {
   it('formats under an hour as m:ss', () => {
-    expect(formatDuration(0)).toBe('0:00')
-    expect(formatDuration(5)).toBe('0:05')
-    expect(formatDuration(72)).toBe('1:12')
-    expect(formatDuration(3599)).toBe('59:59')
+    expect(formatClock(0)).toBe('0:00')
+    expect(formatClock(5)).toBe('0:05')
+    expect(formatClock(72)).toBe('1:12')
+    expect(formatClock(3599)).toBe('59:59')
   })
 
   it('formats from an hour as h:mm:ss, without wrapping into days', () => {
-    expect(formatDuration(3600)).toBe('1:00:00')
-    expect(formatDuration(3661)).toBe('1:01:01')
-    expect(formatDuration(100 * 3600 + 5)).toBe('100:00:05')
+    expect(formatClock(3600)).toBe('1:00:00')
+    expect(formatClock(3661)).toBe('1:01:01')
+    expect(formatClock(100 * 3600 + 5)).toBe('100:00:05')
   })
 
   it('drops fractions and clamps negatives', () => {
-    expect(formatDuration(72.9)).toBe('1:12')
-    expect(formatDuration(-3)).toBe('0:00')
+    expect(formatClock(72.9)).toBe('1:12')
+    expect(formatClock(-3)).toBe('0:00')
   })
 
   it('shows a dash for unknown values', () => {
-    expect(formatDuration(null)).toBe(MISSING_VALUE)
-    expect(formatDuration(Number.NaN)).toBe(MISSING_VALUE)
+    expect(formatClock(null)).toBe(MISSING_VALUE)
+    expect(formatClock(Number.NaN)).toBe(MISSING_VALUE)
   })
 })
 

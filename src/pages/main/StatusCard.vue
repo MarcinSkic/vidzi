@@ -4,6 +4,7 @@ import { computed } from 'vue'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { useStatusStore } from '@/stores/status'
+import AddFolderButton from './AddFolderButton.vue'
 import CurrentScrobble from './CurrentScrobble.vue'
 import ScrobbleAnilistButton from './ScrobbleAnilistButton.vue'
 import { progressPercent, progressText } from './scrobbleDisplay'
@@ -11,6 +12,7 @@ import { isMessageShown, isNothingScrobbledShown } from './statusMessages'
 
 const emit = defineEmits<{
   editAnilist: [path: string, opener: HTMLElement]
+  addFolder: [folders: string[], opener: HTMLElement]
 }>()
 
 const PLAYER_NAMES = { vlc: 'VLC', mpv: 'mpv' }
@@ -29,7 +31,8 @@ const otherScrobbles = computed(() => status.value?.otherScrobbles ?? [])
 </script>
 
 <template>
-  <Card>
+  <!-- The thick edge and the gap below keep the card apart from the filters, which look alike. -->
+  <Card class="mb-4 border-l-4" :class="status?.currentScrobble ? 'border-l-primary' : 'border-l-muted-foreground/50'">
     <CardHeader v-if="isTitleShown" class="pb-2">
       <CardTitle class="text-base">
         {{ message }}
@@ -51,6 +54,10 @@ const otherScrobbles = computed(() => status.value?.otherScrobbles ?? [])
         :required-share="status.percentageRequiredToScrobble"
       >
         <template #titleEnd>
+          <AddFolderButton
+            :scrobble="status.currentScrobble"
+            @add-folder="(folders, opener) => emit('addFolder', folders, opener)"
+          />
           <ScrobbleAnilistButton
             :scrobble="status.currentScrobble"
             @edit-anilist="(path, opener) => emit('editAnilist', path, opener)"

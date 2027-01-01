@@ -25,7 +25,7 @@ export type ShownOnDiscord = z.infer<typeof shownOnDiscordSchema>
 export const statusSchema = z.object({
   message: z.string(),
   currentScrobble: scrobbleModelSchema.nullable(),
-  /** Also during a pause, when Discord itself shows nothing. Null when it may not be shown there. */
+  /** Also during a pause, when Discord itself may show nothing any more. Null when it may not be shown there. */
   discord: shownOnDiscordSchema.nullable(),
   // Null before the first poll.
   scrobbleDuration: z.number().nullable(),

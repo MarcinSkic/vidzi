@@ -132,8 +132,10 @@ describe('scrobblesPageSchema', () => {
     expect(scrobblesPageSchema.parse({
       items: [scrobble],
       total: 4321,
+      days: [],
     }).total).toBe(4321)
-    expect(scrobblesPageSchema.safeParse({ items: [], total: 0 }).success).toBe(true)
+    expect(scrobblesPageSchema.safeParse({ items: [], total: 0, days: [] }).success).toBe(true)
+    expect(scrobblesPageSchema.safeParse({ items: [], total: 0 }).success).toBe(false)
   })
 
   it('accepts a scrobble of unknown origin', () => {
@@ -147,6 +149,7 @@ describe('scrobblesPageSchema', () => {
     expect(scrobblesPageSchema.safeParse({
       items: [unknown],
       total: 1,
+      days: [],
     }).success).toBe(true)
   })
 
@@ -164,6 +167,7 @@ describe('scrobblesPageSchema', () => {
         },
       ],
       total: 1,
+      days: [],
     }).success).toBe(false)
   })
 
@@ -172,6 +176,7 @@ describe('scrobblesPageSchema', () => {
     expect(scrobblesPageSchema.safeParse({
       items: [local],
       total: 1,
+      days: [],
     }).success).toBe(false)
   })
 
@@ -180,6 +185,7 @@ describe('scrobblesPageSchema', () => {
     expect(scrobblesPageSchema.safeParse({
       items: [legacy],
       total: 1,
+      days: [],
     }).success).toBe(true)
   })
 
@@ -189,12 +195,14 @@ describe('scrobblesPageSchema', () => {
         { ...scrobble, id: '42' },
       ],
       total: 1,
+      days: [],
     }).success).toBe(false)
     expect(scrobblesPageSchema.safeParse({
       items: [
         { ...scrobble, videoDuration: 1.5 },
       ],
       total: 1,
+      days: [],
     }).success).toBe(false)
   })
 })
@@ -228,6 +236,7 @@ describe('filesPageSchema', () => {
     expect(filesPageSchema.safeParse({
       items: [row],
       total: 1,
+      days: [],
     }).success).toBe(false)
   })
 })
@@ -252,7 +261,16 @@ describe('scrobblesByPeriodSchema', () => {
         { period, count: 2, totalScrobbleDuration: 10.5 },
       ],
       undated: 0,
+      firstDay: '2026-12-30',
     }).success).toBe(isValid)
+  })
+
+  it.each([
+    [null, true],
+    ['2026', false],
+    [undefined, false],
+  ])('first day %s', (firstDay, isValid) => {
+    expect(scrobblesByPeriodSchema.safeParse({ periods: [], undated: 0, firstDay }).success).toBe(isValid)
   })
 })
 

@@ -10,6 +10,7 @@ import { errorMessage } from '@/lib/errors'
 import { logError, pickFolders } from '@/services/tauri'
 import { useDiscordStore } from '@/stores/discord'
 import DiscordFolderRow from './DiscordFolderRow.vue'
+import PauseMinutesField from './PauseMinutesField.vue'
 
 const discord = useDiscordStore()
 const foldersHeading = useTemplateRef('foldersHeading')
@@ -85,6 +86,8 @@ async function removeFolder(path: string): Promise<void> {
         before the one of its folder: right-click a scrobble in History.
       </p>
     </div>
+
+    <PauseMinutesField :minutes="discord.config.pauseMinutes" />
 
     <section aria-labelledby="discord-folders" class="flex flex-col gap-2">
       <div class="flex items-center justify-between gap-2">

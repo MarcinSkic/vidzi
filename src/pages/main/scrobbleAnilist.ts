@@ -1,6 +1,6 @@
 import type { DiscordConfig, DiscordFile } from '@/types/discord'
 import type { ScrobbleModel } from '@/types/scrobbles'
-import { fileNameOf, isFileInFolder, isSamePath } from '@/lib/paths'
+import { fileNameOf, foldersOf, isFileInFolder, isSamePath } from '@/lib/paths'
 
 /** The file with its own AniList entry under this path, or `null`. */
 export function findDiscordFile(path: string, config: DiscordConfig | null): DiscordFile | null {
@@ -27,4 +27,17 @@ export function anilistObstacle(scrobble: ScrobbleModel, config: DiscordConfig |
   if (!config.folders.some(folder => isFileInFolder(location, folder.path)))
     return 'Its folder is not on the Discord list'
   return null
+}
+
+/**
+ * The folders that can be put on the Discord list for the file of a scrobble, from the nearest one.
+ * Empty when the file is already in one from the list, or is not a file.
+ */
+export function addableFolders(scrobble: ScrobbleModel, config: DiscordConfig | null): string[] {
+  const { location, source } = scrobble
+  if (config === null || source !== 'file' || location === null)
+    return []
+  return config.folders.some(folder => isFileInFolder(location, folder.path))
+    ? []
+    : foldersOf(location)
 }

@@ -14,12 +14,14 @@ describe('discordConfigSchema', () => {
   it.each([
     {
       enabled: false,
+      pauseMinutes: 2,
       folders: [],
       files: [],
       defaultNameRegex: 'E(\\d+)',
     },
     {
       enabled: true,
+      pauseMinutes: 2,
       folders: [
         folder,
         {
@@ -47,6 +49,7 @@ describe('discordConfigSchema', () => {
     const isAccepted = (row: unknown) =>
       discordConfigSchema.safeParse({
         enabled: true,
+        pauseMinutes: 2,
         folders: [row],
         files: [],
         defaultNameRegex: '',
@@ -60,12 +63,14 @@ describe('discordConfigSchema', () => {
 
   it.each([
     'enabled',
+    'pauseMinutes',
     'folders',
     'files',
     'defaultNameRegex',
   ])('rejects settings without %s', (field) => {
     const config: Record<string, unknown> = {
       enabled: true,
+      pauseMinutes: 2,
       folders: [],
       files: [],
       defaultNameRegex: '',

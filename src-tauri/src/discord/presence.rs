@@ -36,6 +36,30 @@ pub struct Content {
     pub cover_url: Option<String>,
 }
 
+/// Said in the second line during a pause.
+const PAUSED: &str = "Paused";
+
+impl Content {
+    /// The same during a pause: `Episode 2 · Paused`. Without the bar Discord counts the time by
+    /// itself, and nobody would know what that is.
+    pub fn paused(self) -> Self {
+        let state = match self.state {
+            Some(state) => {
+                let ending = format!(" · {PAUSED}");
+                // A long line is cut, never the word.
+                let room = TEXT_MAX_UTF16 - utf16_len(&ending);
+                cut_to_utf16(&state, room) + &ending
+            }
+            None => PAUSED.to_string(),
+        };
+        Self {
+            state: Some(state),
+            // The other fields stay as they are.
+            ..self
+        }
+    }
+}
+
 #[cfg(test)]
 impl Content {
     pub fn only_text(text: &str) -> Self {
@@ -344,6 +368,7 @@ mod tests {
     fn config(folders: &[(&str, &str)]) -> DiscordConfig {
         DiscordConfig {
             enabled: true,
+            pause_minutes: 2,
             folders: folders
                 .iter()
                 .map(|(path, line1)| folder(path, line1))
@@ -351,6 +376,22 @@ mod tests {
             files: Vec::new(),
             default_name_regex: DEFAULT_PATTERN.to_string(),
         }
+    }
+
+    #[test]
+    fn pause_is_in_the_second_line_within_the_limit() {
+        let paused = |state: Option<&str>| {
+            let mut content = Content::only_text("Show");
+            content.state = state.map(str::to_string);
+            let paused = content.paused();
+            assert_eq!(paused.text, "Show");
+            paused.state.unwrap()
+        };
+        assert_eq!(paused(None), "Paused");
+        assert_eq!(paused(Some("Episode 2")), "Episode 2 · Paused");
+        let long = paused(Some(&"ż".repeat(TEXT_MAX_UTF16)));
+        assert!(long.ends_with(" · Paused"), "{long}");
+        assert!(utf16_len(&long) <= TEXT_MAX_UTF16);
     }
 
     fn content_of(playing: Option<&ScrobbleModel>, config: &DiscordConfig) -> Option<Content> {

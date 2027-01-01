@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { createPresetFiller, FOLDER_PRESETS } from '../folderPresets'
 
 const DEFAULT_REGEX = 'E(\\d+)'
-const OPENING_REGEX = '^(?:\\d{4}\\.? )?(?<name>.+?)(?: ?(?<type>OPED|OP|ED|IN)(?<number>\\d*))?$'
+const OPENING_REGEX = '^(?:\\d{4}\\.? )?(?<name>.+?)(?: EP(?<episode>\\d+))?(?: ?(?<type>OPED|OP|ED|IN)(?<number>\\d*))?$'
 
 const texts = { nameRegex: 'mine (\\d+)', line1: 'old', line2: 'old' }
 
@@ -30,7 +30,7 @@ describe('folder presets', () => {
     expect(openForm()(texts, opening)).toEqual({
       nameRegex: OPENING_REGEX,
       line1: '{{ anilist or name }}',
-      line2: `{{ {'OP': 'Opening', 'ED': 'Ending', 'IN': 'Insert', 'OPED': 'Opening / Ending'}[type] }} {{ number or '' }}`,
+      line2: `{% if episode %}Episode {{ episode }} {% endif %}{{ {'OP': 'Opening', 'ED': 'Ending', 'IN': 'Insert', 'OPED': 'Opening / Ending'}[type] }} {{ number or '' }}`,
     })
   })
 
@@ -39,26 +39,55 @@ describe('folder presets', () => {
     [
       '0160. Oshi No Ko S2 OP2',
       'Oshi No Ko S2',
+      undefined,
       'OP',
       '2',
     ],
     [
       '0161 Oshi No Ko ED',
       'Oshi No Ko',
+      undefined,
       'ED',
       '',
     ],
-    ['Show S1ED', 'Show S1', 'ED', ''],
-    ['Show IN1', 'Show', 'IN', '1'],
-    ['Show OPED1', 'Show', 'OPED', '1'],
+    [
+      'Show S1ED',
+      'Show S1',
+      undefined,
+      'ED',
+      '',
+    ],
+    [
+      '0458. Show S2 EP13 ED1',
+      'Show S2',
+      '13',
+      'ED',
+      '1',
+    ],
+    ['Show EP0 ED', 'Show', '0', 'ED', ''],
+    [
+      'Show IN1',
+      'Show',
+      undefined,
+      'IN',
+      '1',
+    ],
+    [
+      'Show OPED1',
+      'Show',
+      undefined,
+      'OPED',
+      '1',
+    ],
     [
       '0017. Show Dance',
       'Show Dance',
       undefined,
       undefined,
+      undefined,
     ],
-  ])('the pattern of "Opening / Ending" fits "%s"', (file, name, type, number) => {
-    expect(new RegExp(OPENING_REGEX).exec(file)?.groups).toEqual({ name, type, number })
+  ])('the pattern of "Opening / Ending" fits "%s"', (file, name, episode, type, number) => {
+    expect(new RegExp(OPENING_REGEX).exec(file)?.groups).toEqual({ name, episode, type, number })
   })
 
   const others = FOLDER_PRESETS.filter(other => other !== opening)

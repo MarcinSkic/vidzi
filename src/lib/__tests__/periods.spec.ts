@@ -4,7 +4,7 @@ import type { PeriodStats } from '@/types/scrobbles'
 import { parseDate } from '@internationalized/date'
 import { describe, expect, it } from 'vitest'
 import { EMPTY_FILTER_FORM, toFilters } from '../filters'
-import { chartRange, higherRange, periodBars, periodLevel, rangeLabel, shiftLabel, shiftRange } from '../periods'
+import { averageDays, chartRange, higherRange, periodBars, periodLevel, rangeLabel, shiftLabel, shiftRange } from '../periods'
 
 const today = parseDate('2026-12-30')
 
@@ -388,5 +388,51 @@ describe('periodBars', () => {
       stats('2028'),
     ])
     expect(result.map(bar => bar.period)).toEqual(['2026', '2028'])
+  })
+})
+
+describe('averageDays', () => {
+  it.each([
+    // a past range as a whole, also before the first scrobble
+    [
+      '2024-02-01',
+      '2024-02-29',
+      '2024-02-20',
+      29,
+    ],
+    // the current ones only until today
+    [
+      '2026-12-01',
+      '2026-12-31',
+      '2026-12-05',
+      30,
+    ],
+    ['2026-12-21', null, '2026-12-25', 10],
+    // no first day: from the first scrobble
+    [null, null, '2026-12-21', 10],
+    [null, '2025-05-05', '2025-05-01', 5],
+    [null, null, null, null],
+    // a single day, and the future
+    [
+      '2026-12-29',
+      '2026-12-29',
+      '2026-12-29',
+      null,
+    ],
+    [null, null, '2026-12-30', null],
+    [
+      '2026-12-30',
+      '2026-12-31',
+      '2026-12-30',
+      null,
+    ],
+    [
+      '2027-01-01',
+      '2027-12-31',
+      '2027-01-05',
+      null,
+    ],
+  ])('%s – %s, first scrobble %s', (from, to, firstDay, expected) => {
+    expect(averageDays(range(from, to), firstDay, today)).toBe(expected)
   })
 })
