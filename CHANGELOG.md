@@ -1,5 +1,38 @@
 <div align="right">
 
+## v1.6.0 (2027-01-01)
+
+</div>
+
+## Pause on Discord
+
+- A paused file no longer disappears from Discord at once. It stays with "Paused" in the second line and without the progress bar
+- Choose in the "Discord" tab after how many minutes it disappears: 2 by default, 0 hides it at once. Stopping or closing the player still removes it right away
+
+## Adding folders
+
+- When the folder of the current file is not on the Discord list, the card at the top has an "Add folder" button. It opens the whole form, and you can also choose a parent folder, e.g. the whole show instead of one season
+- Nothing is added until you press Save
+
+## Statistics
+
+- The chart shows the average per day, e.g. "120 plays · 4.0 / day"
+- Each day in History shows its watched time and number of plays
+- Lengths and sums have units, e.g. `23m 40s` or `4h 40m`
+
+## Smaller changes
+
+- The "Opening / Ending" template also shows the number of the episode, e.g. "Episode 3 Ending 1". Folders that already use it keep their text; choose the template again to get the new one
+- The card with the current file is easier to tell apart from the filters
+
+## Before you update
+
+- **After the update, version 1.5.0 and older cannot open the database**, so copy `tracker.db` first if you may want to go back
+
+**Full Changelog**: https://github.com/MarcinSkic/vidzi/compare/v1.5.0...v1.6.0
+
+<div align="right">
+
 ## v1.5.0 (2026-12-31)
 
 </div>

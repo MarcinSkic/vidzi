@@ -1,6 +1,6 @@
 [package]
 name = "vidzi"
-version = "1.5.0"
+version = "1.6.0"
 description = "Vidzi — scrobbler for VLC and mpv"
 authors = ["Marcin Skic"]
 edition = "2024"
