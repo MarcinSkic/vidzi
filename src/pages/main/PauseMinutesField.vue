@@ -59,7 +59,7 @@ async function save(): Promise<void> {
         Type a whole number from 0 to {{ MAX_PAUSE_MINUTES }}.
       </template>
       <template v-else>
-        A paused file stays on Discord this long, without the progress bar. 0 hides it at once.
+        A paused file stays on Discord this long, marked as "Paused". 0 hides it at once.
       </template>
     </p>
   </div>

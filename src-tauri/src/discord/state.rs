@@ -77,13 +77,15 @@ impl Inner {
             Playback::Nothing => return None,
         };
         let scrobble = status.current_scrobble.as_ref()?;
+        let content = presence_content(
+            Some(scrobble),
+            &self.config,
+            &mut self.names,
+            &self.renderer,
+        )?;
+        let is_paused = matches!(self.playback, Playback::Paused { .. });
         Some(Shown {
-            content: presence_content(
-                Some(scrobble),
-                &self.config,
-                &mut self.names,
-                &self.renderer,
-            )?,
+            content: if is_paused { content.paused() } else { content },
             location: scrobble.location.clone(),
             times,
         })
@@ -474,15 +476,15 @@ mod tests {
         let (state, receiver) = state(&conn);
         add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
         let file = at_position(scrobble(r"F:\Anime\a1.mkv"), 0, 10.0);
-        // (text, has a bar)
-        let shown = || -> Vec<Option<(String, bool)>> {
+        // (second line, has a bar)
+        let shown = || -> Vec<Option<(Option<String>, bool)>> {
             let messages = receiver.try_iter();
             messages
-                .map(|shown| shown.map(|shown| (shown.content.text, shown.times.is_some())))
+                .map(|shown| shown.map(|shown| (shown.content.state, shown.times.is_some())))
                 .collect()
         };
-        let with_bar = Some(("a1".to_string(), true));
-        let without_bar = Some(("a1".to_string(), false));
+        let with_bar = Some((None, true));
+        let without_bar = Some((some("Paused"), false));
 
         state.update(Some(&file), Playback::Playing);
         state.update(Some(&file), paused_for(0));
