@@ -35,10 +35,18 @@ describe('statusSchema', () => {
       discord: { title: 'Title', detail: 'Episode 2', coverUrl: 'https://s4.anilist.co/1.jpg' },
       scrobbleDuration: 72.5,
       totalDuration: 1440,
+      progress: {
+        ranges: [
+          { start: 0, end: 0.05 },
+          { start: 0.5, end: 0.6 },
+        ],
+        position: 0.6,
+        scrobbleAt: null,
+        missingSeconds: 790.5,
+      },
       currentScrobbleSaved: true,
       otherScrobbles: [otherScrobble],
       warnings: ['Unknown key in settings.json: foo'],
-      percentageRequiredToScrobble: 0.7,
     }
     expect(statusSchema.parse(status)).toEqual(status)
   })
@@ -50,10 +58,10 @@ describe('statusSchema', () => {
       discord: null,
       scrobbleDuration: null,
       totalDuration: null,
+      progress: null,
       currentScrobbleSaved: false,
       otherScrobbles: [],
       warnings: [],
-      percentageRequiredToScrobble: 0.7,
     }
     expect(statusSchema.safeParse(idle).success).toBe(true)
 
@@ -78,10 +86,10 @@ describe('statusSchema', () => {
       discord: null,
       scrobbleDuration: '12',
       totalDuration: null,
+      progress: null,
       currentScrobbleSaved: false,
       otherScrobbles: [],
       warnings: [],
-      percentageRequiredToScrobble: 0.7,
     }).success).toBe(false)
   })
 
@@ -113,6 +121,7 @@ describe('statusSchema', () => {
       discord: null,
       scrobbleDuration: 72.5,
       totalDuration: 1440,
+      progress: null,
       currentScrobbleSaved: false,
       otherScrobbles: [
         {
@@ -121,7 +130,6 @@ describe('statusSchema', () => {
         },
       ],
       warnings: [],
-      percentageRequiredToScrobble: 0.7,
     }
     expect(statusSchema.safeParse(status).success).toBe(isValid)
   })

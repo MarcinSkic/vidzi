@@ -426,6 +426,7 @@ fn only_message(message: &str) -> StatusUpdate {
         current_scrobble: None,
         scrobble_duration: 0.0,
         total_duration: None,
+        watched_parts: None,
         current_scrobble_saved: false,
         position: None,
     }

@@ -11,18 +11,22 @@
 //!   VLC may send it late (Q11). So are the file name, the location (#19) and `live`, which are
 //!   not part of the identity: the name of a stream may change while it plays.
 //! - **Watched time:** every poll in the `playing` state adds one second — a count of polls, not
-//!   a clock (Q1). `paused` and `stopped` do not count (Q8).
+//!   a clock (Q1). `paused` and `stopped` do not count (Q8). This is what the database gets; a part
+//!   watched twice counts twice.
+//! - **Watched parts** (#53): every poll in the `playing` state also adds the part of the file from
+//!   the previous position to this one. They decide about the save, and a part watched twice counts
+//!   once. A move forward by more than `MAX_PLAYED_SECS` is a seek and adds nothing. A seek back
+//!   adds nothing and takes nothing away, so a file can be watched in any order.
 //! - **File length:** the player's `length`; only when it does not report one (streams), the median
 //!   of estimates from how fast the position moves (Q2, Q3). Unknown length is `None`, not 0 (Q9).
-//! - **Save:** one insert, once the watched share of the file exceeds the threshold from the
-//!   settings; with an estimated length only after 7 estimates (Q3). `in_repeat` is the
+//! - **Save:** one insert, once the watched parts make a larger share of the file than the
+//!   threshold from the settings; with an estimated length only after 7 estimates (Q3). `in_repeat` is the
 //!   player's "repeat one" at that moment (Q7).
 //! - **Live broadcast** (`live` = true, known only for mpv): has no length, only the watched time
 //!   counts. One insert after a fixed time from the settings; the position is ignored, so a seek
 //!   back changes nothing. The rest is the same as for files.
-//! - **Seek back:** before the save it takes the skipped part back (Q5), also when the seek
-//!   happened during a pause (Q4). After the save it starts a new scrobble only if the rest of
-//!   the file can still reach the threshold, e.g. a loop (Q6).
+//! - **Seek back after the save** starts a new scrobble, but only if the rest of the file can still
+//!   reach the threshold, e.g. a loop (Q6). Also when the seek happened during a pause (Q4).
 //! - **After the save** the watched time is written again every `DURATION_CHECKPOINT_SECS` (B2b),
 //!   once on a pause (Q10), and when the scrobble or the app ends (B2a). It never exceeds the
 //!   file length.
@@ -38,6 +42,7 @@ use uuid::Uuid;
 use crate::db::scrobbles::{Scrobble, ScrobbleModel};
 use crate::media_source::{self, Player};
 use crate::player::{PlaybackState, PlayerPoll, PlayerSnapshot};
+use crate::scrobbler::watched::{WatchedRange, WatchedRanges, required_share};
 use crate::settings::Settings;
 
 /// Seconds between polls. `current_duration` grows by this much per counted poll.
@@ -45,6 +50,13 @@ use crate::settings::Settings;
 /// F2.1 Q1: a tick count rather than wall-clock time or VLC's `time`: at `rate` 1 it
 /// matched VLC exactly in the manual test (227 s vs 228 s, 67 s vs 67 s).
 const SERVICE_FREQUENCY: f64 = 1.0;
+/// The longest move forward between two counted polls, in seconds of the file, that is still playing
+/// and not a seek. Leaves room for a speed of 3×, or for two missed answers at 1×, but not for the
+/// shortest jumps of the players (3 s in VLC, 5 s in mpv) together with the second played meanwhile.
+const MAX_PLAYED_SECS: f64 = 3.5;
+/// Playing from this close to the start of the file is playing from the start: the first answer comes
+/// up to a second late, which is a large share of a short file.
+const START_TOLERANCE_SECS: f64 = 1.5;
 /// How many length estimates the median is taken from.
 const TOTAL_DURATION_QUEUE_CAPACITY: usize = 7;
 /// B2(b): once a scrobble is saved, its watched time is written again this often, so a crash,
@@ -92,15 +104,27 @@ pub struct PlaybackPosition {
     pub length: f64,
 }
 
+/// What was watched of a file and where the player is now, for the bar in the window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WatchedParts {
+    pub watched: WatchedRanges,
+    /// As a fraction of the file. Follows the player also during a pause.
+    pub position: f64,
+}
+
 /// The engine's part of the status: everything but the warnings, which belong to
 /// `crate::status`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatusUpdate {
     pub message: String,
     pub current_scrobble: Option<ScrobbleModel>,
+    /// How much of the file was watched, in seconds of the file, each part once. For a live broadcast
+    /// the counted seconds. Not the watched time in the database, which also has the repeated parts.
     pub scrobble_duration: f64,
     /// `None` while the length of the file is unknown (F2.1 Q9), and for a live broadcast.
     pub total_duration: Option<f64>,
+    /// `None` whenever `total_duration` is.
+    pub watched_parts: Option<WatchedParts>,
     /// The insert of the current scrobble was issued. Whether it already has a row is known only
     /// to the write queue, so `crate::status` checks that before showing a ✓.
     pub current_scrobble_saved: bool,
@@ -117,10 +141,16 @@ pub struct Engine {
     player: Player,
     /// The scrobble being counted; `None` when nothing is loaded in the player.
     current: Option<Scrobble>,
-    /// Counted seconds of the current scrobble.
+    /// Counted seconds of the current scrobble: what goes to the database. Decides about the save
+    /// only for a live broadcast.
     current_duration: f64,
-    /// Position (0.0–1.0) at the last counted poll, or where the scrobble started. A smaller one
-    /// now means a seek back.
+    /// The watched parts of the file, which decide about the save. Empty for a live broadcast.
+    watched: WatchedRanges,
+    /// The moves forward from before the length was reliable. Whether a move was a seek depends on
+    /// the length, so with every better estimate `watched` is made from them again.
+    early_moves: Vec<WatchedRange>,
+    /// Position (0.0–1.0) at the last counted poll, or where the scrobble started. The part from
+    /// here to the position now was watched, unless there was a seek.
     last_position: f64,
     /// The insert of the current scrobble was issued ([`Effect::Insert`]). From here on the write
     /// queue answers for it, also when the database fails.
@@ -132,6 +162,9 @@ pub struct Engine {
     reported_length: Option<f64>,
     /// See [`StatusUpdate::position`]. Not used for counting.
     position: Option<PlaybackPosition>,
+    /// See [`WatchedParts::position`]. Unlike `last_position` it is not for counting, so it changes
+    /// during a pause too.
+    shown_position: f64,
     /// B2(b): when the watched time was last written (the insert counts). `None` until saved.
     last_checkpoint: Option<DateTime<Utc>>,
     /// F2.1 Q10: the watched time last written to the database, to skip writing it again.
@@ -148,11 +181,14 @@ impl Engine {
             player,
             current: None,
             current_duration: 0.0,
+            watched: WatchedRanges::default(),
+            early_moves: Vec::new(),
             last_position: 0.0,
             saved: false,
             total_duration_queue: VecDeque::new(),
             reported_length: None,
             position: None,
+            shown_position: 0.0,
             last_checkpoint: None,
             last_written_duration: None,
             current_item_id: None,
@@ -252,11 +288,12 @@ impl Engine {
         self.refresh_unsaved(snapshot, settings);
         self.measure_length(snapshot);
         self.remember_position(snapshot, now);
+        self.remember_shown_position(snapshot);
 
         // F2.1 Q8: `stopped` does not count either.
-        // F2.1 Q4: `last_position` is not updated here, so a seek back during the pause
-        // is still taken back once playback resumes. (A seek forward adds one odd length
-        // estimate, which does not matter once the player reports `length`.)
+        // F2.1 Q4: `last_position` is not updated here, so a seek during the pause is still seen
+        // once playback resumes. (A seek forward adds odd length estimates, which do not matter
+        // once the player reports `length`.)
         if snapshot.state != PlaybackState::Playing {
             // F2.1 Q10: a crash during a long pause must not lose the time before it.
             self.flush_if_changed(effects);
@@ -280,43 +317,65 @@ impl Engine {
             return;
         };
 
+        let required = required_share(settings.percentage_required_to_scrobble);
         let moved_back = self.last_position > snapshot.position;
         // F2.1 Q6: after the save, a seek back is a new play only if the rest of the file from
         // the new position can still reach the threshold (at 0.7: back into the first 30 %,
         // e.g. a loop). A smaller seek back keeps the scrobble and counting goes on; the stored
         // time is capped at the file length anyway.
-        if moved_back
-            && self.saved
-            && 1.0 - snapshot.position >= settings.percentage_required_to_scrobble
-        {
+        if moved_back && self.saved && 1.0 - snapshot.position >= required {
             self.set_new_scrobble(snapshot, now, settings, effects);
             self.set_status("New Scrobble: moved back scrobbled file", effects);
             return;
         }
 
-        if moved_back && !self.saved {
-            // Seek back before the save: take back the skipped part. This poll is not counted
-            // on top, but the result never drops below one poll (F2.1 Q5).
-            let skipped = (self.last_position - snapshot.position) * total_duration;
-            self.current_duration = (self.current_duration - skipped).max(SERVICE_FREQUENCY);
-        } else {
-            self.current_duration += SERVICE_FREQUENCY;
-        }
+        self.current_duration += SERVICE_FREQUENCY;
+        self.add_watched_part(snapshot.position, total_duration);
         self.last_position = snapshot.position;
         // Whole seconds only in the text: 0.7 * 90 is 62.99999999999999. The comparison below
         // uses the exact values.
         self.set_status(
             &format!(
                 "Scrobble progress: {:.0}s/{:.0}s",
-                self.current_duration,
-                settings.percentage_required_to_scrobble * total_duration
+                self.progress_seconds(),
+                required * total_duration
             ),
             effects,
         );
 
-        let is_enough = self.length_is_reliable()
-            && self.current_duration / total_duration > settings.percentage_required_to_scrobble;
+        let is_enough = self.length_is_reliable() && self.watched.share() > required;
         self.save_or_checkpoint(is_enough, snapshot, now, effects);
+    }
+
+    /// Adds the part of the file between the last counted position and this one, if it was played and
+    /// not skipped.
+    fn add_watched_part(&mut self, position: f64, total_duration: f64) {
+        if !self.early_moves.is_empty() {
+            // Made with a worse estimate of the length; all its moves are still in `early_moves`.
+            self.watched = WatchedRanges::default();
+        }
+        // A seek back, or a player that stands still, is no move forward.
+        if position > self.last_position {
+            self.early_moves.push(WatchedRange {
+                start: self.last_position,
+                end: position,
+            });
+        }
+        for played in &self.early_moves {
+            if (played.end - played.start) * total_duration > MAX_PLAYED_SECS {
+                continue;
+            }
+            let from_the_start = played.start * total_duration <= START_TOLERANCE_SECS;
+            self.watched.add(WatchedRange {
+                start: if from_the_start { 0.0 } else { played.start },
+                end: played.end,
+            });
+        }
+        // The length is good enough now, so from here on each move is judged once. Until then there
+        // are only a few: every move forward is also an estimate, and a full queue is reliable.
+        if self.length_is_reliable() {
+            self.early_moves.clear();
+        }
     }
 
     /// One more second of a live broadcast. Its position and length only say how much of it can
@@ -329,8 +388,11 @@ impl Engine {
         effects: &mut Vec<Effect>,
     ) {
         self.current_duration += SERVICE_FREQUENCY;
-        // Not used while live; kept up to date in case the next answer says it is not.
+        // Not used while live; kept up to date in case the next answer says it is not. The parts
+        // from before it was known to be live are parts of something without a length.
         self.last_position = snapshot.position;
+        self.watched = WatchedRanges::default();
+        self.early_moves.clear();
         let required = settings.live_minutes_required_to_scrobble * 60.0;
         self.set_status(
             &format!(
@@ -368,7 +430,8 @@ impl Engine {
 
     /// What the row says: refreshed until the save, then as written. So if a stream turns out to be
     /// live (or not live any more) before the save, the other rules apply from that poll on and
-    /// the counted seconds stay; after the save nothing changes.
+    /// the counted seconds stay (a file then starts without watched parts); after the save nothing
+    /// changes.
     fn is_live(&self) -> bool {
         match &self.current {
             Some(scrobble) => scrobble.live == Some(true),
@@ -403,7 +466,16 @@ impl Engine {
         }
     }
 
-    /// Keeps the position for the status. The scrobble does not follow `live` after the save, but
+    /// Keeps the position for the bar in the window.
+    fn remember_shown_position(&mut self, snapshot: &PlayerSnapshot) {
+        // VLC may lose the length for a moment, together with the position, which is then 0. A stream
+        // that never had a length does have a position.
+        if snapshot.length.is_some() || self.reported_length.is_none() {
+            self.shown_position = snapshot.position;
+        }
+    }
+
+    /// Keeps the position for Discord. The scrobble does not follow `live` after the save, but
     /// the position does: whatever the row says, a broadcast has no end to show.
     fn remember_position(&mut self, snapshot: &PlayerSnapshot, now: DateTime<Utc>) {
         if self.is_live() || snapshot.live == Some(true) {
@@ -516,6 +588,8 @@ impl Engine {
         self.reported_length = None;
         self.position = None;
         self.current_duration = 0.0;
+        self.watched = WatchedRanges::default();
+        self.early_moves.clear();
         self.last_position = snapshot.position;
         self.saved = false;
         self.last_checkpoint = None;
@@ -545,6 +619,7 @@ impl Engine {
         self.current = Some(scrobble);
         self.measure_length(snapshot);
         self.remember_position(snapshot, now);
+        self.remember_shown_position(snapshot);
     }
 
     /// Flushes and drops the current scrobble: nothing is playing any more.
@@ -560,7 +635,10 @@ impl Engine {
         self.reported_length = None;
         self.position = None;
         self.current_duration = 0.0;
+        self.watched = WatchedRanges::default();
+        self.early_moves.clear();
         self.last_position = 0.0;
+        self.shown_position = 0.0;
         self.saved = false;
         self.last_checkpoint = None;
         self.last_written_duration = None;
@@ -568,8 +646,31 @@ impl Engine {
         self.current_key.clear();
     }
 
+    /// How far the scrobble is, for the status: see [`StatusUpdate::scrobble_duration`].
+    fn progress_seconds(&self) -> f64 {
+        if self.is_live() {
+            return self.current_duration;
+        }
+        match self.total_duration() {
+            Some(total_duration) => self.watched.share() * total_duration,
+            // No part is known without the length.
+            None => 0.0,
+        }
+    }
+
+    /// See [`StatusUpdate::watched_parts`].
+    fn watched_parts(&self) -> Option<WatchedParts> {
+        // Without a length (also with no file at all, or a live broadcast) there is nothing to show.
+        self.total_duration()?;
+        Some(WatchedParts {
+            watched: self.watched.clone(),
+            position: self.shown_position,
+        })
+    }
+
     /// The watched time to store. `min` guards against the player freezing (the count keeps
-    /// growing, the file does not) — F2.1 Q9. A broadcast has no length, so no limit.
+    /// growing, the file does not) — F2.1 Q9. It also limits a file with parts watched again and
+    /// again. A broadcast has no length, so no limit.
     fn watched_seconds(&self) -> f64 {
         match self.total_duration() {
             Some(total_duration) => self.current_duration.min(total_duration),
@@ -608,8 +709,9 @@ impl Engine {
         effects.push(Effect::Status(StatusUpdate {
             message: message.to_string(),
             current_scrobble: self.current.clone().map(ScrobbleModel::from),
-            scrobble_duration: self.current_duration,
+            scrobble_duration: self.progress_seconds(),
             total_duration: self.total_duration(),
+            watched_parts: self.watched_parts(),
             current_scrobble_saved: self.saved,
             position: self.position.clone(),
         }));
@@ -996,31 +1098,211 @@ mod tests {
         assert_eq!(status.message, "Scrobble progress: 72s/63s");
     }
 
+    /// Seconds of progress in the last status.
+    fn progress(effects: &[Effect]) -> f64 {
+        last_status(effects).scrobble_duration
+    }
+
     #[test]
-    fn seek_back_before_save_subtracts() {
+    fn seek_back_before_save_takes_nothing_away() {
         let mut run = Run::new();
         run.play(FILE, 64.0, 0, 20);
-        // back from 20/64 to 10/64: 20 counted - 10 skipped; this poll is not counted on top
         let effects = run.tick(poll(FILE, None, 10.0 / 64.0, PlaybackState::Playing));
         let status = last_status(&effects);
         assert!(status.message.starts_with("Scrobble progress"));
-        assert_eq!(status.scrobble_duration, 10.0);
+        assert_eq!(status.scrobble_duration, 20.0);
         assert!(inserts(&effects).is_empty());
         assert!(updates(&effects).is_empty());
     }
 
     #[test]
-    fn seek_back_further_than_counted_floors_at_one_poll() {
+    fn seek_back_further_than_watched_keeps_the_progress() {
+        // #53: 15 minutes watched of a film of 4096 s, the position behind its half, then a seek
+        // 40 minutes back. The progress used to fall to 1 s.
+        let film = 4096.0;
         let mut run = Run::new();
-        // starts in the middle: counted 5 s, then jumps back 30 s
-        let mut effects = Vec::new();
-        for second in 30..=35 {
-            let position = f64::from(second) / 64.0;
-            effects = run.tick(poll(FILE, None, position, PlaybackState::Playing));
+        run.play(FILE, film, 0, 300);
+        let effects = run.play(FILE, film, 2100, 2700);
+        assert_eq!(progress(&effects), 900.0);
+        let back = run.play(FILE, film, 300, 300);
+        assert_eq!(progress(&back), 900.0);
+
+        // 1800 s fill the gap, the next 600 s were watched before, and then only 168 s of new ones
+        // are missing to 2868 s, the first whole second above 70 %
+        let rest = run.play(FILE, film, 301, 2867);
+        assert!(inserts(&rest).is_empty());
+        assert_eq!(progress(&rest), 2867.0);
+        let saved = run.play(FILE, film, 2868, 2868);
+        assert_eq!(inserts(&saved).len(), 1);
+    }
+
+    #[test]
+    fn parts_watched_in_any_order_add_up() {
+        // 15 + 14 + 16 s = 45/64, the first share above 70 %
+        let parts = [(0, 15), (20, 34), (40, 56)];
+        for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+            let mut run = Run::new();
+            let mut effects = Vec::new();
+            for index in order {
+                assert!(inserts(&effects).is_empty());
+                let (from, to) = parts[index];
+                effects.extend(run.play(FILE, 64.0, from, to - 1));
+                assert!(inserts(&effects).is_empty());
+                effects.extend(run.play(FILE, 64.0, to, to));
+            }
+            assert_eq!(inserts(&effects).len(), 1, "{order:?}");
+            assert_eq!(progress(&effects), 45.0);
         }
-        assert_eq!(last_status(&effects).scrobble_duration, 5.0);
-        let back = run.tick(poll(FILE, None, 5.0 / 64.0, PlaybackState::Playing));
-        assert_eq!(last_status(&back).scrobble_duration, 1.0);
+    }
+
+    #[test]
+    fn repeated_part_adds_to_the_stored_seconds_but_not_to_the_progress() {
+        let mut run = Run::new();
+        let mut effects = Vec::new();
+        for _ in 0..10 {
+            effects.extend(run.play(FILE, 256.0, 0, 10));
+        }
+        assert_eq!(progress(&effects), 10.0);
+        assert!(inserts(&effects).is_empty());
+
+        let saved = run.play(FILE, 256.0, 11, 180);
+        assert_eq!(inserts(&saved).len(), 1);
+        // 110 polls of the repeated part, without the one that only started the scrobble, and 170
+        // more; the file has 256 s, which is the limit
+        assert_eq!(updates(&run.engine.shutdown())[0].1, 256.0);
+
+        // under the limit
+        let mut run = Run::new();
+        run.play(FILE, 256.0, 0, 10);
+        run.play(FILE, 256.0, 1, 180);
+        assert_eq!(updates(&run.engine.shutdown())[0].1, 190.0);
+    }
+
+    #[test]
+    fn standing_still_is_no_progress() {
+        let mut run = Run::new();
+        run.play(FILE, 64.0, 0, 10);
+        let mut effects = Vec::new();
+        for _ in 0..100 {
+            effects.extend(run.play(FILE, 64.0, 10, 10));
+        }
+        assert_eq!(progress(&effects), 10.0);
+        assert!(inserts(&effects).is_empty());
+    }
+
+    #[test]
+    fn double_speed_reaches_the_threshold_in_half_the_time() {
+        let mut run = Run::new();
+        let mut effects = Vec::new();
+        for second in 0..=23 {
+            assert!(inserts(&effects).is_empty());
+            effects.extend(run.play(FILE, 64.0, second * 2, second * 2));
+        }
+        // at 46 s of the file
+        assert_eq!(inserts(&effects).len(), 1);
+        assert_eq!(progress(&effects), 46.0);
+        // the time in front of the player
+        assert_eq!(updates(&run.engine.shutdown())[0].1, 23.0);
+    }
+
+    #[test]
+    fn seek_forward_adds_nothing() {
+        let mut run = Run::new();
+        run.play(FILE, 64.0, 0, 10);
+        // 3 s and the second played meanwhile: the shortest jump in VLC
+        assert_eq!(progress(&run.play(FILE, 64.0, 14, 14)), 10.0);
+        assert_eq!(progress(&run.play(FILE, 64.0, 15, 15)), 11.0);
+        assert_eq!(progress(&run.play(FILE, 64.0, 60, 60)), 11.0);
+    }
+
+    #[test]
+    fn seek_during_a_pause_adds_and_takes_nothing() {
+        for (from, to, resumed_at) in [(0, 10, 40), (30, 40, 5)] {
+            let mut run = Run::new();
+            run.play(FILE, 64.0, from, to);
+            for second in [to, resumed_at] {
+                let position = f64::from(second) / 64.0;
+                let paused = run.tick(poll(FILE, None, position, PlaybackState::Paused));
+                assert_eq!(progress(&paused), 10.0);
+            }
+            let resumed = run.play(FILE, 64.0, resumed_at, resumed_at);
+            assert_eq!(progress(&resumed), 10.0);
+            let next = run.play(FILE, 64.0, resumed_at + 1, resumed_at + 1);
+            assert_eq!(progress(&next), 11.0);
+        }
+    }
+
+    #[test]
+    fn seek_back_to_the_start_during_a_pause_after_the_save_is_a_new_scrobble() {
+        let mut run = Run::new();
+        run.play(FILE, 64.0, 0, 50);
+        run.tick(poll(FILE, None, 0.0, PlaybackState::Paused));
+        let resumed = last_status(&run.play(FILE, 64.0, 1, 1));
+        assert_eq!(resumed.message, "New Scrobble: moved back scrobbled file");
+        assert_eq!(resumed.scrobble_duration, 0.0);
+    }
+
+    #[test]
+    fn file_first_seen_paused_counts_from_where_it_is_played() {
+        let mut run = Run::new();
+        let paused = run.tick(poll(FILE, None, 20.0 / 64.0, PlaybackState::Paused));
+        assert_eq!(progress(&paused), 0.0);
+        run.tick(poll(FILE, None, 20.0 / 64.0, PlaybackState::Paused));
+        assert_eq!(progress(&run.play(FILE, 64.0, 21, 22)), 2.0);
+    }
+
+    #[test]
+    fn threshold_of_100_percent_can_be_reached() {
+        let mut run = Run::new();
+        run.settings.percentage_required_to_scrobble = 1.0;
+        let before = run.play(FILE, 64.0, 0, 62);
+        assert!(inserts(&before).is_empty());
+        assert_eq!(inserts(&run.play(FILE, 64.0, 63, 63)).len(), 1);
+        // and the file played again, first seen a second after its start, is another play
+        let again = last_status(&run.play(FILE, 64.0, 1, 1));
+        assert_eq!(again.message, "New Scrobble: moved back scrobbled file");
+    }
+
+    #[test]
+    fn play_from_near_the_start_counts_from_the_start() {
+        // (the first position seen, whether two more seconds are enough of a 4 s file)
+        for (first, is_saved) in [(1.25, true), (1.75, false)] {
+            let mut run = Run::new();
+            let mut effects = Vec::new();
+            for second in 0..3 {
+                let position = (first + f64::from(second)) / 4.0;
+                effects.extend(run.tick(poll_length("jingle.mp3", position, 4.0)));
+            }
+            assert_eq!(!inserts(&effects).is_empty(), is_saved, "from {first} s");
+        }
+    }
+
+    #[test]
+    fn length_known_late_counts_only_what_surely_played() {
+        // without a length the player gives position 0
+        for (known_at, seconds) in [(3, 3.0), (10, 0.0)] {
+            let mut run = Run::new();
+            for _ in 0..known_at {
+                let effects = run.tick(poll_length(FILE, 0.0, UNKNOWN));
+                assert_eq!(progress(&effects), 0.0);
+            }
+            let known = run.play(FILE, 64.0, known_at, known_at);
+            assert_eq!(progress(&known), seconds);
+            let next = run.play(FILE, 64.0, known_at + 1, known_at + 1);
+            assert_eq!(progress(&next), seconds + 1.0);
+        }
+    }
+
+    #[test]
+    fn estimate_path_recognises_a_seek_from_before_the_length_was_reliable() {
+        // The first estimate comes from the seek itself, 30 s as if in one second, so at that moment
+        // it looks like playing.
+        let mut run = Run::new();
+        run.play_estimated(FILE, 64.0, 0, 0);
+        let effects = run.play_estimated(FILE, 64.0, 30, 50);
+        assert_eq!(last_status(&effects).total_duration, Some(64.0));
+        assert_eq!(progress(&effects), 20.0);
+        assert!(inserts(&effects).is_empty());
     }
 
     #[test]
@@ -1044,7 +1326,7 @@ mod tests {
     #[test]
     fn small_seek_back_after_save_keeps_the_scrobble() {
         // F2.1 Q6: from 50 % only 50 % is left — not enough for 70 %, so the same scrobble
-        // goes on counting.
+        // goes on: the watched time grows, the progress not, as this part was watched before.
         let mut run = Run::new();
         let effects = run.play(FILE, 64.0, 0, 50);
         let id = inserts(&effects)[0].id.clone();
@@ -1055,7 +1337,7 @@ mod tests {
         let status = last_status(&back);
         assert!(status.message.starts_with("Scrobble progress"));
         assert_eq!(status.current_scrobble.unwrap().id, id);
-        assert_eq!(status.scrobble_duration, 51.0);
+        assert_eq!(status.scrobble_duration, 50.0);
 
         // back to 20 %: 80 % is left, enough for a new play
         let far_back = run.tick(poll(FILE, None, 13.0 / 64.0, PlaybackState::Playing));
@@ -1129,12 +1411,12 @@ mod tests {
         assert_eq!(status.current_scrobble.as_ref().unwrap().id, id);
         assert_eq!(status.scrobble_duration, 10.0);
 
-        // counting goes on with the same scrobble (the skipped poll is simply not counted)
+        // counting goes on with the same scrobble; the file played also during the lost poll
         let resumed = run.play(FILE, 64.0, 12, 12);
         let status = last_status(&resumed);
         assert!(status.message.starts_with("Scrobble progress"));
         assert_eq!(status.current_scrobble.unwrap().id, id);
-        assert_eq!(status.scrobble_duration, 11.0);
+        assert_eq!(status.scrobble_duration, 12.0);
     }
 
     #[test]
@@ -1151,11 +1433,15 @@ mod tests {
         assert_eq!(status.current_scrobble.as_ref().unwrap().id, id);
         assert_eq!(status.scrobble_duration, 20.0);
 
+        // the file played on meanwhile, so its part is watched...
         let resumed = run.play(FILE, 64.0, 22, 22);
         let status = last_status(&resumed);
         assert!(status.message.starts_with("Scrobble progress"));
         assert_eq!(status.current_scrobble.unwrap().id, id);
-        assert_eq!(status.scrobble_duration, 21.0);
+        assert_eq!(status.scrobble_duration, 22.0);
+        // ...but the watched time is a count of answers
+        run.play(FILE, 64.0, 23, 50);
+        assert_eq!(updates(&run.engine.shutdown()), [(id, 49.0)]);
     }
 
     #[test]
@@ -1262,8 +1548,8 @@ mod tests {
 
     #[test]
     fn estimate_short_file_on_repeat_is_saved_on_the_third_loop() {
-        // Fallback path only: on repeat the estimates pile up across loops, so the 4 s file
-        // counts once the queue reaches 7 — during the third loop.
+        // Fallback path only: on repeat the estimates pile up across loops, so the 4 s file, watched
+        // whole in the first one, counts once the queue reaches 7 — during the third loop.
         let mut run = Run::new();
         let mut saved_at = None;
         for second in 0..20 {
@@ -1282,7 +1568,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(saved_at, Some(10));
+        assert_eq!(saved_at, Some(9));
     }
 
     #[test]
@@ -1654,11 +1940,19 @@ mod tests {
     fn live_no_more_before_the_save_is_a_file_again() {
         let mut run = Run::with_player(Player::Mpv);
         play_live(&mut run, 0, 20);
-        let poll = poll_length("Radio", 0.99, 100.0);
-        let effects = run.tick(with_live(poll, Some(false)));
-        let status = last_status(&effects);
-        assert_eq!(status.total_duration, Some(100.0));
-        assert_eq!(status.scrobble_duration, 21.0);
+        // what was watched of the broadcast is no known part of the file
+        let mut effects = Vec::new();
+        for second in 0..=180 {
+            let poll = poll_length("Radio", f64::from(second) / 256.0, 256.0);
+            effects = run.tick(with_live(poll, Some(false)));
+            let status = last_status(&effects);
+            assert_eq!(status.total_duration, Some(256.0));
+            assert_eq!(status.scrobble_duration, f64::from(second));
+            assert_eq!(inserts(&effects).len(), usize::from(second == 180));
+        }
+        assert_eq!(inserts(&effects)[0].video_duration, Some(256.0));
+        // but its 20 s stay in the watched time: 20 + 181
+        assert_eq!(updates(&run.engine.shutdown())[0].1, 201.0);
     }
 
     #[test]
@@ -1863,6 +2157,50 @@ mod tests {
         for poll in [PlayerPoll::NothingPlaying, PlayerPoll::Unreachable] {
             assert_eq!(last_status(&run.tick(poll)).position, None);
         }
+    }
+
+    /// The ranges and the position of the bar in seconds of a 64 s file.
+    fn bar(effects: &[Effect]) -> Option<(Vec<(f64, f64)>, f64)> {
+        let parts = last_status(effects).watched_parts?;
+        let ranges = parts.watched.ranges().iter();
+        let ranges = ranges.map(|range| (range.start * 64.0, range.end * 64.0));
+        Some((ranges.collect(), parts.position * 64.0))
+    }
+
+    #[test]
+    fn watched_parts_follow_the_player_also_during_a_pause() {
+        let mut run = Run::new();
+        assert_eq!(bar(&run.play(FILE, 64.0, 0, 0)), Some((vec![], 0.0)));
+        run.play(FILE, 64.0, 1, 10);
+        let after_seek = run.play(FILE, 64.0, 30, 35);
+        let watched = vec![(0.0, 10.0), (30.0, 35.0)];
+        assert_eq!(bar(&after_seek), Some((watched.clone(), 35.0)));
+
+        let paused = run.tick(poll(FILE, None, 20.0 / 64.0, PlaybackState::Paused));
+        assert_eq!(bar(&paused), Some((watched.clone(), 20.0)));
+        // no answer, or one without a length and so without a position
+        for poll in [PlayerPoll::TimedOut, poll_length(FILE, 0.0, UNKNOWN)] {
+            assert_eq!(bar(&run.tick(poll)), Some((watched.clone(), 20.0)));
+        }
+
+        let changed = run.play("next.mkv", 64.0, 2, 2);
+        assert_eq!(bar(&changed), Some((vec![], 2.0)));
+        assert_eq!(bar(&run.tick(PlayerPoll::Unreachable)), None);
+    }
+
+    #[test]
+    fn watched_parts_need_a_length() {
+        let mut run = Run::new();
+        assert_eq!(bar(&run.play_estimated(FILE, 64.0, 0, 0)), None);
+        let estimated = run.play_estimated(FILE, 64.0, 1, 5);
+        assert_eq!(bar(&estimated), Some((vec![(0.0, 5.0)], 5.0)));
+
+        let mut run = Run::with_player(Player::Mpv);
+        assert_eq!(bar(&play_live(&mut run, 0, 10)), None);
+        // also when it is known to be live only later
+        let mut run = Run::with_player(Player::Mpv);
+        assert!(bar(&run.play("Radio", 64.0, 0, 10)).is_some());
+        assert_eq!(bar(&play_live(&mut run, 11, 11)), None);
     }
 
     #[test]

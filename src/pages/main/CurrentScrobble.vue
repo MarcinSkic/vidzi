@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import type { ScrobbleModel } from '@/types/scrobbles'
-import type { ShownOnDiscord } from '@/types/status'
+import type { ShownOnDiscord, WatchedProgress } from '@/types/status'
 import { CircleCheck } from '@lucide/vue'
 import { useElementSize } from '@vueuse/core'
 import { computed, useTemplateRef } from 'vue'
-import { Progress } from '@/components/ui/progress'
 import CoverImage from './CoverImage.vue'
-import { progressPercent, progressText, scrobbleLines } from './scrobbleDisplay'
+import { missingText, progressText, scrobbleLines } from './scrobbleDisplay'
+import WatchedBar from './WatchedBar.vue'
 
 const props = defineProps<{
   scrobble: ScrobbleModel
@@ -14,9 +14,9 @@ const props = defineProps<{
   /** Seconds. */
   watched: number | null
   total: number | null
+  /** The bar; null when there is none. */
+  progress: WatchedProgress | null
   isSaved: boolean
-  /** Which share of the file has to be played, as a fraction (0.7). */
-  requiredShare: number
 }>()
 
 defineSlots<{
@@ -25,12 +25,9 @@ defineSlots<{
 }>()
 
 const lines = computed(() => scrobbleLines(props.scrobble, props.discord))
-const percent = computed(() => progressPercent(props.watched, props.total))
-
-/** Where on the bar the file starts to count, 0–100. */
-const thresholdPercent = computed(() => props.requiredShare * 100)
-// One decimal at most: 0.57 * 100 is 56.99999999999999.
-const thresholdText = computed(() => `Counts as a scrobble at ${Math.round(thresholdPercent.value * 10) / 10}%`)
+const missing = computed(() => props.progress === null
+  ? null
+  : missingText(props.progress))
 
 // The cover is a square as high as the text. CSS alone cannot make its width follow a height that is
 // not fixed, and the picture must never make the card higher.
@@ -60,26 +57,12 @@ const { height: textHeight } = useElementSize(useTemplateRef('text'))
           {{ lines.detail }}
         </p>
       </div>
-      <div v-if="percent !== null" class="relative">
-        <Progress :model-value="percent" class="h-2" />
-        <!-- The line has the colour of the filled part; the gaps beside it separate the two. Both
-             elements are centred on the threshold; `clamp` by half their width keeps them on the bar. -->
-        <div
-          class="absolute -inset-y-1 box-content w-0.5 -translate-x-1/2 border-x-2 border-background bg-primary"
-          :style="{ left: `clamp(3px, ${thresholdPercent}%, 100% - 3px)` }"
-        />
-        <!-- Wider than the line, so it is easy to hover. -->
-        <div
-          class="absolute -inset-y-1 w-4 -translate-x-1/2"
-          :style="{ left: `clamp(8px, ${thresholdPercent}%, 100% - 8px)` }"
-          role="img"
-          :aria-label="thresholdText"
-          :title="thresholdText"
-        />
-      </div>
+      <WatchedBar v-if="progress !== null" :progress="progress" :total="total" />
       <p class="flex items-center gap-1 text-sm tabular-nums text-muted-foreground">
-        {{ progressText(watched, total) }}
+        <span class="shrink-0">{{ progressText(watched, total) }}</span>
         <CircleCheck v-if="isSaved" class="size-4 text-green-600" aria-label="Saved" />
+        <!-- In the same line and cut when it does not fit, so the card keeps its height. -->
+        <span v-if="missing !== null" class="min-w-0 truncate" :title="missing">· {{ missing }}</span>
       </p>
     </div>
   </div>

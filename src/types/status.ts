@@ -22,20 +22,39 @@ export const shownOnDiscordSchema = z.object({
 })
 export type ShownOnDiscord = z.infer<typeof shownOnDiscordSchema>
 
+/** The current file as a bar. All places are fractions of the file, 0–1. */
+const watchedProgressSchema = z.object({
+  /** The watched parts from the start of the file to its end; they do not overlap. */
+  ranges: z.array(z.object({
+    start: z.number(),
+    end: z.number(),
+  })),
+  position: z.number(),
+  /**
+   * Where the file will count if it is played on without seeking. Null when it ends before that (or too
+   * soon after it to be sure), and once it has counted.
+   */
+  scrobbleAt: z.number().nullable(),
+  /** How much of the file has yet to be watched for it to count; 0 once it has counted. */
+  missingSeconds: z.number(),
+})
+export type WatchedProgress = z.infer<typeof watchedProgressSchema>
+
 export const statusSchema = z.object({
   message: z.string(),
   currentScrobble: scrobbleModelSchema.nullable(),
   /** Also during a pause, when Discord itself may show nothing any more. Null when it may not be shown there. */
   discord: shownOnDiscordSchema.nullable(),
-  // Null before the first poll.
+  // How much of the file was watched, each part once; for a live broadcast the counted seconds. Null
+  // before the first poll.
   scrobbleDuration: z.number().nullable(),
   // Also null while the length of the file is unknown, and for a live stream, which has none.
   totalDuration: z.number().nullable(),
+  /** Null whenever `totalDuration` is. */
+  progress: watchedProgressSchema.nullable(),
   currentScrobbleSaved: z.boolean(),
   // Playing ones first, then those paused last.
   otherScrobbles: z.array(otherScrobbleSchema),
   warnings: z.array(z.string()),
-  /** From the settings, as a fraction (0.7). Does not apply to a live stream. */
-  percentageRequiredToScrobble: z.number(),
 })
 export type Status = z.infer<typeof statusSchema>
