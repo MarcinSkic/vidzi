@@ -45,6 +45,32 @@ export const groupedByFileSchema = z.object({
 })
 export type GroupedByFile = z.infer<typeof groupedByFileSchema>
 
+/** A file with its own AniList entry among the chosen scrobbles. */
+export const ownEntrySchema = z.object({
+  path: z.string(),
+  /** Its scrobbles among the chosen ones, and in the whole history. */
+  count: z.number().int().positive(),
+  total: z.number().int().nonnegative(),
+  /** Those of `count` whose path ends exactly with the file name, so `renameInPath` changes it. */
+  renamable: z.number().int().nonnegative(),
+})
+export type OwnEntry = z.infer<typeof ownEntrySchema>
+
+/** What an edit or a deletion would reach. */
+export const targetSummarySchema = z.object({
+  count: z.number().int().nonnegative(),
+  /** The title they all have; `null` when they have none, or not the same one. */
+  title: z.string().nullable(),
+  hasSeveralTitles: z.boolean(),
+  /** As with the title. A missing one counts as different from the others. */
+  location: z.string().nullable(),
+  hasSeveralLocations: z.boolean(),
+  /** At least one of the paths ends with the file name. */
+  canRenameInPath: z.boolean(),
+  ownEntries: z.array(ownEntrySchema),
+})
+export type TargetSummary = z.infer<typeof targetSummarySchema>
+
 export const totalTimeSchema = z.object({
   totalVideoDuration: fractionalSecondsSchema,
   totalScrobbleDuration: fractionalSecondsSchema,

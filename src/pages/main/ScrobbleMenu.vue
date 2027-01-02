@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import type { ScrobbleModel } from '@/types/scrobbles'
 import { toast } from 'vue-sonner'
-import { ContextMenuItem } from '@/components/ui/context-menu'
+import { ContextMenuItem, ContextMenuSeparator } from '@/components/ui/context-menu'
 import { errorMessage } from '@/lib/errors'
 import { logError } from '@/services/tauri'
 import { useDiscordStore } from '@/stores/discord'
+import EditMenuItems from './EditMenuItems.vue'
 import { useScrobbleAnilist } from './useScrobbleAnilist'
 
 // The items only; `DataTable` shows the menu around them.
@@ -14,6 +15,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   editAnilist: [path: string]
+  edit: []
+  delete: []
 }>()
 
 const discord = useDiscordStore()
@@ -38,6 +41,8 @@ async function removeAnilist(path: string): Promise<void> {
 </script>
 
 <template>
+  <EditMenuItems @edit="emit('edit')" @delete="emit('delete')" />
+  <ContextMenuSeparator />
   <!-- Grey instead of half transparent when disabled: the reason has to be readable. -->
   <ContextMenuItem
     :disabled="obstacle !== null"

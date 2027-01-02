@@ -13,6 +13,7 @@ use tauri::{AppHandle, State};
 
 use crate::anilist::{self, AnilistEntry};
 use crate::db::discord::{DiscordConfig, FolderForm};
+use crate::db::editing::{self, ScrobbleChanges, ScrobbleTarget, TargetSummary};
 use crate::db::filters::{self, Filters};
 use crate::db::paging::{PageRequest, PageResult};
 use crate::db::scrobbles::{
@@ -192,6 +193,47 @@ pub async fn get_scrobbles_by_period(
 #[tauri::command]
 pub async fn check_file_name_regex(pattern: String) -> Option<String> {
     filters::file_name_regex_error(&pattern)
+}
+
+/// How many scrobbles an edit or a deletion would reach, and whether they share a title.
+#[tauri::command]
+pub async fn get_target_summary(
+    app: AppHandle,
+    target: ScrobbleTarget,
+) -> Result<TargetSummary, AppError> {
+    with_db(&app, move |conn| editing::summary(conn, &target)).await
+}
+
+/// Changes the file name, the title or the path of saved scrobbles and returns how many. The AniList
+/// entries of the files can follow the paths; that arrives as `discord-changed`.
+#[tauri::command]
+pub async fn update_scrobbles(
+    app: AppHandle,
+    target: ScrobbleTarget,
+    changes: ScrobbleChanges,
+) -> Result<usize, AppError> {
+    let count =
+        state::edit_scrobbles(&app, move |conn| editing::update(conn, &target, &changes)).await?;
+    log::info!("Edited {count} scrobbles");
+    db::notify_scrobbles_changed(&app);
+    Ok(count)
+}
+
+/// Deletes saved scrobbles for good and returns how many. With `delete_anilist`, files without any
+/// scrobble left also lose their AniList entry.
+#[tauri::command]
+pub async fn delete_scrobbles(
+    app: AppHandle,
+    target: ScrobbleTarget,
+    delete_anilist: bool,
+) -> Result<usize, AppError> {
+    let count = state::edit_scrobbles(&app, move |conn| {
+        editing::delete(conn, &target, delete_anilist)
+    })
+    .await?;
+    log::info!("Deleted {count} scrobbles");
+    db::notify_scrobbles_changed(&app);
+    Ok(count)
 }
 
 /// Imports the CSV file at `path` (picked in the window with the dialog plugin) and returns the

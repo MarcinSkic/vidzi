@@ -13,6 +13,41 @@ export const filtersSchema = z.object({
 })
 export type Filters = z.infer<typeof filtersSchema>
 
+/** Which saved scrobbles to change or delete. */
+export const scrobbleTargetSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('one'),
+    id: z.string(),
+  }),
+  /** All with this file name and title, whatever the filters. */
+  z.object({
+    kind: z.literal('matching'),
+    fileName: z.string(),
+    title: z.string().nullable(),
+  }),
+  /** A row of Files: only the scrobbles that match the filters. */
+  z.object({
+    kind: z.literal('file'),
+    fileName: z.string(),
+    filters: filtersSchema,
+  }),
+])
+export type ScrobbleTarget = z.infer<typeof scrobbleTargetSchema>
+
+/** `null` = leave as it is. */
+export const scrobbleChangesSchema = z.object({
+  fileName: z.string().nullable(),
+  /** An empty one removes the title. */
+  title: z.string().nullable(),
+  /** A path or an address for all of them; an empty one removes it. */
+  location: z.string().nullable(),
+  /** Without a new `location`: also put the new name at the end of each path. */
+  renameInPath: z.boolean(),
+  /** The AniList entries of the files follow their paths. */
+  updateAnilist: z.boolean(),
+})
+export type ScrobbleChanges = z.infer<typeof scrobbleChangesSchema>
+
 export const pageRequestSchema = z.object({
   pageIndex: z.number().int().nonnegative(),
   /** The backend clamps it to 1…1000. */

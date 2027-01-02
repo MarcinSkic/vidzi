@@ -48,7 +48,7 @@ vidzi/
 │       ├── processes.rs             ← how many players run (tasklist)
 │       ├── vlc/                     ← client.rs (HTTP, one window), pipe.rs (named pipe, windows with our script), models.rs (status.json, playlist.json), location.rs (when to ask for the file's address)
 │       ├── mpv/                     ← client.rs (named pipe), models.rs (properties, yt-dlp data), item.rs (memory of the current item)
-│       ├── db/                      ← schema + migrations, queries, filters, paging, CSV import, Discord folders and files, AniList entries
+│       ├── db/                      ← schema + migrations, queries, filters, paging, editing and deleting, CSV import, Discord folders and files, AniList entries
 │       ├── discord/                 ← presence.rs (pure: what may be shown on Discord), name_parts.rs (pure: episode number and named groups from the file name), template.rs (pure: the lines from the user's templates), preview.rs (what a form would show for a folder, for the window), progress.rs (pure: times for the progress bar, when to send them), state.rs (the user's choices, what plays), client.rs (own thread, connection to Discord)
 │       ├── anilist.rs               ← AniList: entry number from a link, one question about its title and cover
 │       ├── media_source.rs          ← address → location + source (file/stream/disc); Player

@@ -253,7 +253,15 @@ async fn save_waiting(
         }
     }
     for (write, error) in &outcome.dropped {
-        log::error!("Cannot save, giving up: {error}; {}", write.describe());
+        // Expected when the user deletes the scrobble that is playing: the engine does not know and
+        // keeps sending its watched time.
+        if matches!(error, AppError::ScrobbleNotFound(_)) {
+            log::info!(
+                "Watched time not saved, perhaps the scrobble was deleted in the window: {error}"
+            );
+        } else {
+            log::error!("Cannot save, giving up: {error}; {}", write.describe());
+        }
     }
     if !outcome.saved.is_empty() {
         db::notify_scrobbles_changed(app);

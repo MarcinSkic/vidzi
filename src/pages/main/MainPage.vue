@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import type { PaginationState, SortingState } from '@tanstack/vue-table'
+import type { SelectedRow } from './scrobbleSelection'
 import type { DayRange } from '@/lib/periods'
+import type { GroupedByFile } from '@/types/scrobbles'
 import { FolderOpen, ScrollText } from '@lucide/vue'
 import { computed, onMounted, ref, useTemplateRef } from 'vue'
 import { toast } from 'vue-sonner'
@@ -19,7 +21,10 @@ import { filesColumns, historyColumns } from './columns'
 import CsvImportButton from './CsvImportButton.vue'
 import DataTable from './DataTable.vue'
 import { daySummary } from './daySummary'
+import DeleteScrobblesDialog from './DeleteScrobblesDialog.vue'
 import DiscordTab from './DiscordTab.vue'
+import EditMenuItems from './EditMenuItems.vue'
+import EditScrobblesDialog from './EditScrobblesDialog.vue'
 import FileAnilistDialog from './FileAnilistDialog.vue'
 import FiltersForm from './FiltersForm.vue'
 import MeasureSwitch from './MeasureSwitch.vue'
@@ -40,6 +45,8 @@ const filtersForm = useTemplateRef('filtersForm')
 const mainTabs = useTemplateRef('mainTabs')
 const fileAnilistDialog = useTemplateRef('fileAnilistDialog')
 const addFolderDialog = useTemplateRef('addFolderDialog')
+const editDialog = useTemplateRef('editDialog')
+const deleteDialog = useTemplateRef('deleteDialog')
 
 const filesColumnsWithBars = computed(() => filesColumns(stats.measure, stats.files.items))
 // Sorted by anything else, the days would be mixed.
@@ -84,6 +91,21 @@ function editAnilist(path: string, opener: HTMLElement | null = null): void {
 function addFolder(folders: string[], opener: HTMLElement): void {
   dialogOpener = opener
   addFolderDialog.value?.open(folders)
+}
+
+function editRow(row: SelectedRow): void {
+  dialogOpener = null
+  void editDialog.value?.open(row)
+}
+
+function deleteRow(row: SelectedRow): void {
+  dialogOpener = null
+  void deleteDialog.value?.open(row)
+}
+
+/** With the filters that its number of plays was counted with. */
+function fileRow(file: GroupedByFile): SelectedRow {
+  return { kind: 'file', fileName: file.fileName, filters: stats.filters }
 }
 
 /**
@@ -200,7 +222,12 @@ function onFilesSorting(next: SortingState): void {
                   @update:sorting="onHistorySorting"
                 >
                   <template #rowMenu="{ row }">
-                    <ScrobbleMenu :scrobble="row" @edit-anilist="editAnilist" />
+                    <ScrobbleMenu
+                      :scrobble="row"
+                      @edit-anilist="editAnilist"
+                      @edit="editRow({ kind: 'scrobble', scrobble: row })"
+                      @delete="deleteRow({ kind: 'scrobble', scrobble: row })"
+                    />
                   </template>
                 </DataTable>
               </TabsContent>
@@ -213,9 +240,14 @@ function onFilesSorting(next: SortingState): void {
                   :sorting="stats.filesSorting"
                   :is-loading="stats.isLoading"
                   rows-label="files"
+                  :row-key="row => row.fileName"
                   @update:pagination="onFilesPagination"
                   @update:sorting="onFilesSorting"
-                />
+                >
+                  <template #rowMenu="{ row }">
+                    <EditMenuItems @edit="editRow(fileRow(row))" @delete="deleteRow(fileRow(row))" />
+                  </template>
+                </DataTable>
               </TabsContent>
             </Tabs>
           </div>
@@ -228,5 +260,7 @@ function onFilesSorting(next: SortingState): void {
 
     <FileAnilistDialog ref="fileAnilistDialog" @return-focus="returnFocus" />
     <AddFolderDialog ref="addFolderDialog" @return-focus="returnFocus" />
+    <EditScrobblesDialog ref="editDialog" @return-focus="returnFocus" />
+    <DeleteScrobblesDialog ref="deleteDialog" @return-focus="returnFocus" />
   </main>
 </template>
