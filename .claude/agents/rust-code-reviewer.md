@@ -75,8 +75,10 @@ compiler would have caught; report their real output in its own section.
   it or writes before it. `dbPath` in `settings.json` is the only, deliberate override of the DB location.
 - **Settings (D8):** keys or defaults changed without the plan saying so; an invalid file
   (syntax, type, enum value, range) silently falling back to defaults instead of refusing to start;
-  the settings file rewritten when it already exists; settings written from the frontend other than
-  through a Rust command.
+  an existing file rewritten other than by `settings::save` after a change made in the window (one
+  key at a time; the other keys, unknown ones too, must stay), or an invalid file rewritten at all;
+  changed settings applied other than through `settings::save_change`; `vlcPassword` in a log, an
+  error or `Debug` output; settings written from the frontend other than through a Rust command.
 - **Scrobbling semantics:** `scrobbler/engine.rs` must stay pure — no I/O, no system clock, no
   Tauri types; a change in when a scrobble is saved or how `scrobble_duration` is computed that the
   plan does not call for.
