@@ -1,7 +1,7 @@
 import type { CalendarDate } from '@internationalized/date'
 import type { PaginationState, SortingState } from '@tanstack/vue-table'
 import type { Measure } from '@/lib/measure'
-import type { Filters, PageRequest, Period } from '@/types/query'
+import type { Filters, PageRequest, Period, ScrobbleChanges, ScrobbleTarget } from '@/types/query'
 import type { FilesPage, ScrobblesByPeriod, ScrobblesPage, TotalTime } from '@/types/scrobbles'
 import { getLocalTimeZone, today } from '@internationalized/date'
 import { defineStore } from 'pinia'
@@ -14,7 +14,7 @@ import { MEASURE_COLUMN, measureSchema } from '@/lib/measure'
 import { chartRange, periodLevel } from '@/lib/periods'
 import { readStored, writeStored } from '@/lib/storage'
 import { toSortArg } from '@/lib/tableSort'
-import { checkFileNameRegex, getScrobbles, getScrobblesByFile, getScrobblesByPeriod, getTotalTime, logError } from '@/services/tauri'
+import { checkFileNameRegex, deleteScrobbles as deleteSaved, getScrobbles, getScrobblesByFile, getScrobblesByPeriod, getTotalTime, logError, updateScrobbles } from '@/services/tauri'
 import { filesSortColumnSchema, historySortColumnSchema } from '@/types/query'
 
 export const PAGE_SIZE = 100
@@ -32,6 +32,19 @@ function firstPage(): PaginationState {
 
 function toPageRequest(pagination: PaginationState): PageRequest {
   return { pageIndex: pagination.pageIndex, pageSize: pagination.pageSize }
+}
+
+/**
+ * The last page when the loaded one is past the end, e.g. after its only row was deleted; `null`
+ * when the page is fine.
+ */
+function lastPageIfPastEnd(pagination: PaginationState, page: { items: unknown[], total: number }): PaginationState | null {
+  if (page.items.length > 0 || page.total === 0 || pagination.pageIndex === 0)
+    return null
+  return {
+    ...pagination,
+    pageIndex: Math.ceil(page.total / pagination.pageSize) - 1,
+  }
 }
 
 /** Everything that decides which rows are shown. */
@@ -165,6 +178,15 @@ export const useStatsStore = defineStore('stats', () => {
         }
       }
       loadError.value = null
+
+      const historyPagination = historyPage && lastPageIfPastEnd(next.historyPagination, historyPage)
+      const filesPagination = filesPage && lastPageIfPastEnd(next.filesPagination, filesPage)
+      if (historyPagination || filesPagination) {
+        await load({
+          ...(historyPagination && { historyPagination }),
+          ...(filesPagination && { filesPagination }),
+        }, ['history', 'files'], isUserAction)
+      }
     }
     catch (error) {
       if (request !== latestRequest)
@@ -179,6 +201,23 @@ export const useStatsStore = defineStore('stats', () => {
 
   async function refresh(): Promise<void> {
     await load({}, ALL_PARTS, true)
+  }
+
+  // Both reload at once: the live refresh can come a few seconds later. They reject only when the
+  // change itself failed; a failed reload is reported like any other.
+
+  /** Resolves with the number of changed scrobbles. */
+  async function editScrobbles(target: ScrobbleTarget, changes: ScrobbleChanges): Promise<number> {
+    const count = await updateScrobbles(target, changes)
+    await refresh()
+    return count
+  }
+
+  /** Resolves with the number of deleted scrobbles. */
+  async function deleteScrobbles(target: ScrobbleTarget, deleteAnilist: boolean): Promise<number> {
+    const count = await deleteSaved(target, deleteAnilist)
+    await refresh()
+    return count
   }
 
   /** An invalid regex only sets `fileNameRegexError`; the query and the data stay as they are. */
@@ -301,6 +340,8 @@ export const useStatsStore = defineStore('stats', () => {
     fileNameRegexError,
     start,
     refresh,
+    editScrobbles,
+    deleteScrobbles,
     applyFilters,
     setHistoryPagination,
     setHistorySorting,

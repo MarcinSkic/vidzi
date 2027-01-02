@@ -243,6 +243,17 @@ pub fn is_same_path(a: &str, b: &str) -> bool {
     }
 }
 
+/// The same text for all spellings of one path (see [`is_same_path`]), for looking it up among many.
+/// Not for showing or saving.
+pub fn path_key(path: &str) -> Option<String> {
+    Some(join_parts(&path_parts(path)?).to_lowercase())
+}
+
+/// Whether a file on Windows can have this name.
+pub fn is_file_name(name: &str) -> bool {
+    !name.contains(['\\', '/']) && is_plain_name(name)
+}
+
 /// `path` must not be shorter than `start`: `zip` stops at the end of the shorter list.
 fn starts_with(path: &[String], start: &[String]) -> bool {
     start

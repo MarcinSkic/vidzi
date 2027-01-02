@@ -3,11 +3,13 @@ import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { toast } from 'vue-sonner'
 import { endOfLocalDayUtc, startOfLocalDayUtc } from '@/lib/filters'
-import { checkFileNameRegex, getScrobbles, getScrobblesByFile, getScrobblesByPeriod, getTotalTime } from '@/services/tauri'
+import { checkFileNameRegex, deleteScrobbles, getScrobbles, getScrobblesByFile, getScrobblesByPeriod, getTotalTime } from '@/services/tauri'
 import { useStatsStore } from '../stats'
 
 vi.mock('@/services/tauri', () => ({
   checkFileNameRegex: vi.fn(),
+  deleteScrobbles: vi.fn(),
+  updateScrobbles: vi.fn(),
   getScrobbles: vi.fn(),
   getScrobblesByFile: vi.fn(),
   getScrobblesByPeriod: vi.fn(),
@@ -457,5 +459,26 @@ describe('stats store', () => {
     expect(stats.filesSorting).toEqual([
       { id: 'totalScrobbleDuration', desc: false },
     ])
+  })
+
+  it('goes to the last page when a deletion empties the one shown', async () => {
+    const stats = useStatsStore()
+    await stats.setHistoryPagination({ pageIndex: 2, pageSize: 100 })
+    vi.mocked(deleteScrobbles).mockResolvedValue(1)
+    vi.mocked(getScrobbles)
+      .mockResolvedValueOnce({ items: [], total: 200, days: [] })
+      .mockResolvedValueOnce(historyPage('last.mkv', 200))
+
+    expect(await stats.deleteScrobbles({ kind: 'one', id: scrobble.id }, true)).toBe(1)
+    expect(stats.historyPagination.pageIndex).toBe(1)
+    expect(stats.history.items[0]?.fileName).toBe('last.mkv')
+    expect(stats.isLoading).toBe(false)
+  })
+
+  it('loads nothing when the deletion failed', async () => {
+    const stats = useStatsStore()
+    vi.mocked(deleteScrobbles).mockRejectedValue('database error: locked')
+    await expect(stats.deleteScrobbles({ kind: 'one', id: scrobble.id }, true)).rejects.toBe('database error: locked')
+    expect(getScrobbles).not.toHaveBeenCalled()
   })
 })

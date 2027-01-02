@@ -4,8 +4,8 @@
 
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import type { AnilistEntry, DiscordConfig, FolderForm, FolderPreview } from '@/types/discord'
-import type { FilesSort, Filters, HistorySort, PageRequest, Period } from '@/types/query'
-import type { FilesPage, ScrobblesByPeriod, ScrobblesPage, TotalTime } from '@/types/scrobbles'
+import type { FilesSort, Filters, HistorySort, PageRequest, Period, ScrobbleChanges, ScrobbleTarget } from '@/types/query'
+import type { FilesPage, ScrobblesByPeriod, ScrobblesPage, TargetSummary, TotalTime } from '@/types/scrobbles'
 import type { Status } from '@/types/status'
 import type { UpdateStatus } from '@/types/update'
 import { getName } from '@tauri-apps/api/app'
@@ -16,7 +16,7 @@ import { open } from '@tauri-apps/plugin-dialog'
 import { error as logErrorToFile } from '@tauri-apps/plugin-log'
 import { z } from 'zod'
 import { anilistEntrySchema, discordConfigSchema, folderPreviewSchema } from '@/types/discord'
-import { filesPageSchema, scrobblesByPeriodSchema, scrobblesPageSchema, totalTimeSchema } from '@/types/scrobbles'
+import { filesPageSchema, scrobblesByPeriodSchema, scrobblesPageSchema, targetSummarySchema, totalTimeSchema } from '@/types/scrobbles'
 import { statusSchema } from '@/types/status'
 import { updateStatusSchema } from '@/types/update'
 
@@ -122,6 +122,24 @@ export async function checkFileNameRegex(pattern: string): Promise<string | null
   return z.string().nullable().parse(await invoke<unknown>('check_file_name_regex', { pattern }))
 }
 
+/** How many scrobbles `updateScrobbles` or `deleteScrobbles` would reach. */
+export async function getTargetSummary(target: ScrobbleTarget): Promise<TargetSummary> {
+  return targetSummarySchema.parse(await invoke<unknown>('get_target_summary', { target }))
+}
+
+/** Resolves with the number of changed scrobbles; rejects when there are none. */
+export async function updateScrobbles(target: ScrobbleTarget, changes: ScrobbleChanges): Promise<number> {
+  return z.number().int().positive().parse(await invoke<unknown>('update_scrobbles', { target, changes }))
+}
+
+/**
+ * Resolves with the number of deleted scrobbles; rejects when there are none. With `deleteAnilist`,
+ * files without any scrobble left also lose their AniList entry.
+ */
+export async function deleteScrobbles(target: ScrobbleTarget, deleteAnilist: boolean): Promise<number> {
+  return z.number().int().positive().parse(await invoke<unknown>('delete_scrobbles', { target, deleteAnilist }))
+}
+
 /** Imports a CSV file; resolves with the number of scrobbles added (all or nothing). */
 export async function importCsv(path: string): Promise<number> {
   return z.number().int().nonnegative().parse(await invoke<unknown>('import_csv', { path }))
@@ -151,6 +169,16 @@ export async function pickCsvFile(folder: string | null): Promise<string | null>
         extensions: ['csv'],
       },
     ],
+  })
+}
+
+/** The native dialog for choosing the file of a scrobble; `null` when the user cancels. */
+export async function pickFile(currentPath: string | null): Promise<string | null> {
+  return open({
+    title: 'Choose the file',
+    multiple: false,
+    directory: false,
+    defaultPath: currentPath ?? undefined,
   })
 }
 

@@ -4,6 +4,7 @@
 
 pub mod csv_import;
 pub mod discord;
+pub mod editing;
 pub mod filters;
 pub mod paging;
 pub mod scrobbles;

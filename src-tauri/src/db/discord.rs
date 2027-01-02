@@ -246,11 +246,24 @@ pub fn set_file_anilist(
         Some(file) => file.path,
         None => new,
     };
+    insert_file(conn, &saved_path, entry.id)
+}
+
+/// Gives the file an entry that is already in `anilist_entries`. The path as `normalise_file` writes
+/// it. Also outside the folders on the list: then the entry waits for its folder, as after a folder
+/// has been removed.
+pub fn insert_file(conn: &Connection, path: &str, anilist_id: i64) -> Result<(), AppError> {
     conn.execute(
         "INSERT INTO discord_files (path, anilist_id) VALUES (?1, ?2)
          ON CONFLICT (path) DO UPDATE SET anilist_id = excluded.anilist_id",
-        params![saved_path, entry.id],
+        params![path, anilist_id],
     )?;
+    Ok(())
+}
+
+/// Exactly the path in the table, unlike [`remove_file`].
+pub fn delete_file(conn: &Connection, path: &str) -> Result<(), AppError> {
+    conn.execute("DELETE FROM discord_files WHERE path = ?1", [path])?;
     Ok(())
 }
 
@@ -284,7 +297,7 @@ pub fn remove_folder(conn: &Connection, path: &str) -> Result<(), AppError> {
 /// error, and the AniList entry stays.
 pub fn remove_file(conn: &Connection, path: &str) -> Result<(), AppError> {
     if let Some(file) = find_file(conn, path)? {
-        conn.execute("DELETE FROM discord_files WHERE path = ?1", [file.path])?;
+        delete_file(conn, &file.path)?;
     }
     Ok(())
 }

@@ -21,6 +21,7 @@ use super::progress::{Shown, Times};
 use super::template::Renderer;
 use crate::anilist::AnilistEntry;
 use crate::db::discord::{self, DiscordConfig, FolderForm};
+use crate::db::editing::EditOutcome;
 use crate::db::scrobbles::Scrobble;
 use crate::db::with_db;
 use crate::error::AppError;
@@ -192,14 +193,16 @@ impl DiscordState {
     ///
     /// Only those two lists are taken over: after a failed save of "off" the database still says "on",
     /// and that must not come back this way.
-    fn save_lists(
+    ///
+    /// `T` is whatever `change` returns; most changes return nothing, `()`.
+    fn save_lists<T>(
         &self,
         conn: &mut Connection,
-        change: impl FnOnce(&Connection) -> Result<(), AppError>,
-    ) -> Result<(), AppError> {
+        change: impl FnOnce(&Connection) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
         // Dropping `tx` at any `?` takes everything back.
         let tx = conn.transaction()?;
-        change(&tx)?;
+        let result = change(&tx)?;
         // Read before the commit, so that no error can come between the two.
         // Both, because an entry changed in one list may also be in the other.
         let folders = discord::load_folders(&tx)?;
@@ -209,7 +212,7 @@ impl DiscordState {
         inner.config.folders = folders;
         inner.config.files = files;
         inner.refresh();
-        Ok(())
+        Ok(result)
     }
 
     /// Tells the window and the tray. One at a time and with the state read inside, so that the
@@ -320,6 +323,21 @@ pub async fn set_file_anilist(
 
 pub async fn remove_file(app: &AppHandle, path: String) -> Result<(), AppError> {
     change_lists(app, move |conn| discord::remove_file(conn, &path)).await
+}
+
+/// An edit or a deletion of scrobbles, which can also change the entries of files: both or neither.
+/// The window hears about the entries only when there is something new.
+pub async fn edit_scrobbles(
+    app: &AppHandle,
+    change: impl FnOnce(&Connection) -> Result<EditOutcome, AppError> + Send + 'static,
+) -> Result<usize, AppError> {
+    let state = app.state::<DiscordState>().inner().clone();
+    let for_db = state.clone();
+    let outcome = with_db(app, move |conn| for_db.save_lists(conn, change)).await?;
+    if outcome.has_changed_entries {
+        state.announce(app);
+    }
+    Ok(outcome.count)
 }
 
 async fn change_lists(

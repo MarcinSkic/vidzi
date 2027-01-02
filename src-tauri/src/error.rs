@@ -47,6 +47,20 @@ pub enum AppError {
     #[error("no scrobble with id {0} in the database")]
     ScrobbleNotFound(String),
 
+    /// Nothing left to edit or delete: the window showed rows that have changed since.
+    #[error("these scrobbles are no longer in the database")]
+    ScrobblesGone,
+
+    #[error("the file name cannot be empty")]
+    EmptyFileName,
+
+    #[error("a file on Windows cannot have this name")]
+    InvalidFileName,
+
+    /// Without the path, so that it cannot get into the log.
+    #[error("this is not a full path (such as F:\\Anime\\a.mkv) or an address (such as https://…)")]
+    InvalidLocation,
+
     /// The database of VLC Tracker (the old version, EF Core) or a dev database from F1. The app
     /// does not read those (D6).
     #[error(

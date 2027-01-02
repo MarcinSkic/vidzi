@@ -20,7 +20,8 @@ pub enum SourceKind {
 }
 
 impl SourceKind {
-    fn as_str(self) -> &'static str {
+    /// As it is written in the database.
+    pub fn as_str(self) -> &'static str {
         match self {
             SourceKind::File => "file",
             SourceKind::Stream => "stream",
