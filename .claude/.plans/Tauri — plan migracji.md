@@ -526,7 +526,7 @@ z etapu 2 B5 (scratchpad, nie repo) zbiera też dane do tej fazy. Do sprawdzenia
 | Q2 | **`length` z VLC**, gdy > 0: `total_duration = length`, `video_duration = length`. Estymacja medianą zostaje wyłącznie jako zapas, gdy `length` ≤ 0 (strumienie) |
 | Q3 | przy znanym `length` **bez wymogu 7 próbek** — zapis, gdy `current / length > pct`; wymóg 7 próbek tylko na ścieżce estymacji |
 | Q4 | **zostaje** z komentarzem (cofnięcie w pauzie poprawnie odejmie po wznowieniu; fałszywa próbka przy przewinięciu do przodu bez znaczenia przy `length`) |
-| Q5 | uproszczony zapis odejmowania przy cofnięciu przed zapisem — **ten sam wynik** (test bez zmian) |
+| Q5 | uproszczony zapis odejmowania przy cofnięciu przed zapisem — **ten sam wynik** (test bez zmian). **Zastąpione w #53 (2027-01):** cofnięcie niczego nie odejmuje, o zapisie decydują obejrzane fragmenty pliku (`scrobbler/watched.rs`) |
 | Q6 | po zapisie cofnięcie zaczyna nowy scrobble **tylko, gdy z nowej pozycji da się jeszcze osiągnąć próg**: `1 − position ≥ percentageRequiredToScrobble` (przy 0,7 → cofnięcie do pierwszych 30%). Mniejsze cofnięcie = ten sam scrobble, czas dalej liczony (flush i tak `min(current, total)`). Pętla (powrót do ~0) = nowy scrobble jak dotąd |
 | Q7 | `in_repeat` = wartość `repeat` **w chwili zapisu** (insert); tylko `repeat`, nie `loop` (pętla playlisty) |
 | Q8 | `stopped` **jak `paused`** (nie liczy) |

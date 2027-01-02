@@ -7,7 +7,7 @@ import { useStatusStore } from '@/stores/status'
 import AddFolderButton from './AddFolderButton.vue'
 import CurrentScrobble from './CurrentScrobble.vue'
 import ScrobbleAnilistButton from './ScrobbleAnilistButton.vue'
-import { progressPercent, progressText } from './scrobbleDisplay'
+import { progressText } from './scrobbleDisplay'
 import { isMessageShown, isNothingScrobbledShown } from './statusMessages'
 
 const emit = defineEmits<{
@@ -24,7 +24,7 @@ const status = computed(() => statusStore.status)
 const message = computed(() => status.value?.message
   ?? (statusStore.isLoading ? 'Loading status…' : 'Status unavailable'))
 const isBarShown = computed(() => status.value !== null && status.value.currentScrobble !== null
-  && progressPercent(status.value.scrobbleDuration, status.value.totalDuration) !== null)
+  && status.value.progress !== null)
 const isTitleShown = computed(() => isMessageShown(message.value, isBarShown.value))
 
 const otherScrobbles = computed(() => status.value?.otherScrobbles ?? [])
@@ -50,8 +50,8 @@ const otherScrobbles = computed(() => status.value?.otherScrobbles ?? [])
         :discord="status.discord"
         :watched="status.scrobbleDuration"
         :total="status.totalDuration"
+        :progress="status.progress"
         :is-saved="status.currentScrobbleSaved"
-        :required-share="status.percentageRequiredToScrobble"
       >
         <template #titleEnd>
           <AddFolderButton

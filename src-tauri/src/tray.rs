@@ -286,10 +286,10 @@ mod tests {
             discord: None,
             scrobble_duration: Some(72.0),
             total_duration: Some(90.0),
+            progress: None,
             current_scrobble_saved: saved,
             other_scrobbles: Vec::new(),
             warnings: Vec::new(),
-            percentage_required_to_scrobble: 0.7,
         }
     }
 
@@ -306,7 +306,7 @@ mod tests {
 
     #[test]
     fn without_a_scrobble_only_the_name_and_the_message() {
-        let mut status = Status::initial(vec!["a warning".into()], 0.7);
+        let mut status = Status::initial(vec!["a warning".into()]);
         assert_eq!(
             tooltip_text("Vidzi", &status),
             "Vidzi\nScrobbler is initializing"

@@ -386,6 +386,7 @@ mod tests {
             current_scrobble: Some(scrobble),
             scrobble_duration: 12.0,
             total_duration: None,
+            watched_parts: None,
             current_scrobble_saved: false,
             position: None,
         }
