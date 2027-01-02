@@ -1,5 +1,47 @@
 <div align="right">
 
+## v1.7.0 (2027-01-02)
+
+</div>
+
+## Editing and deleting scrobbles
+
+- Right-click a row in History or Files and choose "Edit…" or "Delete…". You can change the file name, the title and the path
+- In History it concerns one scrobble, or also all others with the same name and title. In Files it concerns all plays counted in the row
+- The name and the end of the path change together, unless you open the chain between them. Files on the disk are never changed
+- Deleting always asks first, says how many scrobbles will disappear, and cannot be undone
+
+## Folders and pictures
+
+- The new "Folders" tab shows statistics per folder, by the full path or only by the name
+- History, Files and Folders show pictures: the AniList cover or the thumbnail Windows makes of the file. Point at one to see it larger
+- Click a name in Files to see only the plays of that file in History
+- The regex filter also searches in paths
+- "Add folder to Discord list…" is in the right-click menu in History
+
+## Settings in the window
+
+- The new "Settings" tab has everything from `settings.json`. Changes work at once, only a new database path needs a restart
+- VLC and mpv can each be switched off
+- Choose which picture goes first in the lists, the cover or the thumbnail, for all folders or for a single one
+
+## Progress of the current file
+
+- Seeking back no longer takes away progress. What counts is how much of the file you have watched, in any order, each part once
+- The bar is now a timeline of the file: it shows the watched parts, the current position and the place where the scrobble will count. When too little of the file is left for that, the window says how much is missing
+
+## Fixes
+
+- The activity no longer gets stuck on Discord when Discord stops answering. Before, only restarting Vidzi helped
+
+## Before you update
+
+- **After the update, version 1.6.0 and older cannot open the database**, so copy `tracker.db` first if you may want to go back
+
+**Full Changelog**: https://github.com/MarcinSkic/vidzi/compare/v1.6.0...v1.7.0
+
+<div align="right">
+
 ## v1.6.0 (2027-01-01)
 
 </div>
