@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use chrono::{DateTime, Local, Utc};
 use rusqlite::types::{Type, Value};
-use rusqlite::{Connection, Row, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -134,6 +134,54 @@ pub struct GroupedByFile {
     pub total_scrobble_duration: f64,
     pub repeat_count: i64,
     pub count: i64,
+    /// The scrobble whose picture stands for the group, see [`NEWEST_FILE`]. `None` when none of
+    /// them has the path of a file.
+    pub thumbnail_scrobble_id: Option<String>,
+}
+
+/// Which files count as being in the same folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FolderGrouping {
+    /// The whole path of the folder.
+    FullPath,
+    /// Only its name, so the folders `Season 1` from different places are one group.
+    Name,
+}
+
+impl FolderGrouping {
+    /// The SQL function (see `db::register_functions`) that gives the folder of a file.
+    fn sql(self) -> &'static str {
+        match self {
+            FolderGrouping::FullPath => "folder_path",
+            FolderGrouping::Name => "folder_name",
+        }
+    }
+}
+
+/// Statistics of the files directly in one folder, without its subfolders.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupedByFolder {
+    /// The path or the name of the folder, depending on [`FolderGrouping`].
+    pub folder: String,
+    /// The number of different files, by their paths.
+    pub file_count: i64,
+    pub count: i64,
+    pub total_scrobble_duration: f64,
+    /// As in [`GroupedByFile`].
+    pub thumbnail_scrobble_id: Option<String>,
+}
+
+/// One page of the statistics per folder.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoldersPage {
+    pub items: Vec<GroupedByFolder>,
+    /// The number of all matching folders.
+    pub total: i64,
+    /// Matching scrobbles that are in no folder: streams, discs, and those without a path.
+    pub without_folder: i64,
 }
 
 /// Totals over all matching scrobbles.
@@ -321,19 +369,54 @@ pub const DEFAULT_FILES_SORT: FilesSort = Sort {
     direction: SortDirection::Desc,
 };
 
+/// Sortable columns of the folders table; serde names = the [`GroupedByFolder`] field names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FoldersColumn {
+    Folder,
+    FileCount,
+    Count,
+    TotalScrobbleDuration,
+}
+
+impl FoldersColumn {
+    /// The aliases given to the columns in [`select_folders`].
+    fn sql(self) -> &'static str {
+        match self {
+            FoldersColumn::Folder => "folder_key",
+            FoldersColumn::FileCount => "file_count",
+            FoldersColumn::Count => "play_count",
+            FoldersColumn::TotalScrobbleDuration => "total_scrobble_duration",
+        }
+    }
+}
+
+pub type FoldersSort = Sort<FoldersColumn>;
+
+/// Most played first.
+pub const DEFAULT_FOLDERS_SORT: FoldersSort = Sort {
+    column: FoldersColumn::Count,
+    direction: SortDirection::Desc,
+};
+
 /// Column list read by [`read_scrobble`].
 const SCROBBLE_SELECT: &str = "SELECT id, file_name, title, in_repeat, video_duration, scrobble_duration, played_at, created_at,
             source, location, live, player, anilist_id, anilist_title
      FROM scrobbles";
 
-/// AVG skips NULLs, so `CASE … END` without ELSE leaves zero durations out of the average.
+/// In a group: the time and the id of the newest scrobble with the path of a file, those without a
+/// date last. The times have a fixed width, so the order of the text is the order of time, and an
+/// empty one comes first. One text, because MAX can choose only by one value. Read with [`id_of_newest`].
+const NEWEST_FILE: &str = "MAX(CASE WHEN source = 'file' AND location IS NOT NULL
+                     THEN COALESCE(played_at, '') || ' ' || id END)";
+
+/// The columns of [`select_grouped`]. AVG skips NULLs, so `CASE … END` without ELSE leaves zero durations out of the average.
 /// The aliases are what [`FilesColumn::sql`] sorts by.
-const GROUPED_SELECT: &str = "SELECT file_name,
+const GROUPED_SELECT: &str = "file_name,
             AVG(CASE WHEN video_duration <> 0 THEN video_duration END) AS duration,
             TOTAL(COALESCE(scrobble_duration, video_duration, 0)) AS total_scrobble_duration,
             SUM(CASE WHEN in_repeat THEN 1 ELSE 0 END) AS repeat_count,
-            COUNT(*) AS play_count
-     FROM scrobbles";
+            COUNT(*) AS play_count";
 
 /// All matching scrobbles, newest first (rows without a date last).
 pub fn list(conn: &Connection, filters: &Filters) -> Result<Vec<ScrobbleModel>, AppError> {
@@ -416,6 +499,92 @@ pub fn group_by_file_page(
     Ok(PageResult { items, total })
 }
 
+/// One page of the statistics per folder in the chosen order.
+pub fn group_by_folder_page(
+    conn: &Connection,
+    filters: &Filters,
+    grouping: FolderGrouping,
+    sort: FoldersSort,
+    page: PageRequest,
+) -> Result<FoldersPage, AppError> {
+    let clause = build_where(filters)?;
+    // COUNT of a column skips NULLs, which are the scrobbles without a folder.
+    let sql = format!(
+        "{} SELECT COUNT(DISTINCT unicode_lower(folder)), COUNT(*) - COUNT(folder) FROM matching",
+        with_folders(grouping, &clause)
+    );
+    let (total, without_folder) =
+        conn.query_row(&sql, params_from_iter(clause.params.iter()), |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+    let items = select_folders(conn, &clause, grouping, sort, page)?;
+    Ok(FoldersPage {
+        items,
+        total,
+        without_folder,
+    })
+}
+
+/// The beginning of a query: `matching` has every matching scrobble with its folder, NULL when it
+/// is in none. The filters stay inside, so conditions on the folder come after, in a `WHERE` of
+/// their own. `MATERIALIZED` makes SQLite work out the folder once per row, not at every use.
+fn with_folders(grouping: FolderGrouping, clause: &WhereClause) -> String {
+    format!(
+        "WITH matching AS MATERIALIZED (
+            SELECT CASE WHEN source = 'file' THEN {}(location) END AS folder,
+                   id, source, location, played_at,
+                   COALESCE(scrobble_duration, video_duration, 0) AS watched
+            FROM scrobbles{}
+         )",
+        grouping.sql(),
+        clause.sql
+    )
+}
+
+fn select_folders(
+    conn: &Connection,
+    clause: &WhereClause,
+    grouping: FolderGrouping,
+    sort: FoldersSort,
+    page: PageRequest,
+) -> Result<Vec<GroupedByFolder>, AppError> {
+    let mut params = clause.params.clone();
+    // Of the spellings that differ in letter case MIN always chooses the same one. `folder_key` is
+    // unique per group, so it breaks ties.
+    let sql = format!(
+        "{}
+         SELECT unicode_lower(folder) AS folder_key,
+                MIN(folder),
+                COUNT(DISTINCT path_key(location)) AS file_count,
+                COUNT(*) AS play_count,
+                TOTAL(watched) AS total_scrobble_duration,
+                {NEWEST_FILE}
+         FROM matching
+         WHERE folder IS NOT NULL
+         GROUP BY folder_key{}{}",
+        with_folders(grouping, clause),
+        order_by(sort.column.sql(), sort.direction, "folder_key"),
+        limit_sql(Some(page), &mut params)
+    );
+    let mut statement = conn.prepare(&sql)?;
+    let rows = statement.query_map(params_from_iter(params.iter()), |row| {
+        // Column 0 is only for grouping and sorting.
+        Ok(GroupedByFolder {
+            folder: row.get(1)?,
+            file_count: row.get(2)?,
+            count: row.get(3)?,
+            total_scrobble_duration: row.get(4)?,
+            thumbnail_scrobble_id: id_of_newest(row.get(5)?),
+        })
+    })?;
+
+    let mut result = Vec::new();
+    for row in rows {
+        result.push(row?);
+    }
+    Ok(result)
+}
+
 fn count(conn: &Connection, select: &str, clause: &WhereClause) -> Result<i64, AppError> {
     let sql = format!("{select}{}", clause.sql);
     Ok(
@@ -482,7 +651,7 @@ fn select_grouped(
     let mut params = clause.params.clone();
     // `file_name` is unique per group, so it breaks ties: the order stays the same between pages.
     let sql = format!(
-        "{GROUPED_SELECT}{} GROUP BY file_name{}{}",
+        "SELECT {GROUPED_SELECT}, {NEWEST_FILE} FROM scrobbles{} GROUP BY file_name{}{}",
         clause.sql,
         order_by(sort.column.sql(), sort.direction, "file_name"),
         limit_sql(page, &mut params)
@@ -495,6 +664,7 @@ fn select_grouped(
             total_scrobble_duration: row.get(2)?,
             repeat_count: row.get(3)?,
             count: row.get(4)?,
+            thumbnail_scrobble_id: id_of_newest(row.get(5)?),
         })
     })?;
 
@@ -503,6 +673,41 @@ fn select_grouped(
         result.push(row?);
     }
     Ok(result)
+}
+
+/// The id from the text made by [`NEWEST_FILE`]; there is no space in the time.
+fn id_of_newest(text: Option<String>) -> Option<String> {
+    let (_, id) = text.as_deref()?.split_once(' ')?;
+    Some(id.to_string())
+}
+
+/// What decides about the picture of a scrobble, see `thumbnails.rs`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThumbnailRow {
+    pub source: Option<SourceKind>,
+    pub location: Option<String>,
+    /// The cover of the AniList entry saved with the scrobble, as the entry is now.
+    pub saved_cover_url: Option<String>,
+}
+
+/// `None` when there is no such scrobble.
+pub fn thumbnail_row(conn: &Connection, id: &str) -> Result<Option<ThumbnailRow>, AppError> {
+    let row = conn
+        .query_row(
+            "SELECT s.source, s.location, e.cover_url
+             FROM scrobbles s LEFT JOIN anilist_entries e ON e.id = s.anilist_id
+             WHERE s.id = ?1",
+            [id],
+            |row| {
+                Ok(ThumbnailRow {
+                    source: row.get(0)?,
+                    location: row.get(1)?,
+                    saved_cover_url: row.get(2)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
 }
 
 /// Total video length and total watched time.
@@ -671,7 +876,7 @@ mod tests {
 
     fn regex(pattern: &str) -> Filters {
         Filters {
-            file_name_regex: Some(pattern.to_string()),
+            file_regex: Some(pattern.to_string()),
             ..Filters::default()
         }
     }
@@ -703,7 +908,7 @@ mod tests {
     fn every_query_honours_every_filter() {
         let conn = fixture();
         let all = Filters {
-            file_name_regex: Some("mkv$".to_string()),
+            file_regex: Some("mkv$".to_string()),
             from_date: Some(at("2026-12-01T00:00:00Z")),
             to_date: Some(at("2026-12-01T23:59:59.900Z")),
             exclude_imported: Some(true),
@@ -750,10 +955,10 @@ mod tests {
         let groups = group_by_file(&conn, &Filters::default()).unwrap();
         #[rustfmt::skip]
         let expected = vec![
-            GroupedByFile { file_name: "a.mkv".into(), duration: Some(90.0), total_scrobble_duration: 265.0, repeat_count: 1, count: 3 },
+            GroupedByFile { file_name: "a.mkv".into(), duration: Some(90.0), total_scrobble_duration: 265.0, repeat_count: 1, count: 3, thumbnail_scrobble_id: None },
             // zero video duration ignored in the average; missing watched time falls back to video length
-            GroupedByFile { file_name: "b.mkv".into(), duration: Some(120.0), total_scrobble_duration: 150.0, repeat_count: 0, count: 2 },
-            GroupedByFile { file_name: "c OP1.mkv".into(), duration: Some(60.0), total_scrobble_duration: 0.0, repeat_count: 0, count: 1 },
+            GroupedByFile { file_name: "b.mkv".into(), duration: Some(120.0), total_scrobble_duration: 150.0, repeat_count: 0, count: 2, thumbnail_scrobble_id: None },
+            GroupedByFile { file_name: "c OP1.mkv".into(), duration: Some(60.0), total_scrobble_duration: 0.0, repeat_count: 0, count: 1, thumbnail_scrobble_id: None },
         ];
         assert_eq!(groups, expected);
     }
@@ -764,7 +969,7 @@ mod tests {
     fn by_period_agrees_with_the_history_for_every_filter() {
         let conn = fixture();
         let all = Filters {
-            file_name_regex: Some("mkv$".to_string()),
+            file_regex: Some("mkv$".to_string()),
             from_date: Some(at("2026-12-01T00:00:00Z")),
             to_date: Some(at("2026-12-01T23:59:59.900Z")),
             exclude_imported: Some(true),
@@ -1253,6 +1458,492 @@ mod tests {
         }
     }
 
+    /// Adds a scrobble of 100 s watched for 10 s, played on a day of December 2026.
+    fn add_located(
+        conn: &Connection,
+        source: Option<SourceKind>,
+        location: Option<&str>,
+        day: Option<u32>,
+    ) {
+        let name = location.and_then(|text| text.rsplit(['\\', '/']).next());
+        let mut scrobble = Scrobble::new(
+            name.unwrap_or("no path.mkv").to_string(),
+            None,
+            false,
+            Some(100.0),
+            day.map(|day| at(&format!("2026-12-{day:02}T12:00:00Z"))),
+        );
+        // Without a day it is like an import, which has no watched time either.
+        scrobble.scrobble_duration = day.map(|_| 10.0);
+        scrobble.source = source;
+        scrobble.location = location.map(str::to_string);
+        insert(conn, &scrobble).unwrap();
+    }
+
+    fn add_files(conn: &Connection, locations: &[&str]) {
+        for location in locations {
+            add_located(conn, Some(SourceKind::File), Some(location), Some(1));
+        }
+    }
+
+    /// `(folder, files, plays, watched)` of each group, sorted by folder, and `without_folder`.
+    fn folders(
+        conn: &Connection,
+        filters: &Filters,
+        grouping: FolderGrouping,
+    ) -> (Vec<(String, i64, i64, f64)>, i64) {
+        let sort = Sort {
+            column: FoldersColumn::Folder,
+            direction: SortDirection::Asc,
+        };
+        let result = group_by_folder_page(conn, filters, grouping, sort, page(0, 100)).unwrap();
+        assert_eq!(result.total, result.items.len() as i64);
+        let items = result
+            .items
+            .into_iter()
+            .map(|group| {
+                (
+                    group.folder,
+                    group.file_count,
+                    group.count,
+                    group.total_scrobble_duration,
+                )
+            })
+            .collect();
+        (items, result.without_folder)
+    }
+
+    #[test]
+    fn folders_group_by_path_or_by_name() {
+        let conn = open_in_memory();
+        add_files(
+            &conn,
+            &[
+                r"F:\A\Season 1\1.mkv",
+                r"F:\A\Season 1\1.mkv",
+                r"F:\A\Season 1\2.mkv",
+                r"F:\B\Season 1\1.mkv",
+                // a subfolder is a folder of its own
+                r"F:\A\1.mkv",
+                // directly on a drive
+                r"F:\1.mkv",
+                r"G:\1.mkv",
+                r"\\nas\share\1.mkv",
+                r"\\nas\share\Season 1\1.mkv",
+            ],
+        );
+        let all = Filters::default();
+        let (by_path, without_folder) = folders(&conn, &all, FolderGrouping::FullPath);
+        assert_eq!(without_folder, 0);
+        assert_eq!(
+            by_path,
+            [
+                (r"\\nas\share".into(), 1, 1, 10.0),
+                (r"\\nas\share\Season 1".into(), 1, 1, 10.0),
+                (r"F:\".into(), 1, 1, 10.0),
+                (r"F:\A".into(), 1, 1, 10.0),
+                (r"F:\A\Season 1".into(), 2, 3, 30.0),
+                (r"F:\B\Season 1".into(), 1, 1, 10.0),
+                (r"G:\".into(), 1, 1, 10.0),
+            ]
+        );
+        let (by_name, without_folder) = folders(&conn, &all, FolderGrouping::Name);
+        assert_eq!(without_folder, 0);
+        assert_eq!(
+            by_name,
+            [
+                ("A".into(), 1, 1, 10.0),
+                (r"F:\".into(), 1, 1, 10.0),
+                (r"G:\".into(), 1, 1, 10.0),
+                // the same file name in three places is three files
+                ("Season 1".into(), 4, 5, 50.0),
+                ("share".into(), 1, 1, 10.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn folders_ignore_letter_case_and_the_kind_of_slash() {
+        let locations = [
+            r"f:\anime\żółw\ŚĆ.mkv",
+            r"F:\Anime\Żółw\ść.mkv",
+            "F:/ANIME/ŻÓŁW/ść.mkv",
+            r"\\NAS\Share\Łąka\1.mkv",
+            "//nas/share/łąka/1.mkv",
+        ];
+        let mut reversed = locations;
+        reversed.reverse();
+        // The spelling shown does not depend on the order of the rows.
+        for locations in [locations, reversed] {
+            let conn = open_in_memory();
+            add_files(&conn, &locations);
+            let all = Filters::default();
+            assert_eq!(
+                folders(&conn, &all, FolderGrouping::FullPath).0,
+                [
+                    (r"\\NAS\Share\Łąka".into(), 1, 2, 20.0),
+                    (r"F:\ANIME\ŻÓŁW".into(), 1, 3, 30.0),
+                ]
+            );
+            assert_eq!(
+                folders(&conn, &all, FolderGrouping::Name).0,
+                [("Łąka".into(), 1, 2, 20.0), ("ŻÓŁW".into(), 1, 3, 30.0)]
+            );
+        }
+    }
+
+    /// Two scrobbles in `F:\A`, one of them an import, one in `F:\B`, and five in no folder.
+    fn mixed_folders() -> Connection {
+        let conn = open_in_memory();
+        let file = Some(SourceKind::File);
+        add_located(&conn, file, Some(r"F:\A\a1.mkv"), Some(1));
+        add_located(&conn, file, Some(r"F:\A\a2.mkv"), None);
+        add_located(&conn, file, Some(r"F:\B\b1.mkv"), Some(5));
+        add_located(
+            &conn,
+            Some(SourceKind::Stream),
+            Some("https://example.com/films/s.mkv"),
+            Some(1),
+        );
+        add_located(&conn, Some(SourceKind::Disc), Some("dvd:///H:/#1"), Some(5));
+        // not a path on Windows
+        add_located(&conn, file, Some("file:///home/user/a3.mkv"), Some(5));
+        add_located(&conn, None, None, None);
+        // unknown source: the path does not count, whatever it looks like
+        add_located(&conn, None, Some(r"F:\A\a4.mkv"), Some(5));
+        conn
+    }
+
+    #[test]
+    fn folders_and_scrobbles_without_one_honour_every_filter() {
+        let conn = mixed_folders();
+        let a = |files, watched| (r"F:\A".to_string(), files, files, watched);
+        let b = || (r"F:\B".to_string(), 1, 1, 10.0);
+        let all_together = Filters {
+            file_regex: Some("^(a|s)".to_string()),
+            from_date: Some(at("2026-12-01T00:00:00Z")),
+            to_date: Some(at("2026-12-02T00:00:00Z")),
+            exclude_imported: Some(true),
+        };
+        // (name, filters, folders, without a folder)
+        let cases = [
+            // the import counts with the length of its file
+            ("none", Filters::default(), vec![a(2, 110.0), b()], 5),
+            ("regex", regex("^a"), vec![a(2, 110.0)], 2),
+            ("regex, no folder", regex("^s"), vec![], 1),
+            ("regex, no rows", regex("^nothing"), vec![], 0),
+            (
+                "exclude imported",
+                exclude_imported(),
+                vec![a(1, 10.0), b()],
+                4,
+            ),
+            ("from", from("2026-12-02T00:00:00Z"), vec![b()], 3),
+            ("to", to("2026-12-02T00:00:00Z"), vec![a(1, 10.0)], 1),
+            ("all together", all_together, vec![a(1, 10.0)], 1),
+        ];
+        for (name, filters, expected, without_folder) in cases {
+            assert_eq!(
+                folders(&conn, &filters, FolderGrouping::FullPath),
+                (expected, without_folder),
+                "{name}"
+            );
+            // Every matching scrobble is either in a folder or counted as without one.
+            let (by_name, without_folder) = folders(&conn, &filters, FolderGrouping::Name);
+            let in_folders: i64 = by_name.iter().map(|(_, _, count, _)| count).sum();
+            let matching = list(&conn, &filters).unwrap().len() as i64;
+            assert_eq!(in_folders + without_folder, matching, "{name}");
+        }
+        let bad_regex = group_by_folder_page(
+            &conn,
+            &regex("("),
+            FolderGrouping::Name,
+            DEFAULT_FOLDERS_SORT,
+            page(0, 10),
+        );
+        assert!(matches!(bad_regex, Err(AppError::Regex(_))));
+    }
+
+    #[test]
+    fn regex_looks_at_the_name_and_at_the_path_of_a_file() {
+        let conn = open_in_memory();
+        let file = Some(SourceKind::File);
+        let stream = Some(SourceKind::Stream);
+        #[rustfmt::skip]
+        let rows = [
+            // (id, file name, source, location, day; without one it is like an import)
+            ("1", "ep 1.mkv", file, Some(r"F:\Anime\Żółw\ep 1.mkv"), Some(1)),
+            ("2", "ep 1.mkv", file, Some(r"G:\Old\ep 1.mkv"), Some(5)),
+            ("3", "ep 1.mkv", None, None, Some(5)),
+            // the name does not have to be the end of the path
+            ("4", "Renamed", file, Some(r"F:\Anime\Żółw\ep 2.mkv"), Some(5)),
+            ("5", "Live", stream, Some("https://example.com/Anime/ep 1.mkv"), Some(1)),
+            ("6", "cd", Some(SourceKind::Disc), Some("cdda:///Anime"), Some(1)),
+            // unknown source, as in old rows
+            ("7", "x", None, Some(r"F:\Anime\x"), Some(1)),
+            ("8", "y", file, None, Some(1)),
+            ("9", "ep 3.mkv", file, Some(r"F:\Anime\ep 3.mkv"), None),
+        ];
+        for (id, name, source, location, day) in rows {
+            let played_at = day.map(|day: u32| at(&format!("2026-12-{day:02}T12:00:00Z")));
+            let mut scrobble = Scrobble::new(name.to_string(), None, false, None, played_at);
+            scrobble.id = id.to_string();
+            scrobble.scrobble_duration = day.map(|_| 10.0);
+            scrobble.source = source;
+            scrobble.location = location.map(str::to_string);
+            insert(&conn, &scrobble).unwrap();
+        }
+        let anime_from_december_2 = Filters {
+            from_date: Some(at("2026-12-02T00:00:00Z")),
+            ..regex("Anime")
+        };
+        let anime_to_december_2 = Filters {
+            to_date: Some(at("2026-12-02T00:00:00Z")),
+            ..regex("Anime")
+        };
+        let anime_not_imported = Filters {
+            exclude_imported: Some(true),
+            ..regex("Anime")
+        };
+        let cases = [
+            ("only in the folder", regex(r"Anime\\Żółw"), vec!["1", "4"]),
+            ("only in the name", regex("^Renamed$"), vec!["4"]),
+            ("name inside a path", regex(r"ep 2\.mkv$"), vec!["4"]),
+            ("whole name", regex(r"^ep 1\.mkv$"), vec!["1", "2", "3"]),
+            ("streams and discs", regex("example|cdda"), vec![]),
+            ("any folder", regex("Anime"), vec!["1", "4", "9"]),
+            ("from", anime_from_december_2, vec!["4"]),
+            ("to", anime_to_december_2, vec!["1"]),
+            ("exclude imported", anime_not_imported, vec!["1", "4"]),
+        ];
+        for (name, filters, expected) in cases {
+            let mut found = ids(&conn, &filters);
+            found.sort();
+            assert_eq!(found, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn folders_of_an_empty_database() {
+        let conn = open_in_memory();
+        for grouping in [FolderGrouping::FullPath, FolderGrouping::Name] {
+            assert_eq!(
+                folders(&conn, &Filters::default(), grouping),
+                (Vec::new(), 0)
+            );
+        }
+    }
+
+    #[test]
+    fn folders_sort_by_every_column_with_stable_ties() {
+        use FoldersColumn::*;
+        use SortDirection::*;
+        let conn = open_in_memory();
+        // a: 1 file, 3 plays, 30 s; B: 2, 2, 20; c: 1, 1, 10; d: 1, 1, 100 (an import)
+        add_files(
+            &conn,
+            &[
+                r"F:\c\1.mkv",
+                r"F:\B\1.mkv",
+                r"F:\B\2.mkv",
+                r"F:\a\1.mkv",
+                r"F:\a\1.mkv",
+                r"F:\a\1.mkv",
+            ],
+        );
+        add_located(&conn, Some(SourceKind::File), Some(r"F:\d\1.mkv"), None);
+        add_located(&conn, None, None, None);
+        #[rustfmt::skip]
+        let cases = [
+            (Folder, Asc, ["a", "B", "c", "d"]),
+            (Folder, Desc, ["d", "c", "B", "a"]),
+            (FileCount, Asc, ["a", "c", "d", "B"]),
+            (FileCount, Desc, ["B", "a", "c", "d"]),
+            (Count, Asc, ["c", "d", "B", "a"]),
+            (Count, Desc, ["a", "B", "c", "d"]),
+            (TotalScrobbleDuration, Asc, ["c", "B", "a", "d"]),
+            (TotalScrobbleDuration, Desc, ["d", "a", "B", "c"]),
+        ];
+        // With filters the parameters of the page come after theirs.
+        for filters in [Filters::default(), regex("mkv$")] {
+            for (column, direction, expected) in cases {
+                let sort = Sort { column, direction };
+                for size in [1, 3, 4, 100] {
+                    let names: Vec<String> = all_pages(
+                        size,
+                        |page| {
+                            let result = group_by_folder_page(
+                                &conn,
+                                &filters,
+                                FolderGrouping::Name,
+                                sort,
+                                page,
+                            )
+                            .unwrap();
+                            // also on a page past the end
+                            assert_eq!(result.without_folder, 1);
+                            PageResult {
+                                items: result.items,
+                                total: result.total,
+                            }
+                        },
+                        4,
+                    )
+                    .into_iter()
+                    .map(|group| group.folder)
+                    .collect();
+                    assert_eq!(
+                        names, expected,
+                        "{column:?} {direction:?}, page size {size}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The newest file wins; one without a date only when there is no other. The other rows never
+    /// count, even when they are newer.
+    #[test]
+    fn newest_scrobble_of_a_file_gives_the_thumbnail() {
+        let conn = open_in_memory();
+        let file = Some(SourceKind::File);
+        let (a, c) = (Some(r"F:\A\x.mkv"), Some(r"F:\C\x.mkv"));
+        #[rustfmt::skip]
+        let rows = [
+            ("1", "x.mkv", file, a, Some("2026-12-01T10:00:00Z")),
+            ("2", "x.mkv", file, a, Some("2026-12-03T10:00:00Z")),
+            ("3", "x.mkv", file, c, Some("2026-12-02T10:00:00Z")),
+            ("9", "x.mkv", file, a, None),
+            ("8", "x.mkv", None, None, Some("2026-12-05T10:00:00Z")),
+            ("7", "x.mkv", file, None, Some("2026-12-05T10:00:00Z")),
+            ("6", "x.mkv", Some(SourceKind::Stream), Some("https://example.com/x.mkv"), Some("2026-12-05T10:00:00Z")),
+            // only without a date: the greater id, always the same one
+            ("4", "undated.mkv", file, Some(r"F:\B\undated.mkv"), None),
+            ("5", "undated.mkv", file, Some(r"F:\B\undated.mkv"), None),
+            ("0", "stream.mkv", Some(SourceKind::Stream), Some("https://example.com/s.mkv"), None),
+        ];
+        for (id, name, source, location, played_at) in rows {
+            let mut scrobble =
+                Scrobble::new(name.to_string(), None, false, None, played_at.map(at));
+            scrobble.id = id.to_string();
+            scrobble.source = source;
+            scrobble.location = location.map(str::to_string);
+            insert(&conn, &scrobble).unwrap();
+        }
+        let of_files = |filters: &Filters| -> Vec<(String, Option<String>)> {
+            let sort = Sort {
+                column: FilesColumn::FileName,
+                direction: SortDirection::Asc,
+            };
+            let result = group_by_file_page(&conn, filters, sort, page(0, 10)).unwrap();
+            let items = result.items.into_iter();
+            items
+                .map(|group| (group.file_name, group.thumbnail_scrobble_id))
+                .collect()
+        };
+        let of_folders = |filters: &Filters| -> Vec<(String, Option<String>)> {
+            let sort = Sort {
+                column: FoldersColumn::Folder,
+                direction: SortDirection::Asc,
+            };
+            let result =
+                group_by_folder_page(&conn, filters, FolderGrouping::Name, sort, page(0, 10))
+                    .unwrap();
+            let items = result.items.into_iter();
+            items
+                .map(|group| (group.folder, group.thumbnail_scrobble_id))
+                .collect()
+        };
+        let some = |name: &str, id: &str| (name.to_string(), Some(id.to_string()));
+        let all = Filters::default();
+        assert_eq!(
+            of_files(&all),
+            [
+                ("stream.mkv".to_string(), None),
+                some("undated.mkv", "5"),
+                some("x.mkv", "2"),
+            ]
+        );
+        assert_eq!(
+            of_folders(&all),
+            [some("A", "2"), some("B", "5"), some("C", "3")]
+        );
+        // the newest of those that match
+        let early = to("2026-12-02T12:00:00Z");
+        assert_eq!(of_files(&early), [some("x.mkv", "3")]);
+        assert_eq!(of_folders(&early), [some("A", "1"), some("C", "3")]);
+    }
+
+    #[test]
+    fn thumbnail_row_has_the_cover_of_the_saved_entry_as_it_is_now() {
+        let conn = open_in_memory();
+        conn.execute_batch(
+            "INSERT INTO anilist_entries (id, title, cover_url, fetched_at)
+             VALUES (1, 'A', 'https://s4.anilist.co/new.jpg', '2026-12-01T00:00:00.000Z');",
+        )
+        .unwrap();
+        for (id, anilist_id) in [("1", Some(1)), ("2", Some(2)), ("3", None)] {
+            let mut scrobble = Scrobble::new("a.mkv".into(), None, false, None, None);
+            scrobble.id = id.to_string();
+            scrobble.source = Some(SourceKind::File);
+            scrobble.location = Some(r"F:\a.mkv".into());
+            scrobble.anilist_id = anilist_id;
+            insert(&conn, &scrobble).unwrap();
+        }
+        let cover = |id: &str| thumbnail_row(&conn, id).unwrap().unwrap().saved_cover_url;
+        assert_eq!(cover("1").as_deref(), Some("https://s4.anilist.co/new.jpg"));
+        // an entry that is not in the table
+        assert_eq!(cover("2"), None);
+        assert_eq!(cover("3"), None);
+        assert_eq!(thumbnail_row(&conn, "missing").unwrap(), None);
+    }
+
+    #[test]
+    fn folders_json_shape() {
+        let json = serde_json::to_value(FoldersPage {
+            items: vec![GroupedByFolder {
+                folder: r"F:\A".into(),
+                file_count: 2,
+                count: 3,
+                total_scrobble_duration: 90.5,
+                thumbnail_scrobble_id: None,
+            }],
+            total: 1,
+            without_folder: 4,
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "items": [{ "folder": r"F:\A", "fileCount": 2, "count": 3, "totalScrobbleDuration": 90.5, "thumbnailScrobbleId": null }],
+                "total": 1,
+                "withoutFolder": 4
+            })
+        );
+        for (json, expected) in [
+            (r#""fullPath""#, FolderGrouping::FullPath),
+            (r#""name""#, FolderGrouping::Name),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<FolderGrouping>(json).unwrap(),
+                expected
+            );
+        }
+        for (name, expected) in [
+            ("folder", FoldersColumn::Folder),
+            ("fileCount", FoldersColumn::FileCount),
+            ("count", FoldersColumn::Count),
+            (
+                "totalScrobbleDuration",
+                FoldersColumn::TotalScrobbleDuration,
+            ),
+        ] {
+            let json = format!(r#"{{"column":"{name}","direction":"asc"}}"#);
+            let sort: FoldersSort = serde_json::from_str(&json).unwrap();
+            assert_eq!(sort.column, expected);
+        }
+    }
+
     #[test]
     fn empty_title_sorts_last_like_null() {
         let conn = open_in_memory();
@@ -1311,7 +2002,7 @@ mod tests {
     fn total_honours_the_filters() {
         let conn = paging_fixture();
         let filters = Filters {
-            file_name_regex: Some("^[ab]".to_string()),
+            file_regex: Some("^[ab]".to_string()),
             exclude_imported: Some(true),
             ..Filters::default()
         };

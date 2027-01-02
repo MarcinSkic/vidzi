@@ -94,6 +94,21 @@ export function foldersOf(path: string): string[] {
     : folders
 }
 
+/**
+ * For showing: `F:\Anime\Show` → `F:\Anime` and `\Show`. The `\` goes with the name, so it stays visible
+ * when the parent is cut. A name alone, or a drive, has no parent.
+ */
+export function splitLastName(path: string): { parent: string, name: string } {
+  // The last character is skipped: `F:\` ends with the only `\`.
+  const separator = path.lastIndexOf('\\', path.length - 2)
+  return separator <= 0
+    ? { parent: '', name: path }
+    : {
+        parent: path.slice(0, separator),
+        name: path.slice(separator),
+      }
+}
+
 /** Whether the path is one of a file in the folder or its subfolders. */
 export function isFileInFolder(path: string, folder: string): boolean {
   const file = pathParts(path)

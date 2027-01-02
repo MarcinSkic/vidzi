@@ -22,8 +22,11 @@ const props = defineProps<{
   groupLabel?: (row: TData) => string
   /** What the heading says at its right end; `null` = nothing. */
   groupSummary?: (row: TData) => string | null
-  /** What a row is still known by after a refresh; needed only to mark the row of an open menu. */
-  rowKey?: (row: TData) => string
+  /**
+   * What a row is still known by after a refresh; no two rows may have the same. A row that only moved
+   * keeps its elements, so its picture is not loaded again.
+   */
+  rowKey: (row: TData) => string
 }>()
 
 const emit = defineEmits<{
@@ -51,6 +54,7 @@ const table = useVueTable({
   enableMultiSort: false,
   // Without a sort the backend falls back to its default order; keep the arrow on a real column.
   enableSortingRemoval: false,
+  getRowId: row => props.rowKey(row),
   getCoreRowModel: getCoreRowModel(),
 })
 
@@ -69,9 +73,7 @@ const menuRow = shallowRef<TData | null>(null)
 function isRowOfOpenMenu(row: TData): boolean {
   if (!isMenuOpen.value || menuRow.value === null)
     return false
-  return props.rowKey
-    ? props.rowKey(row) === props.rowKey(menuRow.value)
-    : row === menuRow.value
+  return props.rowKey(row) === props.rowKey(menuRow.value)
 }
 
 /**

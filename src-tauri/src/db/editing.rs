@@ -503,7 +503,7 @@ mod tests {
     use super::*;
     use crate::anilist::AnilistEntry;
     use crate::db::open_in_memory;
-    use crate::db::scrobbles::{Scrobble, insert, list};
+    use crate::db::scrobbles::{Scrobble, group_by_file, insert, list};
     use crate::time::parse_utc;
 
     /// (id, file name, title, played at)
@@ -722,6 +722,44 @@ mod tests {
         discord::add_folders(&conn, &[r"F:\Anime".to_string()]).unwrap();
         own_entry(&conn, r"F:\Anime\ŻÓŁĆ 1.mkv", 1);
         conn
+    }
+
+    /// The regex can match only some of the scrobbles with one name, by their folder.
+    #[test]
+    fn regex_of_the_path_narrows_a_row_of_files() {
+        let in_folder = |regex: &str| Filters {
+            file_regex: Some(regex.to_string()),
+            ..Filters::default()
+        };
+        for (regex, expected) in [
+            (r"(?i)^f:\\anime", vec!["1", "2", "3"]),
+            (r"^G:\\Old", vec!["4"]),
+            // the name matches, so the folder does not matter
+            ("^ŻÓŁĆ 1", vec!["1", "2", "3", "4", "5", "6"]),
+        ] {
+            let filters = in_folder(regex);
+            let target = file(NAME, filters.clone());
+            let conn = paths();
+            let groups = group_by_file(&conn, &filters).unwrap();
+            assert_eq!(groups.len(), 1, "{regex}");
+            assert_eq!(groups[0].count, expected.len() as i64, "{regex}");
+            let count = summary(&conn, &target).unwrap().count;
+            assert_eq!(count, expected.len() as i64, "{regex}");
+
+            // The change also moves them out of what the regex matches.
+            let changes = ScrobbleChanges {
+                location: Some(r"H:\New\b.mkv".to_string()),
+                update_anilist: true,
+                ..rename("b.mkv")
+            };
+            let changed = update(&conn, &target, &changes).unwrap();
+            assert_eq!(changed.count, expected.len(), "{regex}");
+            assert_eq!(changed_ids(&paths(), &conn), expected, "{regex}");
+
+            let conn = paths();
+            assert_eq!(delete(&conn, &target, true).unwrap().count, expected.len());
+            assert_eq!(changed_ids(&paths(), &conn), expected, "{regex}");
+        }
     }
 
     fn own_entry(conn: &Connection, path: &str, id: i64) {

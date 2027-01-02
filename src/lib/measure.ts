@@ -5,7 +5,7 @@ import { formatDuration } from './time'
 export const measureSchema = z.enum(['plays', 'time'])
 export type Measure = z.infer<typeof measureSchema>
 
-/** The field with the measure, in a row of Files as well as in a period; also the sort column of Files. */
+/** The field with the measure, in a period and in a row of Files and Folders; also their sort column. */
 export const MEASURE_COLUMN = {
   plays: 'count',
   time: 'totalScrobbleDuration',

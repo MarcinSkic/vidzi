@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import type { ScrobbleModel } from '@/types/scrobbles'
+import { computed } from 'vue'
 import { toast } from 'vue-sonner'
 import { ContextMenuItem, ContextMenuSeparator } from '@/components/ui/context-menu'
 import { errorMessage } from '@/lib/errors'
 import { logError } from '@/services/tauri'
 import { useDiscordStore } from '@/stores/discord'
 import EditMenuItems from './EditMenuItems.vue'
+import { addableFolders } from './scrobbleAnilist'
 import { useScrobbleAnilist } from './useScrobbleAnilist'
 
 // The items only; `DataTable` shows the menu around them.
@@ -15,6 +17,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   editAnilist: [path: string]
+  addFolder: [folders: string[]]
   edit: []
   delete: []
 }>()
@@ -22,6 +25,7 @@ const emit = defineEmits<{
 const discord = useDiscordStore()
 
 const { obstacle, discordFile } = useScrobbleAnilist(() => props.scrobble)
+const folders = computed(() => addableFolders(props.scrobble, discord.config))
 
 function editAnilist(): void {
   if (props.scrobble.location !== null)
@@ -51,6 +55,9 @@ async function removeAnilist(path: string): Promise<void> {
   >
     {{ discordFile === null ? 'Add AniList entry…' : 'Edit AniList entry…' }}
     <span v-if="obstacle !== null" class="text-xs">{{ obstacle }}</span>
+  </ContextMenuItem>
+  <ContextMenuItem v-if="folders.length > 0" @select="emit('addFolder', folders)">
+    Add folder to Discord list…
   </ContextMenuItem>
   <ContextMenuItem v-if="discordFile !== null" @select="removeAnilist(discordFile.path)">
     Remove AniList entry

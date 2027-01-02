@@ -10,21 +10,22 @@ import { useFiltersForm } from './useFiltersForm'
 const stats = useStatsStore()
 
 const {
-  fileNameRegex,
+  fileRegex,
   fromDay,
   toDay,
   excludeImported,
   applyNow,
   applyAfterTyping,
   setDays,
+  setFileName,
   reset,
 } = useFiltersForm(stats.applyFilters)
 
-// For the chart, which moves the range of days.
-defineExpose({ setDays })
+// For the chart, which moves the range of days, and for the names in Files.
+defineExpose({ setDays, setFileName })
 
 function onRegexTyped(value: string | number): void {
-  fileNameRegex.value = String(value)
+  fileRegex.value = String(value)
   applyAfterTyping()
 }
 </script>
@@ -33,23 +34,23 @@ function onRegexTyped(value: string | number): void {
   <!-- `@update:model-value` comes after `v-model`, so the new value is set before it is applied. -->
   <form class="flex flex-wrap items-start gap-4" @submit.prevent="applyNow">
     <div class="flex min-w-56 flex-1 flex-col gap-1.5">
-      <Label for="file-name-regex">File name (regex)</Label>
+      <Label for="file-regex">Path or file name (regex)</Label>
       <Input
-        id="file-name-regex"
-        :model-value="fileNameRegex"
-        placeholder="e.g. (?i)one piece"
+        id="file-regex"
+        :model-value="fileRegex"
+        placeholder="e.g. (?i)anime.*one piece"
         spellcheck="false"
-        :aria-invalid="stats.fileNameRegexError !== null"
-        :aria-describedby="stats.fileNameRegexError !== null ? 'file-name-regex-error' : undefined"
+        :aria-invalid="stats.fileRegexError !== null"
+        :aria-describedby="stats.fileRegexError !== null ? 'file-regex-error' : undefined"
         @update:model-value="onRegexTyped"
       />
       <!-- Monospaced and with its line breaks: the message points at the place with a `^`. -->
       <p
-        v-if="stats.fileNameRegexError !== null"
-        id="file-name-regex-error"
+        v-if="stats.fileRegexError !== null"
+        id="file-regex-error"
         class="font-mono text-xs break-words whitespace-pre-wrap text-destructive"
       >
-        {{ stats.fileNameRegexError }}
+        {{ stats.fileRegexError }}
       </p>
     </div>
     <div class="flex flex-col gap-1.5">

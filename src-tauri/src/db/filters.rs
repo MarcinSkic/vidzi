@@ -9,10 +9,14 @@ use crate::time::format_utc;
 /// The filter set shared by every statistics query.
 /// Dates are instants: JSON may carry any offset, serde normalises them to UTC. The UI turns
 /// a local choice ("from the start of the day") into such an instant.
+///
+/// `deny_unknown_fields`: a filter under a wrong name is an error. Ignoring it would choose more
+/// scrobbles than the window shows, also when they are to be deleted.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Filters {
-    pub file_name_regex: Option<String>,
+    /// Matches the file name or, for a file, its path.
+    pub file_regex: Option<String>,
     pub from_date: Option<DateTime<Utc>>,
     pub to_date: Option<DateTime<Utc>>,
     pub exclude_imported: Option<bool>,
@@ -25,16 +29,16 @@ pub struct WhereClause {
     pub params: Vec<Value>,
 }
 
-fn compile_file_name_regex(pattern: &str) -> Result<Regex, AppError> {
+fn compile_file_regex(pattern: &str) -> Result<Regex, AppError> {
     // `?` turns the error of the `regex` crate into `AppError::Regex`.
     Ok(Regex::new(pattern)?)
 }
 
 /// Why [`build_where`] would reject this pattern, `None` when it would not. For showing the
 /// problem next to the field before anything is loaded.
-pub fn file_name_regex_error(pattern: &str) -> Option<String> {
+pub fn file_regex_error(pattern: &str) -> Option<String> {
     // `err` drops the compiled regex and keeps only the error, if there is one.
-    let error = compile_file_name_regex(pattern).err()?;
+    let error = compile_file_regex(pattern).err()?;
     Some(error.to_string())
 }
 
@@ -44,11 +48,15 @@ pub fn build_where(filters: &Filters) -> Result<WhereClause, AppError> {
     let mut conditions: Vec<&str> = Vec::new();
     let mut params: Vec<Value> = Vec::new();
 
-    if let Some(pattern) = &filters.file_name_regex {
+    if let Some(pattern) = &filters.file_regex {
         // Compile once up front so a bad pattern is a clear `AppError::Regex`, not an error
         // from inside SQLite's REGEXP function.
-        compile_file_name_regex(pattern)?;
-        conditions.push("file_name REGEXP ?");
+        compile_file_regex(pattern)?;
+        // The brackets keep the OR apart from the other conditions. Addresses of streams and discs
+        // are left out on purpose. A missing source or path gives NULL, which never matches.
+        conditions.push("(file_name REGEXP ? OR (source = 'file' AND location REGEXP ?))");
+        // Twice, once for each `?`.
+        params.push(Value::Text(pattern.clone()));
         params.push(Value::Text(pattern.clone()));
     }
 
@@ -104,7 +112,7 @@ mod tests {
     fn invalid_regex_is_rejected_before_sql() {
         let filters = Filters {
             // lookahead: common in other regex engines, not supported by the `regex` crate (D5)
-            file_name_regex: Some("OP(?=1)".to_string()),
+            file_regex: Some("OP(?=1)".to_string()),
             ..Filters::default()
         };
         assert!(matches!(build_where(&filters), Err(AppError::Regex(_))));
@@ -114,15 +122,15 @@ mod tests {
     fn regex_check_agrees_with_build_where() {
         for pattern in ["", "(?i)one piece", "OP(?=1)", "(", r"(a)\1"] {
             let filters = Filters {
-                file_name_regex: Some(pattern.to_string()),
+                file_regex: Some(pattern.to_string()),
                 ..Filters::default()
             };
             let expected = build_where(&filters).err().map(|error| error.to_string());
-            assert_eq!(file_name_regex_error(pattern), expected, "{pattern}");
+            assert_eq!(file_regex_error(pattern), expected, "{pattern}");
         }
-        assert_eq!(file_name_regex_error("(?i)one piece"), None);
-        let message = file_name_regex_error("(").unwrap();
-        assert!(message.starts_with("invalid file name regex"), "{message}");
+        assert_eq!(file_regex_error("(?i)one piece"), None);
+        let message = file_regex_error("(").unwrap();
+        assert!(message.starts_with("invalid regex"), "{message}");
     }
 
     #[test]
@@ -146,15 +154,17 @@ mod tests {
     #[test]
     fn filters_deserialize_from_camel_case_json_with_any_offset() {
         let filters: Filters = serde_json::from_str(
-            r#"{"fileNameRegex":"OP","fromDate":"2026-12-01T00:00:00+01:00","excludeImported":true}"#,
+            r#"{"fileRegex":"OP","fromDate":"2026-12-01T00:00:00+01:00","excludeImported":true}"#,
         )
         .unwrap();
-        assert_eq!(filters.file_name_regex.as_deref(), Some("OP"));
+        assert_eq!(filters.file_regex.as_deref(), Some("OP"));
         assert_eq!(
             filters.from_date,
             Some(parse_utc("2026-11-30T23:00:00Z").unwrap())
         );
         assert_eq!(filters.to_date, None);
         assert_eq!(filters.exclude_imported, Some(true));
+        // the name from before the regex also looked at the path
+        assert!(serde_json::from_str::<Filters>(r#"{"fileNameRegex":"OP"}"#).is_err());
     }
 }

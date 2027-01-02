@@ -4,8 +4,11 @@ import { z } from 'zod'
 // so the types have a single source and the column lists can be checked at runtime.
 
 export const filtersSchema = z.object({
-  /** Rust `regex` syntax (no lookaround); an invalid pattern makes the command fail. */
-  fileNameRegex: z.string().nullable().optional(),
+  /**
+   * Matches the file name or the path of a file, not the address of a stream or a disc. Rust `regex`
+   * syntax (no lookaround); an invalid pattern makes the command fail.
+   */
+  fileRegex: z.string().nullable().optional(),
   /** RFC 3339 with any offset; the frontend sends `toISOString()`. */
   fromDate: z.string().nullable().optional(),
   toDate: z.string().nullable().optional(),
@@ -59,6 +62,10 @@ export type PageRequest = z.infer<typeof pageRequestSchema>
 export const periodSchema = z.enum(['year', 'month', 'day'])
 export type Period = z.infer<typeof periodSchema>
 
+/** `name`: folders with the same name in different places are one group. */
+export const folderGroupingSchema = z.enum(['fullPath', 'name'])
+export type FolderGrouping = z.infer<typeof folderGroupingSchema>
+
 export const sortDirectionSchema = z.enum(['asc', 'desc'])
 
 /** Column names equal the response field names, so they double as table column ids. */
@@ -80,8 +87,19 @@ export const filesSortColumnSchema = z.enum([
 ])
 export type FilesSortColumn = z.infer<typeof filesSortColumnSchema>
 
+export const foldersSortColumnSchema = z.enum([
+  'folder',
+  'fileCount',
+  'count',
+  'totalScrobbleDuration',
+])
+export type FoldersSortColumn = z.infer<typeof foldersSortColumnSchema>
+
 export const historySortSchema = z.object({ column: historySortColumnSchema, direction: sortDirectionSchema })
 export type HistorySort = z.infer<typeof historySortSchema>
 
 export const filesSortSchema = z.object({ column: filesSortColumnSchema, direction: sortDirectionSchema })
 export type FilesSort = z.infer<typeof filesSortSchema>
+
+export const foldersSortSchema = z.object({ column: foldersSortColumnSchema, direction: sortDirectionSchema })
+export type FoldersSort = z.infer<typeof foldersSortSchema>

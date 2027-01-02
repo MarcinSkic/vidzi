@@ -2,7 +2,7 @@ import type { DateValue } from '@internationalized/date'
 import type { Filters } from '@/types/query'
 import { useTimeoutFn } from '@vueuse/core'
 import { shallowRef } from 'vue'
-import { toFilters } from '@/lib/filters'
+import { escapeForRegex, toFilters } from '@/lib/filters'
 
 /** A typed regex is applied after a pause this long. */
 export const TYPING_PAUSE_MS = 400
@@ -12,7 +12,7 @@ export const TYPING_PAUSE_MS = 400
  * events; watchers would apply once per cleared field on `reset`.
  */
 export function useFiltersForm(apply: (filters: Filters) => Promise<void>) {
-  const fileNameRegex = shallowRef('')
+  const fileRegex = shallowRef('')
   const fromDay = shallowRef<DateValue | undefined>()
   const toDay = shallowRef<DateValue | undefined>()
   const excludeImported = shallowRef(false)
@@ -24,7 +24,7 @@ export function useFiltersForm(apply: (filters: Filters) => Promise<void>) {
   async function applyNow(): Promise<void> {
     typingPause.stop()
     await apply(toFilters({
-      fileNameRegex: fileNameRegex.value,
+      fileRegex: fileRegex.value,
       fromDay: fromDay.value,
       toDay: toDay.value,
       excludeImported: excludeImported.value,
@@ -42,8 +42,14 @@ export function useFiltersForm(apply: (filters: Filters) => Promise<void>) {
     await applyNow()
   }
 
+  /** Only the plays of this file; the other fields stay. Resolves when that has ended. */
+  async function setFileName(fileName: string): Promise<void> {
+    fileRegex.value = `^${escapeForRegex(fileName)}$`
+    await applyNow()
+  }
+
   function reset(): void {
-    fileNameRegex.value = ''
+    fileRegex.value = ''
     fromDay.value = undefined
     toDay.value = undefined
     excludeImported.value = false
@@ -51,13 +57,14 @@ export function useFiltersForm(apply: (filters: Filters) => Promise<void>) {
   }
 
   return {
-    fileNameRegex,
+    fileRegex,
     fromDay,
     toDay,
     excludeImported,
     applyNow,
     applyAfterTyping,
     setDays,
+    setFileName,
     reset,
   }
 }

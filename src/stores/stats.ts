@@ -1,11 +1,11 @@
 import type { CalendarDate } from '@internationalized/date'
 import type { PaginationState, SortingState } from '@tanstack/vue-table'
 import type { Measure } from '@/lib/measure'
-import type { Filters, PageRequest, Period, ScrobbleChanges, ScrobbleTarget } from '@/types/query'
-import type { FilesPage, ScrobblesByPeriod, ScrobblesPage, TotalTime } from '@/types/scrobbles'
+import type { Filters, FolderGrouping, PageRequest, Period, ScrobbleChanges, ScrobbleTarget } from '@/types/query'
+import type { FilesPage, FoldersPage, ScrobblesByPeriod, ScrobblesPage, TotalTime } from '@/types/scrobbles'
 import { getLocalTimeZone, today } from '@internationalized/date'
 import { defineStore } from 'pinia'
-import { computed, ref, shallowRef } from 'vue'
+import { computed, ref, shallowRef, watch } from 'vue'
 import { toast } from 'vue-sonner'
 import { useLiveRefresh } from '@/composables/useLiveRefresh'
 import { errorMessage } from '@/lib/errors'
@@ -14,12 +14,14 @@ import { MEASURE_COLUMN, measureSchema } from '@/lib/measure'
 import { chartRange, periodLevel } from '@/lib/periods'
 import { readStored, writeStored } from '@/lib/storage'
 import { toSortArg } from '@/lib/tableSort'
-import { checkFileNameRegex, deleteScrobbles as deleteSaved, getScrobbles, getScrobblesByFile, getScrobblesByPeriod, getTotalTime, logError, updateScrobbles } from '@/services/tauri'
-import { filesSortColumnSchema, historySortColumnSchema } from '@/types/query'
+import { checkFileRegex, deleteScrobbles as deleteSaved, getScrobbles, getScrobblesByFile, getScrobblesByFolder, getScrobblesByPeriod, getTotalTime, logError, updateScrobbles } from '@/services/tauri'
+import { filesSortColumnSchema, folderGroupingSchema, foldersSortColumnSchema, historySortColumnSchema } from '@/types/query'
+import { useThumbnailsStore } from './thumbnails'
 
 export const PAGE_SIZE = 100
 
 const MEASURE_STORAGE_KEY = 'measure'
+const FOLDER_GROUPING_STORAGE_KEY = 'folderGrouping'
 
 // The backend's default, shown in the header so the sort arrow matches the data.
 const DEFAULT_HISTORY_SORTING: SortingState = [
@@ -47,6 +49,20 @@ function lastPageIfPastEnd(pagination: PaginationState, page: { items: unknown[]
   }
 }
 
+/** A sorting by the other measure changed to this one; `null` when it is sorted by anything else. */
+function sortingByMeasure(sorting: SortingState, measure: Measure): SortingState | null {
+  const sorted = sorting[0]
+  const column = MEASURE_COLUMN[measure]
+  const isSortedByOtherMeasure = sorted !== undefined
+    && sorted.id !== column
+    && Object.values<string>(MEASURE_COLUMN).includes(sorted.id)
+  return isSortedByOtherMeasure
+    ? [
+        { id: column, desc: sorted.desc },
+      ]
+    : null
+}
+
 /** Everything that decides which rows are shown. */
 interface StatsQuery {
   filters: Filters
@@ -54,6 +70,9 @@ interface StatsQuery {
   historySorting: SortingState
   filesPagination: PaginationState
   filesSorting: SortingState
+  folderGrouping: FolderGrouping
+  foldersPagination: PaginationState
+  foldersSorting: SortingState
 }
 
 /** The data of the chart and what it was loaded for, so the bars always match their labels. */
@@ -64,10 +83,11 @@ export interface LoadedPeriods extends ScrobblesByPeriod {
   today: CalendarDate
 }
 
-type Part = 'history' | 'files' | 'totalTime' | 'periods'
+type Part = 'history' | 'files' | 'folders' | 'totalTime' | 'periods'
 const ALL_PARTS: Part[] = [
   'history',
   'files',
+  'folders',
   'totalTime',
   'periods',
 ]
@@ -79,9 +99,15 @@ interface PendingLoad {
   isUserAction: boolean
 }
 
-/** Filters + the current pages of History and Files + total time + the chart, refreshed live. */
+/** One of them is `null`. */
+interface FoldersResult {
+  page: FoldersPage | null
+  error: string | null
+}
+
+/** Filters + the current pages of History, Files and Folders + total time + the chart, refreshed live. */
 export const useStatsStore = defineStore('stats', () => {
-  /** What the bars in Files and in the chart show. */
+  /** What the bars in Files, in Folders and in the chart show. */
   const measure = ref<Measure>(measureSchema.catch('plays').parse(readStored(MEASURE_STORAGE_KEY)))
 
   /**
@@ -97,10 +123,20 @@ export const useStatsStore = defineStore('stats', () => {
     filesSorting: [
       { id: MEASURE_COLUMN[measure.value], desc: true },
     ],
+    folderGrouping: folderGroupingSchema.catch('fullPath').parse(readStored(FOLDER_GROUPING_STORAGE_KEY)),
+    foldersPagination: firstPage(),
+    foldersSorting: [
+      { id: MEASURE_COLUMN[measure.value], desc: true },
+    ],
   })
+  // Only once its rows are shown, so a choice that could not be loaded does not come back later.
+  watch(() => query.value.folderGrouping, grouping => writeStored(FOLDER_GROUPING_STORAGE_KEY, grouping))
 
   const history = ref<ScrobblesPage>({ items: [], total: 0, days: [] })
   const files = ref<FilesPage>({ items: [], total: 0 })
+  const folders = ref<FoldersPage>({ items: [], total: 0, withoutFolder: 0 })
+  /** Why `folders` are not those of the query; the other parts were loaded without them. */
+  const foldersError = ref<string | null>(null)
   const totalTime = ref<TotalTime | null>(null)
   // Shallow, because `ref` would lose the type of `CalendarDate`.
   const periods = shallowRef<LoadedPeriods | null>(null)
@@ -108,7 +144,7 @@ export const useStatsStore = defineStore('stats', () => {
   const pendingLoads = ref(0)
   const isLoading = computed(() => pendingLoads.value > 0)
   const loadError = ref<string | null>(null)
-  const fileNameRegexError = ref<string | null>(null)
+  const fileRegexError = ref<string | null>(null)
 
   // Every load gets a number and only the latest one may change the state, so a slow older
   // response (fast paging) can neither overwrite newer data nor report a stale error.
@@ -128,6 +164,30 @@ export const useStatsStore = defineStore('stats', () => {
       toast.error(message)
   }
 
+  /**
+   * A failure of Folders must not hold back the other parts. Only when nothing else is loaded does it
+   * reject, and then the previous folders stay, as with any other list.
+   */
+  async function loadFolders(next: StatsQuery, isOnlyPart: boolean): Promise<FoldersResult> {
+    try {
+      const page = await getScrobblesByFolder(
+        next.filters,
+        next.folderGrouping,
+        toPageRequest(next.foldersPagination),
+        toSortArg(next.foldersSorting, foldersSortColumnSchema.options),
+      )
+      return { page, error: null }
+    }
+    catch (error) {
+      if (isOnlyPart)
+        throw error
+      return {
+        page: null,
+        error: errorMessage(error),
+      }
+    }
+  }
+
   async function load(changes: Partial<StatsQuery>, changedParts: Part[], isChangeByUser: boolean): Promise<void> {
     // A load still in flight is superseded, so this one takes over its changes and its parts.
     // Otherwise e.g. a sort clicked while new filters load would bring the old filters back.
@@ -144,12 +204,15 @@ export const useStatsStore = defineStore('stats', () => {
     const localToday = today(getLocalTimeZone())
     const level = periodLevel(chartRange(next.filters, localToday))
     try {
-      const [historyPage, filesPage, total, byPeriod] = await Promise.all([
+      const [historyPage, filesPage, foldersResult, total, byPeriod] = await Promise.all([
         parts.includes('history')
           ? getScrobbles(next.filters, toPageRequest(next.historyPagination), toSortArg(next.historySorting, historySortColumnSchema.options))
           : null,
         parts.includes('files')
           ? getScrobblesByFile(next.filters, toPageRequest(next.filesPagination), toSortArg(next.filesSorting, filesSortColumnSchema.options))
+          : null,
+        parts.includes('folders')
+          ? loadFolders(next, parts.length === 1)
           : null,
         parts.includes('totalTime')
           ? getTotalTime(next.filters)
@@ -162,11 +225,21 @@ export const useStatsStore = defineStore('stats', () => {
         return
 
       pendingLoad = null
-      query.value = next
+      // Without its rows a new grouping is neither shown in the switch nor stored.
+      query.value = foldersResult && foldersResult.error !== null
+        ? { ...next, folderGrouping: query.value.folderGrouping }
+        : next
       if (historyPage)
         history.value = historyPage
       if (filesPage)
         files.value = filesPage
+      if (foldersResult) {
+        foldersError.value = foldersResult.error
+        if (foldersResult.page)
+          folders.value = foldersResult.page
+        if (foldersResult.error !== null)
+          logError(`Loading folders failed: ${foldersResult.error}`)
+      }
       if (total)
         totalTime.value = total
       if (byPeriod) {
@@ -181,11 +254,13 @@ export const useStatsStore = defineStore('stats', () => {
 
       const historyPagination = historyPage && lastPageIfPastEnd(next.historyPagination, historyPage)
       const filesPagination = filesPage && lastPageIfPastEnd(next.filesPagination, filesPage)
-      if (historyPagination || filesPagination) {
+      const foldersPagination = foldersResult?.page && lastPageIfPastEnd(next.foldersPagination, foldersResult.page)
+      if (historyPagination || filesPagination || foldersPagination) {
         await load({
           ...(historyPagination && { historyPagination }),
           ...(filesPagination && { filesPagination }),
-        }, ['history', 'files'], isUserAction)
+          ...(foldersPagination && { foldersPagination }),
+        }, ['history', 'files', 'folders'], isUserAction)
       }
     }
     catch (error) {
@@ -209,6 +284,8 @@ export const useStatsStore = defineStore('stats', () => {
   /** Resolves with the number of changed scrobbles. */
   async function editScrobbles(target: ScrobbleTarget, changes: ScrobbleChanges): Promise<number> {
     const count = await updateScrobbles(target, changes)
+    // With another path the same scrobble has another picture.
+    useThumbnailsStore().reloadAll()
     await refresh()
     return count
   }
@@ -220,18 +297,18 @@ export const useStatsStore = defineStore('stats', () => {
     return count
   }
 
-  /** An invalid regex only sets `fileNameRegexError`; the query and the data stay as they are. */
+  /** An invalid regex only sets `fileRegexError`; the query and the data stay as they are. */
   async function applyFilters(next: Filters): Promise<void> {
     const check = ++latestCheck
     let regexError: string | null = null
-    if (next.fileNameRegex) {
+    if (next.fileRegex) {
       try {
-        regexError = await checkFileNameRegex(next.fileNameRegex)
+        regexError = await checkFileRegex(next.fileRegex)
       }
       catch (error) {
         if (check === latestCheck) {
           // It was about an earlier regex.
-          fileNameRegexError.value = null
+          fileRegexError.value = null
           reportFailure(error, true)
         }
         return
@@ -239,14 +316,14 @@ export const useStatsStore = defineStore('stats', () => {
       if (check !== latestCheck)
         return
     }
-    fileNameRegexError.value = regexError
+    fileRegexError.value = regexError
     if (regexError !== null)
       return
 
     // Enter or Reset without a change must not go back to the first page. After a failure the same
     // filters do load again, as a retry.
     const current = (pendingLoad?.query ?? query.value).filters
-    if (loadError.value === null && areFiltersEqual(next, current))
+    if (loadError.value === null && foldersError.value === null && areFiltersEqual(next, current))
       return
 
     // New filters change every list, so all of them reload, from the first page.
@@ -254,6 +331,7 @@ export const useStatsStore = defineStore('stats', () => {
       filters: next,
       historyPagination: firstPage(),
       filesPagination: firstPage(),
+      foldersPagination: firstPage(),
     }, ALL_PARTS, true)
   }
 
@@ -294,7 +372,31 @@ export const useStatsStore = defineStore('stats', () => {
     }, ['files'], true)
   }
 
-  /** Files sorted by one measure become sorted by the other; any other sorting stays. */
+  async function setFoldersPagination(next: PaginationState): Promise<void> {
+    // As with new filters: the pager still belongs to the folders grouped the old way.
+    const isGroupingChanging = pendingLoad !== null && pendingLoad.query.folderGrouping !== query.value.folderGrouping
+    await load({
+      foldersPagination: isGroupingChanging
+        ? firstPage()
+        : pageToLoad(next),
+    }, ['folders'], true)
+  }
+
+  async function setFoldersSorting(next: SortingState): Promise<void> {
+    await load({
+      foldersSorting: next,
+      foldersPagination: firstPage(),
+    }, ['folders'], true)
+  }
+
+  async function setFolderGrouping(next: FolderGrouping): Promise<void> {
+    await load({
+      folderGrouping: next,
+      foldersPagination: firstPage(),
+    }, ['folders'], true)
+  }
+
+  /** Files and Folders sorted by one measure become sorted by the other; any other sorting stays. */
   async function setMeasure(next: Measure): Promise<void> {
     if (next === measure.value)
       return
@@ -302,16 +404,26 @@ export const useStatsStore = defineStore('stats', () => {
     writeStored(MEASURE_STORAGE_KEY, next)
 
     // A sort still loading is the one the user sees next, so it decides.
-    const sorted = (pendingLoad?.query ?? query.value).filesSorting[0]
-    const column = MEASURE_COLUMN[next]
-    const isSortedByOtherMeasure = sorted !== undefined
-      && sorted.id !== column
-      && Object.values<string>(MEASURE_COLUMN).includes(sorted.id)
-    if (!isSortedByOtherMeasure)
+    const current = pendingLoad?.query ?? query.value
+    const filesSorting = sortingByMeasure(current.filesSorting, next)
+    const foldersSorting = sortingByMeasure(current.foldersSorting, next)
+    const parts: Part[] = []
+    if (filesSorting)
+      parts.push('files')
+    if (foldersSorting)
+      parts.push('folders')
+    if (parts.length === 0)
       return
-    await setFilesSorting([
-      { id: column, desc: sorted.desc },
-    ])
+    await load({
+      ...(filesSorting && {
+        filesSorting,
+        filesPagination: firstPage(),
+      }),
+      ...(foldersSorting && {
+        foldersSorting,
+        foldersPagination: firstPage(),
+      }),
+    }, parts, true)
   }
 
   const liveRefresh = useLiveRefresh({
@@ -332,12 +444,17 @@ export const useStatsStore = defineStore('stats', () => {
     files,
     filesPagination: computed(() => query.value.filesPagination),
     filesSorting: computed(() => query.value.filesSorting),
+    folders,
+    foldersError,
+    folderGrouping: computed(() => query.value.folderGrouping),
+    foldersPagination: computed(() => query.value.foldersPagination),
+    foldersSorting: computed(() => query.value.foldersSorting),
     totalTime,
     periods,
     measure,
     isLoading,
     loadError,
-    fileNameRegexError,
+    fileRegexError,
     start,
     refresh,
     editScrobbles,
@@ -347,6 +464,9 @@ export const useStatsStore = defineStore('stats', () => {
     setHistorySorting,
     setFilesPagination,
     setFilesSorting,
+    setFoldersPagination,
+    setFoldersSorting,
+    setFolderGrouping,
     setMeasure,
   }
 })

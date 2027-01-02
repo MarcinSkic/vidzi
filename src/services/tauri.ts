@@ -4,21 +4,24 @@
 
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import type { AnilistEntry, DiscordConfig, FolderForm, FolderPreview } from '@/types/discord'
-import type { FilesSort, Filters, HistorySort, PageRequest, Period, ScrobbleChanges, ScrobbleTarget } from '@/types/query'
-import type { FilesPage, ScrobblesByPeriod, ScrobblesPage, TargetSummary, TotalTime } from '@/types/scrobbles'
+import type { FilesSort, Filters, FolderGrouping, FoldersSort, HistorySort, PageRequest, Period, ScrobbleChanges, ScrobbleTarget } from '@/types/query'
+import type { FilesPage, FoldersPage, ScrobblesByPeriod, ScrobblesPage, TargetSummary, TotalTime } from '@/types/scrobbles'
 import type { Status } from '@/types/status'
 import type { UpdateStatus } from '@/types/update'
 import { getName } from '@tauri-apps/api/app'
-import { invoke } from '@tauri-apps/api/core'
+import { convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
 import { error as logErrorToFile } from '@tauri-apps/plugin-log'
 import { z } from 'zod'
 import { anilistEntrySchema, discordConfigSchema, folderPreviewSchema } from '@/types/discord'
-import { filesPageSchema, scrobblesByPeriodSchema, scrobblesPageSchema, targetSummarySchema, totalTimeSchema } from '@/types/scrobbles'
+import { filesPageSchema, foldersPageSchema, scrobblesByPeriodSchema, scrobblesPageSchema, targetSummarySchema, totalTimeSchema } from '@/types/scrobbles'
 import { statusSchema } from '@/types/status'
 import { updateStatusSchema } from '@/types/update'
+
+/** The protocol in `thumbnails.rs`. */
+const THUMBNAIL_PROTOCOL = 'thumb'
 
 const STATUS_CHANGED_EVENT = 'status-changed'
 const SCROBBLES_CHANGED_EVENT = 'scrobbles-changed'
@@ -109,6 +112,28 @@ export async function getScrobblesByFile(filters: Filters, page: PageRequest, so
   return filesPageSchema.parse(await invoke<unknown>('get_scrobbles_by_file', { filters, page, sort }))
 }
 
+export async function getScrobblesByFolder(
+  filters: Filters,
+  grouping: FolderGrouping,
+  page: PageRequest,
+  sort: FoldersSort | null,
+): Promise<FoldersPage> {
+  return foldersPageSchema.parse(await invoke<unknown>('get_scrobbles_by_folder', {
+    filters,
+    grouping,
+    page,
+    sort,
+  }))
+}
+
+/**
+ * The address of the picture of a scrobble, for `<img>`. Another `version` makes the window ask again:
+ * a picture it already shows is otherwise reused without a question. Rust ignores it.
+ */
+export function thumbnailUrl(scrobbleId: string, version: number): string {
+  return `${convertFileSrc(scrobbleId, THUMBNAIL_PROTOCOL)}?v=${version}`
+}
+
 export async function getTotalTime(filters: Filters): Promise<TotalTime> {
   return totalTimeSchema.parse(await invoke<unknown>('get_total_time', { filters }))
 }
@@ -117,9 +142,9 @@ export async function getScrobblesByPeriod(filters: Filters, period: Period): Pr
   return scrobblesByPeriodSchema.parse(await invoke<unknown>('get_scrobbles_by_period', { filters, period }))
 }
 
-/** What is wrong with a file name regex; `null` when it is valid. */
-export async function checkFileNameRegex(pattern: string): Promise<string | null> {
-  return z.string().nullable().parse(await invoke<unknown>('check_file_name_regex', { pattern }))
+/** What is wrong with a regex for paths and file names; `null` when it is valid. */
+export async function checkFileRegex(pattern: string): Promise<string | null> {
+  return z.string().nullable().parse(await invoke<unknown>('check_file_regex', { pattern }))
 }
 
 /** How many scrobbles `updateScrobbles` or `deleteScrobbles` would reach. */

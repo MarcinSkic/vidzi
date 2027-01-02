@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { canBeLocation, fileNameOf, fileUrlToPath, foldersOf, isFileInFolder, isSamePath } from '../paths'
+import { canBeLocation, fileNameOf, fileUrlToPath, foldersOf, isFileInFolder, isSamePath, splitLastName } from '../paths'
 
 // The cases of the tests in `discord/presence.rs`, which has to give the same answers.
 
@@ -113,6 +113,19 @@ describe('foldersOf', () => {
 })
 
 // The cases of the tests in `media_source.rs`.
+describe('splitLastName', () => {
+  it.each([
+    ['F:\\Anime\\Show', 'F:\\Anime', '\\Show'],
+    ['F:\\Anime', 'F:', '\\Anime'],
+    ['\\\\nas\\films', '\\\\nas', '\\films'],
+    ['F:\\', '', 'F:\\'],
+    ['Show', '', 'Show'],
+    ['', '', ''],
+  ])('%s', (path, parent, name) => {
+    expect(splitLastName(path)).toEqual({ parent, name })
+  })
+})
+
 describe('fileUrlToPath', () => {
   it.each([
     ['file:///F:/a%20b.mkv', 'F:\\a b.mkv'],

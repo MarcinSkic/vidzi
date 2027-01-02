@@ -13,6 +13,13 @@ export function scrobbleLines(scrobble: ScrobbleModel, discord: ShownOnDiscord |
   }
 }
 
+/** Whose picture to show next to a scrobble in History; `null` when Rust would have none for it. */
+export function thumbnailIdOf(scrobble: ScrobbleModel): string | null {
+  return scrobble.source === 'file' && scrobble.location !== null
+    ? scrobble.id
+    : null
+}
+
 /** 0–100, or `null` while the length is unknown. */
 export function progressPercent(watched: number | null, total: number | null): number | null {
   if (watched === null || total === null || total <= 0)

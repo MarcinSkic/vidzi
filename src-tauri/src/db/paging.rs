@@ -60,7 +60,7 @@ impl SortDirection {
 }
 
 /// A sort column plus direction. `C` is the column enum of one table
-/// (`HistoryColumn` or `FilesColumn` in `scrobbles.rs`), so each table accepts only its own
+/// (`HistoryColumn`, `FilesColumn` or `FoldersColumn` in `scrobbles.rs`), so each table accepts only its own
 /// columns — anything else is rejected by serde before it gets near SQL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]

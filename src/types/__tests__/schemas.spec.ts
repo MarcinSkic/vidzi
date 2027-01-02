@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { historySortColumnSchema } from '../query'
-import { filesPageSchema, scrobblesByPeriodSchema, scrobblesPageSchema, totalTimeSchema } from '../scrobbles'
+import { foldersSortColumnSchema, historySortColumnSchema } from '../query'
+import { filesPageSchema, foldersPageSchema, scrobblesByPeriodSchema, scrobblesPageSchema, totalTimeSchema } from '../scrobbles'
 import { statusSchema } from '../status'
 
 const scrobble = {
@@ -215,11 +215,12 @@ describe('filesPageSchema', () => {
       totalScrobbleDuration: 1234.5,
       repeatCount: 0,
       count: 3,
+      thumbnailScrobbleId: null,
     }
     expect(filesPageSchema.safeParse({
       items: [
         row,
-        { ...row, duration: 1439.67 },
+        { ...row, duration: 1439.67, thumbnailScrobbleId: scrobble.id },
       ],
       total: 2,
     }).success).toBe(true)
@@ -232,12 +233,38 @@ describe('filesPageSchema', () => {
       totalScrobbleDuration: 10,
       repeatCount: 0,
       count: 1.5,
+      thumbnailScrobbleId: null,
     }
     expect(filesPageSchema.safeParse({
       items: [row],
       total: 1,
       days: [],
     }).success).toBe(false)
+  })
+})
+
+describe('foldersPageSchema', () => {
+  const page = {
+    items: [
+      {
+        folder: 'F:\\Anime',
+        fileCount: 2,
+        count: 3,
+        totalScrobbleDuration: 1234.5,
+        thumbnailScrobbleId: scrobble.id,
+      },
+    ],
+    total: 1,
+    withoutFolder: 4,
+  }
+
+  it('accepts a page, also without folders', () => {
+    expect(foldersPageSchema.parse(page)).toEqual(page)
+    expect(foldersPageSchema.safeParse({ items: [], total: 0, withoutFolder: 0 }).success).toBe(true)
+  })
+
+  it('rejects a page without the number of scrobbles in no folder', () => {
+    expect(foldersPageSchema.safeParse({ ...page, withoutFolder: undefined }).success).toBe(false)
   })
 })
 
@@ -282,6 +309,15 @@ describe('sort column schemas', () => {
       'title',
       'videoDuration',
       'scrobbleDuration',
+    ])
+  })
+
+  it('list exactly the backend folder columns', () => {
+    expect(foldersSortColumnSchema.options).toEqual([
+      'folder',
+      'fileCount',
+      'count',
+      'totalScrobbleDuration',
     ])
   })
 })
