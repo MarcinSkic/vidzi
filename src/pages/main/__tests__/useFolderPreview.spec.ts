@@ -10,6 +10,7 @@ const initialForm: FolderForm = {
   nameRegex: 'E(\\d+)',
   line1: '{{ file }}',
   line2: '',
+  thumbnailSource: null,
 }
 
 const valid: FolderPreview = {

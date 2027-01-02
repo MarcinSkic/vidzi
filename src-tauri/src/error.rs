@@ -25,6 +25,31 @@ pub enum AppError {
         reason: String,
     },
 
+    /// A value from the window that the app would not start with.
+    #[error("{0}")]
+    InvalidSetting(String),
+
+    /// This and the five below: a `dbPath` chosen in the window. Without the path, so that it cannot
+    /// get into the log.
+    #[error("this is not a full path of a file (such as D:\\Vidzi\\tracker.db)")]
+    InvalidDbPath,
+
+    #[error("this is a folder, the database has to be a file")]
+    DbPathIsFolder,
+
+    #[error("the folder of this file does not exist")]
+    DbFolderNotFound,
+
+    #[error("this file is not a Vidzi database")]
+    NotVidziDatabase,
+
+    #[error("this database comes from a newer version of Vidzi")]
+    NewerSchema,
+
+    /// Errors of the system about a file do not name it, so this has no path either.
+    #[error("Vidzi cannot write to this file or folder: {0}")]
+    DbPathNotWritable(std::io::Error),
+
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 

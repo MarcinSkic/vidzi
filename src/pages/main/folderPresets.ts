@@ -28,7 +28,7 @@ export const FOLDER_PRESETS: FolderPreset[] = [
   },
 ]
 
-export type FolderTexts = Omit<FolderForm, 'anilist'>
+export type FolderTexts = Pick<FolderForm, 'nameRegex' | 'line1' | 'line2'>
 
 /**
  * Fills in the fields of one open form. It remembers the pattern that a preset has replaced, so that

@@ -26,7 +26,7 @@ use crate::discord::preview::FolderPreview;
 use crate::discord::state::{self, DiscordState};
 use crate::error::AppError;
 use crate::paths::AppDirs;
-use crate::settings::LoadedSettings;
+use crate::settings::{self, SettingsChange, SettingsState, SettingsView};
 use crate::status::{Status, StatusState};
 use crate::updater::{self, UpdateStatus, UpdaterState};
 
@@ -278,18 +278,31 @@ pub async fn import_csv(app: AppHandle, path: PathBuf) -> Result<usize, AppError
     Ok(count)
 }
 
-/// Opens the folder of the database in use in Explorer — the `dbPath` one if set, so the user
-/// finds the file the app really writes to.
+/// The settings; later changes arrive as the `settings-changed` event, also those made by the
+/// command below.
+#[tauri::command]
+pub fn get_settings(settings: State<'_, SettingsState>) -> SettingsView {
+    settings.snapshot()
+}
+
+/// Saves one key in `settings.json`. After an error nothing has changed.
+#[tauri::command]
+pub async fn save_setting(app: AppHandle, change: SettingsChange) -> Result<(), AppError> {
+    settings::save_change(&app, change).await
+}
+
+/// Opens the folder of the database in use in Explorer — the one opened at start-up, also after
+/// `dbPath` was changed, so the user finds the file the app really writes to.
 #[tauri::command]
 pub fn open_data_dir(
     dirs: State<'_, AppDirs>,
-    loaded: State<'_, LoadedSettings>,
+    settings: State<'_, SettingsState>,
 ) -> Result<(), AppError> {
-    let db_file = db::db_path(&loaded.settings, &dirs.default_db_file());
+    let db_file = settings.active_db_path();
     // `absolute` makes a relative `dbPath` usable and turns `/` into `\`, which Explorer needs;
     // the file exists (the app opened it), so it has a parent.
-    let db_file = std::path::absolute(&db_file).map_err(|source| AppError::File {
-        path: db_file.clone(),
+    let db_file = std::path::absolute(db_file).map_err(|source| AppError::File {
+        path: db_file.to_path_buf(),
         source,
     })?;
     let dir = db_file.parent().unwrap_or(dirs.data.as_path());

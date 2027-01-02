@@ -18,6 +18,7 @@ describe('isMessageShown', () => {
 describe('isNothingScrobbledShown', () => {
   it.each([
     ['Nothing is playing', false],
+    ['No player is tracked', false],
     ['Can\'t connect to VLC: incorrect password', true],
     ['mpv is loading a file', true],
   ])('%s -> %s', (message, expected) => {

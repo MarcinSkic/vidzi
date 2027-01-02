@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { thumbnailSourceSchema } from './settings'
 
 /** An anime on AniList. The Rust side is `AnilistEntry` in `anilist.rs`. */
 export const anilistEntrySchema = z.object({
@@ -19,6 +20,8 @@ export const discordFolderSchema = z.object({
   line1: z.string(),
   /** Empty = no second line. */
   line2: z.string(),
+  /** The picture of its files in the lists of the window. `null` = as in the settings. */
+  thumbnailSource: thumbnailSourceSchema.nullable(),
 })
 export type DiscordFolder = z.infer<typeof discordFolderSchema>
 

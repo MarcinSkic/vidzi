@@ -15,6 +15,7 @@ const config: DiscordConfig = {
       nameRegex: '',
       line1: '{{ file }}',
       line2: '',
+      thumbnailSource: null,
     },
   ],
   files: [

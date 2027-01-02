@@ -5,7 +5,6 @@
 use std::cmp::Reverse;
 
 use chrono::{DateTime, Utc};
-use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::engine::{Effect, Engine, EngineSettings, StatusUpdate};
 use super::untracked::{TrackedWindows, Untracked};
@@ -18,6 +17,9 @@ use crate::processes::PlayerProcesses;
 /// The message while no window has anything open, whichever player it is (see [`Tracker::shown`]).
 /// `StatusCard.vue` (`statusMessages.ts`) matches this text.
 pub const NOTHING_PLAYING: &str = "Nothing is playing";
+
+/// The message while both players are turned off in the settings.
+pub const NO_PLAYER_TRACKED: &str = "No player is tracked";
 
 /// Something that is polled on its own and has its own engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +137,13 @@ pub struct Tracker {
     /// Counts the changes of activity, for [`Source::since`].
     changes: u64,
     untracked: Untracked,
+    /// Which players are turned on in the settings. The events of the others do not come here at all,
+    /// see `sources.rs`.
+    track_vlc: bool,
+    track_mpv: bool,
+    /// Nothing has come since a player was turned on or off. The status shown until then may be of a
+    /// source that is gone, so it must not stay.
+    is_status_outdated: bool,
 }
 
 impl Tracker {
@@ -145,15 +154,62 @@ impl Tracker {
             queue: WriteQueue::new(),
             changes: 0,
             untracked: Untracked::default(),
+            track_vlc: true,
+            track_mpv: true,
+            is_status_outdated: false,
+        }
+    }
+
+    /// Counts from the next poll on.
+    pub fn set_settings(&mut self, settings: EngineSettings) {
+        self.settings = settings;
+    }
+
+    /// Which players are turned on. One that has just been turned off ends like a closed one: the
+    /// watched time of its scrobbles is stored, and nothing about it is shown any more.
+    pub fn set_tracked(&mut self, track_vlc: bool, track_mpv: bool) {
+        if track_vlc == self.track_vlc && track_mpv == self.track_mpv {
+            return;
+        }
+        self.track_vlc = track_vlc;
+        self.track_mpv = track_mpv;
+        self.is_status_outdated = true;
+        for player in [Player::Vlc, Player::Mpv] {
+            if self.is_tracked(player) {
+                continue;
+            }
+            self.untracked.forget(player);
+            for source in &mut self.sources {
+                if source.id.player() == player {
+                    // `shutdown` gives at most a watched time, never a status.
+                    enqueue(&mut self.queue, source.engine.shutdown());
+                }
+            }
+            self.sources.retain(|source| source.id.player() != player);
+        }
+    }
+
+    fn is_tracked(&self, player: Player) -> bool {
+        match player {
+            Player::Vlc => self.track_vlc,
+            Player::Mpv => self.track_mpv,
         }
     }
 
     pub fn handle(&mut self, event: Event) {
+        self.is_status_outdated = false;
         match event {
             Event::Poll { source, at, poll } => self.handle_poll(source, at, poll),
             Event::VlcWindowConnected(number) => self.add_vlc_window(number),
             Event::MpvWindows { any } => self.untracked.mpv_pipes_changed(any),
-            Event::Processes(processes) => {
+            Event::Processes(mut processes) => {
+                // One that is turned off is not tracked on purpose.
+                if !self.track_vlc {
+                    processes.vlc = 0;
+                }
+                if !self.track_mpv {
+                    processes.mpv = 0;
+                }
                 self.untracked.check(processes, self.tracked_windows());
             }
         }
@@ -275,8 +331,17 @@ impl Tracker {
     /// When that source has nothing open, no other has either, as they come later. Then its
     /// message ("VLC is disabled", "Nothing is playing in mpv") would name one of the players for
     /// no reason, so a general one replaces it. Problems the user has to fix keep theirs.
+    ///
+    /// Without any source there is a general message too, when a player is turned off: mpv alone has
+    /// sources only while it is open, so nothing else would replace the last status.
     pub fn shown(&self) -> Option<StatusUpdate> {
-        let source = self.most_important_first().into_iter().next()?;
+        if !self.track_vlc && !self.track_mpv {
+            return Some(only_message(NO_PLAYER_TRACKED));
+        }
+        let Some(source) = self.most_important_first().into_iter().next() else {
+            let is_general = !self.track_vlc || self.is_status_outdated;
+            return is_general.then(|| only_message(NOTHING_PLAYING));
+        };
         // `most_important_first` keeps only sources with a status, so this is always `Some`.
         let mut status = source.status.clone()?;
         if source.has_nothing_open {
@@ -341,18 +406,28 @@ impl Tracker {
         self.untracked.warnings()
     }
 
-    /// The app is closing: takes in what still waits in the channel and stores the watched time
-    /// of every source (B2a). Closing the channel also ends the polling tasks: their next send
-    /// fails.
-    pub fn finish(&mut self, events: &mut UnboundedReceiver<Event>) {
-        events.close();
-        while let Ok(event) = events.try_recv() {
+    /// The app is closing: takes in the events that still waited and stores the watched time of every
+    /// source (B2a).
+    pub fn finish(&mut self, waiting: Vec<Event>) {
+        for event in waiting {
             self.handle(event);
         }
         for source in &mut self.sources {
             // `shutdown` gives at most a watched time, never a status.
             enqueue(&mut self.queue, source.engine.shutdown());
         }
+    }
+}
+
+/// A status that is not about any file.
+fn only_message(message: &str) -> StatusUpdate {
+    StatusUpdate {
+        message: message.to_string(),
+        current_scrobble: None,
+        scrobble_duration: 0.0,
+        total_duration: None,
+        current_scrobble_saved: false,
+        position: None,
     }
 }
 
@@ -372,7 +447,6 @@ pub(super) fn enqueue(queue: &mut WriteQueue, effects: Vec<Effect>) -> Vec<Statu
 #[cfg(test)]
 pub(super) mod tests {
     use chrono::TimeDelta;
-    use tokio::sync::mpsc;
 
     use super::*;
     use crate::db::scrobbles::Scrobble;
@@ -640,20 +714,19 @@ pub(super) mod tests {
 
     #[test]
     fn finish_takes_in_waiting_events_and_flushes_every_source() {
-        let (sender, mut events) = mpsc::unbounded_channel();
+        let mut waiting = Vec::new();
         let mut tracker = Tracker::new(settings());
-        // All of it still waits in the channel, e.g. because the database was locked.
+        // All of it still waits, e.g. because the database was locked.
         for second in 0..=50 {
             for (source, file) in [
                 (SourceId::VlcWeb, "a.mkv"),
                 (mpv("1"), "b.mkv"),
                 (mpv("2"), "c.mkv"),
             ] {
-                let event = event(source, second, playing(file, second));
-                sender.send(event).unwrap();
+                waiting.push(event(source, second, playing(file, second)));
             }
         }
-        tracker.finish(&mut events);
+        tracker.finish(waiting);
 
         let scrobbles = inserts(&tracker);
         assert_eq!(scrobbles.len(), 3);
@@ -662,8 +735,6 @@ pub(super) mod tests {
             // the time of the poll, not of taking it in
             assert_eq!(scrobble.played_at, Some(start_time()));
         }
-        let late = event(SourceId::VlcWeb, 51, PlayerPoll::Unreachable);
-        assert!(sender.send(late).is_err(), "this ends the polling tasks");
     }
 
     #[test]
@@ -959,5 +1030,136 @@ pub(super) mod tests {
             tracker.handle(window(1, 1, trouble));
             assert_eq!(others(&tracker), before);
         }
+    }
+
+    #[test]
+    fn turned_off_player_stores_its_time_and_disappears_at_once() {
+        let mut tracker = tracker_with_vlc_windows(&[1]);
+        for second in 0..=50 {
+            tracker.handle(window(1, second, playing("a.mkv", second)));
+            tracker.handle(event(mpv("1"), second, playing("b.mkv", second)));
+        }
+        tracker.set_tracked(false, true);
+        let scrobbles = inserts(&tracker);
+        assert_eq!(scrobbles.len(), 2);
+        assert_eq!(scrobbles[0].file_name, "a.mkv");
+        assert_eq!(scrobbles[0].scrobble_duration, Some(50.0));
+        assert!(others(&tracker).is_empty());
+        let shown = tracker.shown().unwrap().current_scrobble.unwrap();
+        assert_eq!(shown.file_name, "b.mkv");
+
+        // the other one goes on with the same scrobble
+        for second in 51..64 {
+            tracker.handle(event(mpv("1"), second, playing("b.mkv", second)));
+        }
+        tracker.set_tracked(false, false);
+        let scrobbles = inserts(&tracker);
+        assert_eq!(scrobbles.len(), 2);
+        assert_eq!(scrobbles[1].scrobble_duration, Some(63.0));
+        let shown = tracker.shown().unwrap();
+        assert_eq!(shown.message, NO_PLAYER_TRACKED);
+        assert!(shown.current_scrobble.is_none());
+        assert_eq!(tracker.shown_playback(), Playback::Nothing);
+    }
+
+    #[test]
+    fn nothing_of_a_turned_off_player_stays_on_the_screen() {
+        // VLC is on, but its web interface has not answered yet
+        let mut screen = Screen::new();
+        screen.after(mpv("1"), playing("b", 0));
+        screen.0.set_tracked(true, false);
+        assert_eq!(screen.shown(), NOTHING_PLAYING);
+
+        // mpv has no source while it is closed
+        let mut screen = Screen::new();
+        screen.after(SourceId::VlcWeb, playing("a", 0));
+        screen.0.set_tracked(false, true);
+        assert_eq!(screen.shown(), NOTHING_PLAYING);
+        screen.0.handle(Event::MpvWindows { any: false });
+        assert_eq!(screen.shown(), NOTHING_PLAYING);
+
+        // on again, before its first answer
+        screen.0.set_tracked(false, false);
+        screen.0.set_tracked(true, false);
+        assert_eq!(screen.shown(), NOTHING_PLAYING);
+        assert_eq!(screen.after(SourceId::VlcWeb, playing("a", 1)), "a");
+    }
+
+    #[test]
+    fn player_turned_off_and_on_starts_a_new_play() {
+        let mut tracker = Tracker::new(settings());
+        for second in 0..40 {
+            tracker.handle(web(second, playing("a.mkv", second)));
+        }
+        tracker.set_tracked(false, true);
+        tracker.set_tracked(true, true);
+        // enough together with what came before, but not alone
+        for second in 40..64 {
+            tracker.handle(web(second, playing("a.mkv", second)));
+        }
+        assert!(inserts(&tracker).is_empty());
+    }
+
+    #[test]
+    fn turned_off_player_gives_no_warnings_and_on_again_needs_the_usual_checks() {
+        let two_of_each = PlayerProcesses {
+            vlc: 2,
+            mpv: 2,
+            has_mpv_pipe: true,
+        };
+        let mut tracker = Tracker::new(settings());
+        let check = |tracker: &mut Tracker| {
+            tracker.handle(Event::Processes(two_of_each));
+            tracker.warnings().len()
+        };
+        assert_eq!(check(&mut tracker), 0);
+        assert_eq!(check(&mut tracker), 2);
+
+        tracker.set_tracked(false, true);
+        assert_eq!(tracker.warnings().len(), 1);
+        assert!(tracker.warnings()[0].contains("mpv"));
+        assert_eq!(check(&mut tracker), 1);
+        tracker.set_tracked(true, false);
+        assert!(tracker.warnings().is_empty());
+        assert_eq!(check(&mut tracker), 0);
+        assert_eq!(check(&mut tracker), 1);
+        assert!(tracker.warnings()[0].contains("VLC"));
+
+        // also the one that needs a single check
+        let no_pipe = PlayerProcesses {
+            mpv: 1,
+            ..PlayerProcesses::default()
+        };
+        tracker.handle(Event::Processes(no_pipe));
+        assert!(tracker.warnings().is_empty());
+        tracker.set_tracked(true, true);
+        assert!(tracker.warnings().is_empty());
+        tracker.handle(Event::Processes(no_pipe));
+        assert_eq!(tracker.warnings().len(), 1);
+    }
+
+    #[test]
+    fn changed_threshold_counts_from_the_next_poll() {
+        let mut tracker = Tracker::new(settings());
+        for second in 0..=20 {
+            tracker.handle(web(second, playing("a.mkv", second)));
+        }
+        assert!(inserts(&tracker).is_empty());
+        let mut changed = settings();
+        changed.percentage_required_to_scrobble = 0.3;
+        tracker.set_settings(changed);
+        assert!(inserts(&tracker).is_empty());
+        tracker.handle(web(21, playing("a.mkv", 21)));
+        assert_eq!(inserts(&tracker).len(), 1);
+
+        // a higher one does not take it back or save it twice
+        tracker.set_settings(settings());
+        for second in 22..64 {
+            tracker.handle(web(second, playing("a.mkv", second)));
+        }
+        tracker.finish(Vec::new());
+        let scrobbles = inserts(&tracker);
+        assert_eq!(scrobbles.len(), 1);
+        assert_eq!(scrobbles[0].scrobble_duration, Some(63.0));
     }
 }

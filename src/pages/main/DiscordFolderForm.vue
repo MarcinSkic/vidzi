@@ -1,14 +1,16 @@
 <script setup lang="ts">
-import type { FolderPreset, FolderTexts } from './folderPresets'
+import type { FolderPreset } from './folderPresets'
 import type { AnilistEntry, DiscordFolder, FolderForm } from '@/types/discord'
-import { computed, onMounted, shallowRef, useId, useTemplateRef } from 'vue'
+import { computed, onMounted, useId, useTemplateRef } from 'vue'
 import { Button } from '@/components/ui/button'
 import { isFileInFolder } from '@/lib/paths'
 import { useDiscordStore } from '@/stores/discord'
 import AnilistForm from './AnilistForm.vue'
 import CodeField from './CodeField.vue'
+import FolderPictureChoice from './FolderPictureChoice.vue'
 import { createPresetFiller, FOLDER_PRESETS } from './folderPresets'
 import FolderPreviewList from './FolderPreviewList.vue'
+import { useFolderFields } from './useFolderFields'
 import { useFolderPreview } from './useFolderPreview'
 
 const props = defineProps<{
@@ -39,13 +41,14 @@ const id = useId()
 const anilistForm = useTemplateRef('anilistForm')
 const regexField = useTemplateRef('regexField')
 
-// The rest is read only once: later changes of the folder must not replace what the user types.
-const entry = shallowRef(props.folder.anilist)
-const texts = shallowRef<FolderTexts>({
-  nameRegex: props.folder.nameRegex,
-  line1: props.folder.line1,
-  line2: props.folder.line2,
-})
+const {
+  entry,
+  texts,
+  thumbnailSource,
+  edit,
+  formToPreview,
+  formToSave,
+} = useFolderFields(props.folder)
 
 const {
   previewed,
@@ -57,7 +60,7 @@ const {
   isPreviewing,
 } = useFolderPreview(
   () => props.folder.path,
-  () => ({ anilist: entry.value, ...texts.value }),
+  formToPreview,
   () => discord.config?.files.filter(file => isFileInFolder(file.path, props.folder.path)) ?? [],
   discord.previewFolder,
 )
@@ -75,13 +78,6 @@ function focusFirstField(): void {
   anilistForm.value?.focusFirstField()
 }
 
-function edit(change: Partial<FolderTexts>): void {
-  texts.value = {
-    ...texts.value,
-    ...change,
-  }
-}
-
 function fillIn(preset: FolderPreset): void {
   texts.value = applyPreset(texts.value, preset)
 }
@@ -95,7 +91,7 @@ function restoreDefaultRegex(): void {
 }
 
 async function saveWith(anilist: AnilistEntry | null): Promise<void> {
-  await props.save({ anilist, ...texts.value })
+  await props.save(formToSave(anilist))
 }
 </script>
 
@@ -222,6 +218,8 @@ async function saveWith(anilist: AnilistEntry | null): Promise<void> {
       <p v-else-if="!hasFieldError" class="text-sm text-muted-foreground">
         Checking the files…
       </p>
+
+      <FolderPictureChoice v-model="thumbnailSource" :disabled="isSaving" />
 
       <p class="text-xs text-muted-foreground">
         This also applies to subfolders without their own setting.

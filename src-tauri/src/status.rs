@@ -37,12 +37,10 @@ pub struct Status {
     pub current_scrobble_saved: bool,
     /// What else is open: played or paused in the other player windows.
     pub other_scrobbles: Vec<OtherScrobble>,
-    /// Problems the user should see: unknown keys in `settings.json` (for as long as the app
-    /// runs), scrobbles waiting for the database (while they wait) and player windows that are not
-    /// tracked.
+    /// Problems the user should see: unknown keys in `settings.json` (as it was last read),
+    /// scrobbles waiting for the database (while they wait) and player windows that are not tracked.
     pub warnings: Vec<String>,
-    /// From the settings, so the same for as long as the app runs: which share of a file has to
-    /// be played. Does not apply to a live broadcast.
+    /// From the settings: which share of a file has to be played. Does not apply to a live broadcast.
     pub percentage_required_to_scrobble: f64,
 }
 
@@ -81,16 +79,19 @@ impl Status {
 /// The status together with what is needed to rebuild its warnings.
 struct LiveStatus {
     status: Status,
-    /// Set once; kept apart because `status.warnings` also has the warnings about the queue and
-    /// the players, which come and go.
-    startup_warnings: Vec<String>,
+    /// Kept apart because `status.warnings` also has the warnings about the queue and the players,
+    /// which come and go.
+    settings_warnings: Vec<String>,
+    /// The newest one; `status` gets it with the next [`LiveStatus::apply`], which notices the change.
+    percentage_required_to_scrobble: f64,
 }
 
 impl LiveStatus {
-    fn new(startup_warnings: Vec<String>, percentage_required_to_scrobble: f64) -> Self {
+    fn new(settings_warnings: Vec<String>, percentage_required_to_scrobble: f64) -> Self {
         Self {
-            status: Status::initial(startup_warnings.clone(), percentage_required_to_scrobble),
-            startup_warnings,
+            status: Status::initial(settings_warnings.clone(), percentage_required_to_scrobble),
+            settings_warnings,
+            percentage_required_to_scrobble,
         }
     }
 
@@ -120,7 +121,8 @@ impl LiveStatus {
             // Leaves out a source without a scrobble.
             .filter_map(|other| other_scrobble(other, queue))
             .collect();
-        status.warnings = self.startup_warnings.clone();
+        status.percentage_required_to_scrobble = self.percentage_required_to_scrobble;
+        status.warnings = self.settings_warnings.clone();
         // An `Option` counts as a list of zero or one item.
         status
             .warnings
@@ -188,6 +190,14 @@ impl StatusState {
                 percentage_required_to_scrobble,
             ))),
         }
+    }
+
+    /// What the status has from the settings, after they were changed. Sent out with the next
+    /// `apply`.
+    pub fn set_settings(&self, warnings: Vec<String>, percentage_required_to_scrobble: f64) {
+        let mut live = self.lock();
+        live.settings_warnings = warnings;
+        live.percentage_required_to_scrobble = percentage_required_to_scrobble;
     }
 
     /// Brings the status up to date. When it has changed, emits the new value and asks for a tray
@@ -272,6 +282,18 @@ mod tests {
         assert!(status.current_scrobble_saved);
         assert_eq!(status.warnings, warnings);
         assert_eq!(status.percentage_required_to_scrobble, 0.5);
+    }
+
+    #[test]
+    fn changed_settings_are_reported_with_the_next_update() {
+        let state = StatusState::new(vec!["typo".to_string()], 0.7);
+        state.set_settings(Vec::new(), 0.5);
+        let mut live = state.lock();
+        let queue = WriteQueue::new();
+        assert!(live.apply(None, None, Vec::new(), &queue, Vec::new()));
+        assert_eq!(live.status.percentage_required_to_scrobble, 0.5);
+        assert!(live.status.warnings.is_empty());
+        assert!(!live.apply(None, None, Vec::new(), &queue, Vec::new()));
     }
 
     #[test]

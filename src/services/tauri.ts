@@ -6,6 +6,7 @@ import type { UnlistenFn } from '@tauri-apps/api/event'
 import type { AnilistEntry, DiscordConfig, FolderForm, FolderPreview } from '@/types/discord'
 import type { FilesSort, Filters, FolderGrouping, FoldersSort, HistorySort, PageRequest, Period, ScrobbleChanges, ScrobbleTarget } from '@/types/query'
 import type { FilesPage, FoldersPage, ScrobblesByPeriod, ScrobblesPage, TargetSummary, TotalTime } from '@/types/scrobbles'
+import type { Settings, SettingsView } from '@/types/settings'
 import type { Status } from '@/types/status'
 import type { UpdateStatus } from '@/types/update'
 import { getName } from '@tauri-apps/api/app'
@@ -17,6 +18,7 @@ import { error as logErrorToFile } from '@tauri-apps/plugin-log'
 import { z } from 'zod'
 import { anilistEntrySchema, discordConfigSchema, folderPreviewSchema } from '@/types/discord'
 import { filesPageSchema, foldersPageSchema, scrobblesByPeriodSchema, scrobblesPageSchema, targetSummarySchema, totalTimeSchema } from '@/types/scrobbles'
+import { settingsViewSchema } from '@/types/settings'
 import { statusSchema } from '@/types/status'
 import { updateStatusSchema } from '@/types/update'
 
@@ -28,6 +30,7 @@ const SCROBBLES_CHANGED_EVENT = 'scrobbles-changed'
 const WINDOW_SHOWN_EVENT = 'window-shown'
 const UPDATE_CHANGED_EVENT = 'update-changed'
 const DISCORD_CHANGED_EVENT = 'discord-changed'
+const SETTINGS_CHANGED_EVENT = 'settings-changed'
 
 /** The product name: "Vidzi", or "Vidzi (dev)" in development. */
 export async function getAppName(): Promise<string> {
@@ -45,6 +48,20 @@ export async function getUpdateStatus(): Promise<UpdateStatus> {
 /** Resolves as soon as it has started; the outcome comes through `onUpdateChanged`. */
 export async function installUpdate(): Promise<void> {
   await invoke('install_update')
+}
+
+export async function getSettings(): Promise<SettingsView> {
+  return settingsViewSchema.parse(await invoke<unknown>('get_settings'))
+}
+
+/**
+ * Saves one key of `settings.json`; the new state comes through `onSettingsChanged`. After a
+ * rejection nothing has changed. It can quote the user's path, so its message must not be logged.
+ */
+export async function saveSetting<K extends keyof Settings>(key: K, value: Settings[K]): Promise<void> {
+  await invoke('save_setting', {
+    change: { [key]: value },
+  })
 }
 
 export async function getDiscordConfig(): Promise<DiscordConfig> {
@@ -207,6 +224,26 @@ export async function pickFile(currentPath: string | null): Promise<string | nul
   })
 }
 
+/** The native dialog for choosing an existing database; `null` when the user cancels. */
+export async function pickDatabaseFile(currentPath: string): Promise<string | null> {
+  return open({
+    title: 'Choose the database file',
+    multiple: false,
+    directory: false,
+    defaultPath: currentPath,
+    filters: [
+      {
+        name: 'Vidzi database',
+        extensions: ['db'],
+      },
+      {
+        name: 'All files',
+        extensions: ['*'],
+      },
+    ],
+  })
+}
+
 /** The native dialog for choosing one or more folders; `null` when the user cancels. */
 export async function pickFolders(): Promise<string[] | null> {
   return open({
@@ -244,6 +281,16 @@ export function onDiscordChanged(handler: (config: DiscordConfig) => void): Prom
       handler(parsed.data)
     else
       logError(`Invalid ${DISCORD_CHANGED_EVENT} payload: ${parsed.error.message}`)
+  })
+}
+
+export function onSettingsChanged(handler: (settings: SettingsView) => void): Promise<UnlistenFn> {
+  return listen<unknown>(SETTINGS_CHANGED_EVENT, (event) => {
+    const parsed = settingsViewSchema.safeParse(event.payload)
+    if (parsed.success)
+      handler(parsed.data)
+    else
+      logError(`Invalid ${SETTINGS_CHANGED_EVENT} payload: ${parsed.error.message}`)
   })
 }
 

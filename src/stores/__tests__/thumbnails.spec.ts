@@ -1,9 +1,11 @@
 import type { AnilistEntry, DiscordConfig } from '@/types/discord'
+import type { SettingsView } from '@/types/settings'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import { onWindowFocused, onWindowShown } from '@/services/tauri'
 import { useDiscordStore } from '../discord'
+import { useSettingsStore } from '../settings'
 import { RETRY_INTERVAL_MS, useThumbnailsStore } from '../thumbnails'
 
 vi.mock('@/services/tauri', () => ({
@@ -19,6 +21,7 @@ const folder = {
   nameRegex: '',
   line1: '{{ file }}',
   line2: '',
+  thumbnailSource: null,
 }
 const config: DiscordConfig = {
   enabled: true,
@@ -26,6 +29,22 @@ const config: DiscordConfig = {
   folders: [folder],
   files: [],
   defaultNameRegex: '',
+}
+
+const settings: SettingsView = {
+  dbPath: null,
+  percentageRequiredToScrobble: 0.7,
+  liveMinutesRequiredToScrobble: 10,
+  vlcPassword: 'password',
+  saveDate: true,
+  vlcPort: 9080,
+  trackVlc: true,
+  trackMpv: true,
+  thumbnailSource: 'cover',
+  logLevel: 'warn',
+  activeDbPath: 'C:\\tracker.db',
+  defaultDbPath: 'C:\\tracker.db',
+  isRestartNeeded: false,
 }
 
 describe('useThumbnailsStore', () => {
@@ -86,6 +105,15 @@ describe('useThumbnailsStore', () => {
       },
     ],
     [
+      'another choice of pictures in a folder',
+      {
+        ...config,
+        folders: [
+          { ...folder, thumbnailSource: 'file' },
+        ],
+      },
+    ],
+    [
       'a folder removed',
       { ...config, folders: [] },
     ],
@@ -127,6 +155,31 @@ describe('useThumbnailsStore', () => {
     ],
   ])('does not load them again after another change: %s', async (_, next) => {
     expect(await versionAfter(next)).toBe(0)
+  })
+
+  it.each<[string, Partial<SettingsView>, number]>([
+    [
+      'the choice of pictures',
+      { thumbnailSource: 'file' },
+      1,
+    ],
+    [
+      'the port of VLC',
+      { vlcPort: 8080 },
+      0,
+    ],
+  ])('after a change in the settings: %s', async (_, change, expected) => {
+    const store = useSettingsStore()
+    const thumbnails = useThumbnailsStore()
+    store.current = settings
+    await nextTick()
+    expect(thumbnails.version).toBe(0)
+    store.current = {
+      ...settings,
+      ...change,
+    }
+    await nextTick()
+    expect(thumbnails.version).toBe(expected)
   })
 
   it('tries the missing ones again when the user comes back, but not too often', async () => {
