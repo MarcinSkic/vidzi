@@ -1,4 +1,4 @@
-//! What is in use at the moment: the user's choices, what plays, and the thread that talks to
+//! What is in use at the moment: the user's choices, what plays, and the task that talks to
 //! Discord. All behind one lock, so every change is compared with what plays right away. It does not
 //! wait for the next event of the players, which can take seconds when VLC does not answer.
 //!
@@ -139,7 +139,7 @@ impl DiscordState {
         entry_for_scrobble(scrobble, &self.lock().config)
     }
 
-    /// The app is closing: the thread ends, and the activity disappears with it. Not waited for.
+    /// The app is closing: the task ends, and the activity disappears with it. Not waited for.
     pub fn stop(&self) {
         self.lock().presence.stop();
     }
@@ -353,13 +353,14 @@ async fn change_lists(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc::Receiver;
+    use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;
     use crate::db::editing::{self, ScrobbleChanges, ScrobbleTarget};
     use crate::db::filters::Filters;
     use crate::db::scrobbles::{self, ScrobbleModel};
     use crate::db::{open, open_in_memory};
+    use crate::discord::client::waiting;
     use crate::discord::name_parts::DEFAULT_PATTERN;
     use crate::media_source::SourceKind;
     use crate::scrobbler::engine::PlaybackPosition;
@@ -402,8 +403,8 @@ mod tests {
         status
     }
 
-    /// The state for a database, and what the Discord thread would hear.
-    fn state(conn: &Connection) -> (DiscordState, Receiver<Option<Shown>>) {
+    /// The state for a database, and what the Discord task would hear.
+    fn state(conn: &Connection) -> (DiscordState, UnboundedReceiver<Option<Shown>>) {
         let (presence, receiver) = DiscordPresence::for_test();
         let state = DiscordState::new(discord::load(conn).unwrap(), presence);
         (state, receiver)
@@ -415,9 +416,10 @@ mod tests {
     }
 
     /// Only the texts.
-    fn sent(receiver: &Receiver<Option<Shown>>) -> Vec<Option<String>> {
-        let messages = receiver.try_iter();
+    fn sent(receiver: &mut UnboundedReceiver<Option<Shown>>) -> Vec<Option<String>> {
+        let messages = waiting(receiver);
         messages
+            .into_iter()
             .map(|shown| shown.map(|shown| shown.content.text))
             .collect()
     }
@@ -448,7 +450,7 @@ mod tests {
     #[test]
     fn only_a_playing_scrobble_is_shown() {
         let mut conn = open_in_memory();
-        let (state, receiver) = state(&conn);
+        let (state, mut receiver) = state(&conn);
         add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
         let first = scrobble(r"F:\Anime\a1.mkv");
         let private = scrobble(r"F:\Private\a2.mkv");
@@ -459,13 +461,13 @@ mod tests {
         state.update(Some(&first), Playback::Nothing);
         state.update(Some(&first), Playback::Playing);
         state.update(Some(&private), Playback::Playing);
-        assert_eq!(sent(&receiver), [some("a1"), None, some("a1"), None]);
+        assert_eq!(sent(&mut receiver), [some("a1"), None, some("a1"), None]);
     }
 
     #[test]
     fn content_for_the_window_does_not_depend_on_playing_and_sends_nothing() {
         let mut conn = open_in_memory();
-        let (state, receiver) = state(&conn);
+        let (state, mut receiver) = state(&conn);
         add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
         let safe = scrobble(r"F:\Anime\a1.mkv");
         let private = scrobble(r"F:\Private\a1.mkv");
@@ -473,17 +475,17 @@ mod tests {
         state.update(Some(&safe), Playback::Playing);
         let shown = state.content_of(Some(&safe));
         assert_eq!(shown, Some(Content::only_text("a1")));
-        assert_eq!(sent(&receiver), [some("a1")]);
+        assert_eq!(sent(&mut receiver), [some("a1")]);
 
         state.update(Some(&safe), Playback::Nothing);
         assert_eq!(state.content_of(Some(&safe)), shown);
-        assert_eq!(sent(&receiver), [None], "Discord gets nothing any more");
+        assert_eq!(sent(&mut receiver), [None], "Discord gets nothing any more");
 
         assert_eq!(state.content_of(Some(&private)), None);
         assert_eq!(state.content_of(None), None);
         state.request_enabled(false);
         assert_eq!(state.content_of(Some(&safe)), None);
-        assert!(sent(&receiver).is_empty());
+        assert!(sent(&mut receiver).is_empty());
     }
 
     fn paused_for(seconds: i64) -> Playback {
@@ -495,13 +497,14 @@ mod tests {
     #[test]
     fn pause_takes_the_bar_away_and_later_everything() {
         let mut conn = open_in_memory();
-        let (state, receiver) = state(&conn);
+        let (state, mut receiver) = state(&conn);
         add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
         let file = at_position(scrobble(r"F:\Anime\a1.mkv"), 0, 10.0);
         // (second line, has a bar)
-        let shown = || -> Vec<Option<(Option<String>, bool)>> {
-            let messages = receiver.try_iter();
+        let mut shown = || -> Vec<Option<(Option<String>, bool)>> {
+            let messages = waiting(&mut receiver);
             messages
+                .into_iter()
                 .map(|shown| shown.map(|shown| (shown.content.state, shown.times.is_some())))
                 .collect()
         };
@@ -533,7 +536,7 @@ mod tests {
     #[test]
     fn folder_is_added_with_its_form_or_not_at_all() {
         let mut conn = open_in_memory();
-        let (state, receiver) = state(&conn);
+        let (state, mut receiver) = state(&conn);
         state.update(Some(&scrobble(r"F:\Anime\a1.mkv")), Playback::Playing);
         let add = |conn: &mut Connection, line1: &str| {
             let form = form(None, line1);
@@ -544,11 +547,11 @@ mod tests {
         assert!(add(&mut conn, "{{ anlist }}").is_err());
         assert!(state.snapshot().folders.is_empty());
         assert!(discord::load(&conn).unwrap().folders.is_empty());
-        assert!(sent(&receiver).is_empty());
+        assert!(sent(&mut receiver).is_empty());
 
         add(&mut conn, "{{ title }}").unwrap();
         // never the default line
-        assert_eq!(sent(&receiver), [some("Title")]);
+        assert_eq!(sent(&mut receiver), [some("Title")]);
         assert_eq!(state.snapshot().folders[0].path, r"F:\Anime");
     }
 
@@ -556,37 +559,37 @@ mod tests {
     #[test]
     fn every_change_reaches_discord_at_once() {
         let mut conn = open_in_memory();
-        let (state, receiver) = state(&conn);
+        let (state, mut receiver) = state(&conn);
         state.update(Some(&scrobble(r"F:\Anime\a1.mkv")), Playback::Playing);
-        assert!(sent(&receiver).is_empty());
+        assert!(sent(&mut receiver).is_empty());
 
         add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
-        assert_eq!(sent(&receiver), [some("a1")]);
+        assert_eq!(sent(&mut receiver), [some("a1")]);
 
         set(&state, &mut conn, form(None, "{{ title }}")).unwrap();
-        assert_eq!(sent(&receiver), [some("Title")]);
+        assert_eq!(sent(&mut receiver), [some("Title")]);
 
         let request = state.request_enabled(false);
-        assert_eq!(sent(&receiver), [None]);
+        assert_eq!(sent(&mut receiver), [None]);
         state.save_enabled(&conn, request, false).unwrap();
         let request = state.request_enabled(true);
-        assert!(sent(&receiver).is_empty(), "on only after the save");
+        assert!(sent(&mut receiver).is_empty(), "on only after the save");
         state.save_enabled(&conn, request, true).unwrap();
-        assert_eq!(sent(&receiver), [some("Title")]);
+        assert_eq!(sent(&mut receiver), [some("Title")]);
 
         let remove = |conn: &Connection| discord::remove_folder(conn, r"F:\Anime");
         state.save_lists(&mut conn, remove).unwrap();
-        assert_eq!(sent(&receiver), [None]);
+        assert_eq!(sent(&mut receiver), [None]);
         assert_eq!(state.snapshot(), discord::load(&conn).unwrap());
     }
 
     #[test]
     fn form_works_at_once_and_a_bad_one_changes_nothing() {
         let mut conn = open_in_memory();
-        let (state, receiver) = state(&conn);
+        let (state, mut receiver) = state(&conn);
         add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
         state.update(Some(&scrobble(r"F:\Anime\a - 02.mkv")), Playback::Playing);
-        assert_eq!(sent(&receiver), [some("a - 02")]);
+        assert_eq!(sent(&mut receiver), [some("a - 02")]);
 
         let save = |conn: &mut Connection, title: &str, pattern: &str| {
             let mut form = form(Some(title), "{{ anilist }}");
@@ -596,7 +599,7 @@ mod tests {
         };
         assert!(save(&mut conn, "Season", "(").is_err());
         assert!(save(&mut conn, " ", "").is_err());
-        assert!(sent(&receiver).is_empty());
+        assert!(sent(&mut receiver).is_empty());
         assert_eq!(state.snapshot().folders[0].anilist, None);
 
         let pattern = r"- (\d+)";
@@ -618,10 +621,10 @@ mod tests {
     #[test]
     fn entry_of_the_playing_file_works_at_once() {
         let mut conn = open_in_memory();
-        let (state, receiver) = state(&conn);
+        let (state, mut receiver) = state(&conn);
         add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
         state.update(Some(&scrobble(r"F:\Anime\a1.mkv")), Playback::Playing);
-        assert_eq!(sent(&receiver), [some("a1")]);
+        assert_eq!(sent(&mut receiver), [some("a1")]);
 
         let save = |conn: &mut Connection, path: &str, title: &str| {
             let entry = AnilistEntry {
@@ -634,21 +637,24 @@ mod tests {
         assert!(save(&mut conn, r"F:\Anime\a1.mkv", " ").is_err());
         assert!(save(&mut conn, r"F:\Private\a1.mkv", "Opening").is_err());
         assert!(state.snapshot().files.is_empty());
-        assert!(sent(&receiver).is_empty());
+        assert!(sent(&mut receiver).is_empty());
 
         save(&mut conn, "f:/anime/A1.mkv", "Opening").unwrap();
-        assert_eq!(sent(&receiver), [some("Opening")]);
+        assert_eq!(sent(&mut receiver), [some("Opening")]);
         save(&mut conn, r"F:\Anime\a1.mkv", "Corrected").unwrap();
-        assert_eq!(sent(&receiver), [some("Corrected")]);
+        assert_eq!(sent(&mut receiver), [some("Corrected")]);
         // the same entry in a folder: its new title is also the one of the file
         set(&state, &mut conn, form(Some("Season"), "{{ anilist }}")).unwrap();
-        assert_eq!(sent(&receiver), [some("Season")]);
+        assert_eq!(sent(&mut receiver), [some("Season")]);
 
         set(&state, &mut conn, form(None, "{{ anilist }}")).unwrap();
-        assert!(sent(&receiver).is_empty(), "the entry of the file stays");
+        assert!(
+            sent(&mut receiver).is_empty(),
+            "the entry of the file stays"
+        );
         let remove = |conn: &Connection| discord::remove_file(conn, r"F:\Anime\a1.mkv");
         state.save_lists(&mut conn, remove).unwrap();
-        assert_eq!(sent(&receiver), [None]);
+        assert_eq!(sent(&mut receiver), [None]);
         assert_eq!(state.snapshot(), discord::load(&conn).unwrap());
     }
 
@@ -656,7 +662,7 @@ mod tests {
     #[test]
     fn failed_save_of_a_file_changes_nothing() {
         let mut conn = open_in_memory();
-        let (state, receiver) = state(&conn);
+        let (state, mut receiver) = state(&conn);
         let entry = |title: &str| AnilistEntry {
             id: 1,
             title: title.to_string(),
@@ -665,7 +671,7 @@ mod tests {
         add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
         set(&state, &mut conn, form(Some("Season"), "{{ anilist }}")).unwrap();
         state.update(Some(&scrobble(r"F:\Anime\a1.mkv")), Playback::Playing);
-        assert_eq!(sent(&receiver), [some("Season")]);
+        assert_eq!(sent(&mut receiver), [some("Season")]);
         let before = state.snapshot();
 
         conn.execute_batch(
@@ -679,7 +685,7 @@ mod tests {
         assert!(state.save_lists(&mut conn, to_file).is_err());
         assert_eq!(state.snapshot(), before);
         assert_eq!(discord::load(&conn).unwrap(), before);
-        assert!(sent(&receiver).is_empty());
+        assert!(sent(&mut receiver).is_empty());
     }
 
     /// The scrobbles change first, so they have to be taken back as well.
@@ -740,11 +746,11 @@ mod tests {
     #[test]
     fn times_go_with_the_text() {
         let mut conn = open_in_memory();
-        let (state, receiver) = state(&conn);
+        let (state, mut receiver) = state(&conn);
         let file = scrobble(r"F:\Anime\a1.mkv");
         let playing = |at: i64, seconds: f64| at_position(file.clone(), at, seconds);
-        let starts = || -> Vec<Option<i64>> {
-            let messages = receiver.try_iter().flatten();
+        let mut starts = || -> Vec<Option<i64>> {
+            let messages = waiting(&mut receiver).into_iter().flatten();
             messages
                 .map(|shown| shown.times.map(|times| times.start))
                 .collect()
@@ -792,10 +798,10 @@ mod tests {
         let path = dir.path().join("t.db");
         let mut conn = open(&path).unwrap();
         conn.busy_timeout(std::time::Duration::ZERO).unwrap();
-        let (state, receiver) = state(&conn);
+        let (state, mut receiver) = state(&conn);
         add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
         state.update(Some(&scrobble(r"F:\Anime\a1.mkv")), Playback::Playing);
-        assert_eq!(sent(&receiver), [some("a1")]);
+        assert_eq!(sent(&mut receiver), [some("a1")]);
 
         let other = Connection::open(&path).unwrap();
         other.execute_batch("BEGIN EXCLUSIVE").unwrap();
@@ -803,7 +809,7 @@ mod tests {
         assert_eq!(state.snapshot().folders.len(), 1);
 
         let request = state.request_enabled(false);
-        assert_eq!(sent(&receiver), [None]);
+        assert_eq!(sent(&mut receiver), [None]);
         assert!(state.save_enabled(&conn, request, false).is_err());
         assert!(!state.snapshot().enabled);
 
@@ -817,7 +823,7 @@ mod tests {
         add(&state, &mut conn, &[r"F:\Films"]).unwrap();
         assert!(discord::load(&conn).unwrap().enabled);
         assert!(!state.snapshot().enabled);
-        assert!(sent(&receiver).is_empty());
+        assert!(sent(&mut receiver).is_empty());
     }
 
     #[test]
@@ -861,7 +867,7 @@ mod tests {
         add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
         state.stop();
         state.update(Some(&scrobble(r"F:\Anime\a1.mkv")), Playback::Playing);
-        // the other end is gone, which is what ends the thread
-        assert!(receiver.recv().is_err());
+        // the other end is gone, which is what ends the task
+        assert!(receiver.is_closed() && receiver.is_empty());
     }
 }

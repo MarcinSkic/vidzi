@@ -49,7 +49,7 @@ vidzi/
 │       ├── vlc/                     ← client.rs (HTTP, one window), pipe.rs (named pipe, windows with our script), models.rs (status.json, playlist.json), location.rs (when to ask for the file's address)
 │       ├── mpv/                     ← client.rs (named pipe), models.rs (properties, yt-dlp data), item.rs (memory of the current item)
 │       ├── db/                      ← schema + migrations, queries, filters, paging, editing and deleting, CSV import, Discord folders and files, AniList entries
-│       ├── discord/                 ← presence.rs (pure: what may be shown on Discord), name_parts.rs (pure: episode number and named groups from the file name), template.rs (pure: the lines from the user's templates), preview.rs (what a form would show for a folder, for the window), progress.rs (pure: times for the progress bar, when to send them), state.rs (the user's choices, what plays), client.rs (own thread, connection to Discord)
+│       ├── discord/                 ← presence.rs (pure: what may be shown on Discord), name_parts.rs (pure: episode number and named groups from the file name), template.rs (pure: the lines from the user's templates), preview.rs (what a form would show for a folder, for the window), progress.rs (pure: times for the progress bar, when to send them), state.rs (the user's choices, what plays), client.rs (own task, connection to Discord, when to try again), pipe.rs (named pipe of the Discord app: one message and its answer, with a time limit)
 │       ├── anilist.rs               ← AniList: entry number from a link, one question about its title and cover
 │       ├── thumbnails.rs            ← pictures in the lists: where each comes from (the only place that knows AniList here), the answer of the protocol `thumb`
 │       ├── image_cache.rs           ← address → picture: downloads each once, keeps it in `images`
@@ -65,7 +65,7 @@ vidzi/
 
 ## Tech Stack
 
-- Rust (stable, `x86_64-pc-windows-msvc`), Tauri 2 (with its tray icon) and the single-instance, log, dialog, window-state and updater plugins; `serde`, `rusqlite` (bundled SQLite) + `rusqlite_migration` (a version pair — bump together), `reqwest`, `tokio`, `chrono`, `thiserror`, `discord-rich-presence`, `minijinja` (templates of the lines on Discord), `windows` (thumbnails of files; the version that Tauri uses)
+- Rust (stable, `x86_64-pc-windows-msvc`), Tauri 2 (with its tray icon) and the single-instance, log, dialog, window-state and updater plugins; `serde`, `rusqlite` (bundled SQLite) + `rusqlite_migration` (a version pair — bump together), `reqwest`, `tokio`, `chrono`, `thiserror`, `minijinja` (templates of the lines on Discord), `windows` (thumbnails of files; the version that Tauri uses)
 - Vue 3 + TypeScript + Vite, Tailwind + shadcn-vue, TanStack Table, Pinia, Zod, ESLint `@antfu/eslint-config`, Vitest; package manager **pnpm**
 - Tauri is pinned to one minor on both sides — `tauri = "~2.x"` in `Cargo.toml`, `@tauri-apps/api` / `@tauri-apps/cli` `~2.x.0` in `package.json` — and always bumped together (the Tauri CLI refuses a major.minor mismatch). The same goes for the log and dialog plugins and their npm packages
 - Version source of truth: `src-tauri/Cargo.toml` (D10); identifier `me.skic.vidzi`, `productName` `Vidzi`, exe `vidzi.exe` (D11)
