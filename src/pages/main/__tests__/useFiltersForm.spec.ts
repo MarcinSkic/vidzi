@@ -7,7 +7,7 @@ import { endOfLocalDayUtc, startOfLocalDayUtc } from '@/lib/filters'
 import { TYPING_PAUSE_MS, useFiltersForm } from '../useFiltersForm'
 
 const NO_FILTERS: Filters = {
-  fileNameRegex: null,
+  fileRegex: null,
   fromDate: null,
   toDate: null,
   excludeImported: false,
@@ -22,7 +22,7 @@ describe('useFiltersForm', () => {
   }
 
   function type(form: ReturnType<typeof createForm>, regex: string): void {
-    form.fileNameRegex.value = regex
+    form.fileRegex.value = regex
     form.applyAfterTyping()
   }
 
@@ -46,7 +46,7 @@ describe('useFiltersForm', () => {
     expect(apply).not.toHaveBeenCalled()
 
     vi.advanceTimersByTime(1)
-    expect(apply).toHaveBeenCalledExactlyOnceWith({ ...NO_FILTERS, fileNameRegex: 'ep' })
+    expect(apply).toHaveBeenCalledExactlyOnceWith({ ...NO_FILTERS, fileRegex: 'ep' })
   })
 
   it('applies at once on Enter or another field, without a second time after the pause', () => {
@@ -55,7 +55,7 @@ describe('useFiltersForm', () => {
     form.excludeImported.value = true
     form.applyNow()
     vi.advanceTimersByTime(TYPING_PAUSE_MS)
-    expect(apply).toHaveBeenCalledExactlyOnceWith({ ...NO_FILTERS, fileNameRegex: 'ep', excludeImported: true })
+    expect(apply).toHaveBeenCalledExactlyOnceWith({ ...NO_FILTERS, fileRegex: 'ep', excludeImported: true })
   })
 
   it('reset clears every field, applies once and cancels the typed regex', () => {
@@ -80,14 +80,31 @@ describe('useFiltersForm', () => {
     expect(form.fromDay.value).toBe(from)
     expect(form.toDay.value).toBe(to)
     expect(apply).toHaveBeenCalledExactlyOnceWith({
-      fileNameRegex: 'ep',
+      fileRegex: 'ep',
       fromDate: startOfLocalDayUtc(from),
       toDate: endOfLocalDayUtc(to),
       excludeImported: true,
     })
 
     form.setDays(undefined, undefined)
-    expect(apply).toHaveBeenLastCalledWith({ ...NO_FILTERS, fileNameRegex: 'ep', excludeImported: true })
+    expect(apply).toHaveBeenLastCalledWith({ ...NO_FILTERS, fileRegex: 'ep', excludeImported: true })
+  })
+
+  it('shows one file at once, instead of a regex still being typed, and keeps the other fields', async () => {
+    const form = createForm()
+    const from = new CalendarDate(2026, 12, 1)
+    form.fromDay.value = from
+    form.excludeImported.value = true
+    type(form, 'ep')
+    await form.setFileName(' [A] ep.1.mkv ')
+    vi.advanceTimersByTime(TYPING_PAUSE_MS)
+    expect(form.fileRegex.value).toBe(String.raw`^ \[A\] ep\.1\.mkv $`)
+    expect(apply).toHaveBeenCalledExactlyOnceWith({
+      fileRegex: String.raw`^ \[A\] ep\.1\.mkv $`,
+      fromDate: startOfLocalDayUtc(from),
+      toDate: null,
+      excludeImported: true,
+    })
   })
 
   it('applies nothing after the form is gone', () => {

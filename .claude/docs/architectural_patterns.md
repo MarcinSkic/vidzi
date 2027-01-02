@@ -14,7 +14,7 @@ One process: a Tauri app with a tray icon, one window (hidden until asked for) a
 2. `AppDirs::resolve` — the config, data and log directories, created if missing.
 3. `settings::load`, then the log plugin (the settings decide its level).
 4. `db::open` — refuses an old database, runs migrations.
-5. `StatusState`, `DiscordState` (reads its tables, starts the Discord thread), then `tray::create`, whose menu shows both states.
+5. `StatusState`, `DiscordState` (reads its tables, starts the Discord thread), then `tray::create`, whose menu shows both states. `Thumbnails` comes before them and starts its threads.
 6. `scrobbler::service::start` — nothing polls if an earlier step failed.
 7. Removal of stale start-up error files, the window-state plugin, then the window (`"create": false` in `tauri.conf.json`, built by `create_main_window`). It comes after the rest, so every command finds its state.
 8. `updater::start`, in release builds only.
@@ -240,6 +240,18 @@ The entry of a file belongs to the path, so a moved file has to get it again. It
 - Log: Discord not running is `debug`, a refusal is one `warn` per cause. Only codes are logged, never the text, the address of the cover or Discord's message, which could quote it.
 - If Discord hangs in the middle of a call, the last text stays until Discord answers or either app ends.
 
+## Pictures in the lists — `thumbnails.rs`, `image_cache.rs`, `windows_thumbnails/`
+
+The window loads the picture of a scrobble (#24) from the protocol `thumb`, on Windows `http://thumb.localhost/<id of the scrobble>`. It gives nothing but the id, so it can reach neither a file nor an address of its choice. Anything without a picture is a 404 without a body (`no-store`).
+
+- **Where from** (`sources`, pure): the cover of the entry that the file has now (`find_file`), or without an entry the cover of the one saved with the scrobble; then the thumbnail of Windows, also when the download of the cover has failed. While the cover only waits too long for its turn (`Answer::NotYet`), the answer is a 404, so that the window asks again later and does not keep the thumbnail of Windows. A current entry without a cover does not bring back the saved one, which could be of another anime. Only for a `source` of `file` with a folder (`folder_of_file`). A new source is a new `ImageSource`, or another address for `Remote`.
+- **`ImageCache`** knows only addresses, not AniList. The file is named by a hash of the address (UUID v5), written under a temporary name and renamed. One download at a time; the ones waiting (20 s at most) look at the disk again when their turn comes, so many rows with one cover make one download. Failed addresses are remembered until a restart. Only HTTPS, also after a redirect, at most 5 MB in 15 s, and only JPEG, PNG and WebP by the first bytes. Nothing is ever removed from the directory.
+- **`WindowsThumbnails`** has 4 threads of its own, because a file on a disconnected network drive can hold a call for a minute and it cannot be stopped. Covers do not depend on them. The newest request goes first, the oldest of more than 200 is dropped, and after 20 s a request gives up. A thread on which COM does not start ends, so that its files do not count as failed. A failed file is remembered with its size and time, so a changed one gets another try; a missing one is not remembered. Windows keeps the thumbnails itself.
+- **`shell.rs`** is the only `unsafe` code of the app. COM runs on each of those threads, and every handle is in a small type that frees it in `Drop`.
+- **The database** is locked only for the one query (`thumbnail_row`), with two lookups at a time.
+- **The answer** has `Cache-Control: no-cache` and an `ETag` of the content: another AniList entry changes the picture of the same scrobble, so a kept one is used only after asking, and a 304 comes when nothing has changed. This is not enough for a picture already shown in the window, which WebView2 does not load again: `stores/thumbnails.ts` forces that by changing `?v=` in the address. Rust ignores that part.
+- The log never has an address, a path or a name, only the kind of error.
+
 ## Updates — `updater.rs`
 
 `tauri-plugin-updater`, used only from Rust: the window has no permission for its commands. Debug builds have no updater and no item in the tray menu.
@@ -257,9 +269,10 @@ The entry of a file belongs to the path, so a moved file has to get it again. It
 | `get_status` | `Status` |
 | `get_scrobbles(filters, page?, sort?)` | `HistoryPage`: one page of `ScrobbleModel`, newest first by default, with `total` and `days` |
 | `get_scrobbles_by_file(filters, page?, sort?)` | `PageResult<GroupedByFile>`, most played first by default |
+| `get_scrobbles_by_folder(filters, grouping, page?, sort?)` | `FoldersPage`: one page of `GroupedByFolder`, most played first by default, with `total` and `withoutFolder`, the number of matching scrobbles in no folder. `grouping` is `fullPath` or `name` |
 | `get_total_time(filters)` | `TotalTime` |
 | `get_scrobbles_by_period(filters, period)` | `ScrobblesByPeriod`: plays and watched time per local `year`, `month` or `day`, oldest first, the number of undated scrobbles, and `firstDay`, the local day of the first dated one (for the average per day) |
-| `check_file_name_regex(pattern)` | what is wrong with the pattern, `null` when it is valid |
+| `check_file_regex(pattern)` | what is wrong with the pattern, `null` when it is valid |
 | `get_target_summary(target)` | `TargetSummary`: how many scrobbles an edit or a deletion would reach, their common title and path, and the files among them with their own AniList entry. `target` is `ScrobbleTarget` (see Editing below) |
 | `update_scrobbles(target, changes)`, `delete_scrobbles(target, deleteAnilist)` | number of scrobbles changed or deleted; none at all is an error. `changes`: `fileName`, `title` and `location` (`null` = leave as it is, an empty title or location = remove it), `renameInPath`, `updateAnilist`. Changed entries of files come as `discord-changed` |
 | `import_csv(path)` | number of scrobbles added |
@@ -304,13 +317,16 @@ The table `scrobbles`, with indexes on `file_name` and `played_at`:
 
 ## Filters, paging and statistics — `db/filters.rs`, `db/paging.rs`
 
-- Every read starts from `build_where(&Filters)`, which gives a `WHERE` fragment and its parameters. **New statistics must do the same.** Filters: `fileNameRegex`, `fromDate`, `toDate` (inclusive instants), `excludeImported`.
-- The regex is the SQL function `regexp` registered by `register_functions`, on the Rust `regex` crate: unanchored, case-sensitive, no lookaround or backreferences. `build_where` compiles it first, so a bad pattern is a clear `AppError::Regex`. `file_name_regex_error` (the command `check_file_name_regex`) uses the same function, so the message under the field always agrees with the queries.
+- Every read starts from `build_where(&Filters)`, which gives a `WHERE` fragment and its parameters. **New statistics must do the same.** Filters: `fileRegex`, `fromDate`, `toDate` (inclusive instants), `excludeImported`. A field with another name is an error: an ignored filter would choose more scrobbles than the window shows, also for deleting.
+- `fileRegex` matches `file_name` **or**, for a `source` of `file`, `location`. Addresses of streams and discs are not searched. So it can match only some of the scrobbles with one name, by their folder.
+- The regex is the SQL function `regexp` registered by `register_functions`, on the Rust `regex` crate: unanchored, case-sensitive, no lookaround or backreferences. `build_where` compiles it first, so a bad pattern is a clear `AppError::Regex`. `file_regex_error` (the command `check_file_regex`) uses the same function, so the message under the field always agrees with the queries.
 - **"Imported" means** no `played_at`, or no (or zero) `scrobble_duration` — how CSV rows look. It is inferred, not stored, so a live scrobble recorded with `saveDate` off also counts as imported, and so does every fresh one until its first watched-time update (at most about 20 s of playback). Rows without `played_at` never match a date filter.
 - Watched time in aggregates is `COALESCE(scrobble_duration, video_duration, 0)`.
 - `by_period` groups by `strftime(<format>, played_at, 'localtime')`, so a play at 0:30 counts for the local day, as in the window's date filters. The format comes from the enum `Period`, never from the frontend. One query gives everything: rows without `played_at` form the NULL group, returned as `undated`. Periods without scrobbles are left out; the frontend adds them.
 - `history_page` adds to a page sorted by date the sums of its local days (`days`), taken from `by_period`, so they cover the whole day, also its scrobbles on other pages, under the same filters.
-- `PageRequest` (100 rows by default, at most 1000) becomes `LIMIT`/`OFFSET`, and `PageResult` adds the `total` for the page count. Sort columns are enums (`HistoryColumn`, `FilesColumn`) mapped to fixed SQL. NULLs go last in both directions, and a unique tie-breaker keeps pages stable.
+- `group_by_folder_page` groups by the folder a file is directly in, its whole path or only the name. The folder is worked out by SQL functions made from the rules in `presence.rs` (`folder_path`, `folder_name`), once per row in a `WITH … AS MATERIALIZED` that holds the whole `build_where`. Letter case does not matter, also in Polish letters (`unicode_lower`); of several spellings `MIN` shows one. Scrobbles that are not of a file, or have no usable path, are in no group and are counted in `without_folder`. Unlike on Discord, a file without an extension counts.
+- Each file and folder has `thumbnail_scrobble_id`: the newest matching scrobble with the path of a file, those without a date last. Its picture stands for the group.
+- `PageRequest` (100 rows by default, at most 1000) becomes `LIMIT`/`OFFSET`, and `PageResult` adds the `total` for the page count. Sort columns are enums (`HistoryColumn`, `FilesColumn`, `FoldersColumn`) mapped to fixed SQL. NULLs go last in both directions, and a unique tie-breaker keeps pages stable.
 
 ## Editing and deleting — `db/editing.rs`
 
@@ -338,7 +354,7 @@ Header `FileName,Count,Title,VideoDuration,Date,Location`; only `FileName` is re
 
 - **`stores/status`** subscribes to `status-changed` first and only then calls `get_status`, so no change is lost in between. **`stores/update`** does the same with `update-changed`.
 - **`stores/stats`** holds one `query` (filters, pages, sorting) and the data loaded with it. `load` commits both together and only on success, so a failure leaves the old rows and the old query in place. Requests are numbered; only the latest may change the state. It supersedes the one still in flight, so it starts from that one's query and also reloads its parts; otherwise sorting while new filters load would lose them. A page clicked at such a moment becomes the first one, because its number belongs to the old list.
-- **Filters apply by themselves** (`pages/main/useFiltersForm.ts`): the regex 400 ms after typing stops or on Enter, the rest at once. `applyFilters` first asks `check_file_name_regex`; an invalid regex only sets `fileNameRegexError`, shown under the field, and nothing is loaded. Checks are numbered like loads. Unchanged filters load nothing, so the page stays, unless the last load failed.
+- **Filters apply by themselves** (`pages/main/useFiltersForm.ts`): the regex 400 ms after typing stops or on Enter, the rest at once. `applyFilters` first asks `check_file_regex`; an invalid regex only sets `fileRegexError`, shown under the field, and nothing is loaded. Checks are numbered like loads. Unchanged filters load nothing, so the page stays, unless the last load failed.
 - **`stores/theme`** holds the choice System / Light / Dark (`localStorage`). `main.ts` creates it before mounting, so the `.dark` class is there before anything is drawn. `setWindowTheme` colours the title bar; on Windows, Tauri passes the theme on to WebView2, so `prefers-color-scheme` is the theme of Windows only while the choice is System.
 - **`composables/useLiveRefresh`** refetches after `scrobbles-changed`, at most every 5 s and only while the window is visible; changes while it is hidden give one refetch when it is shown.
 - **The chart** is the store's part `periods`, loaded with every change of filters but not for a page or a sort. The level (years, months, days) follows from the filters being loaded (`periodLevel` in `lib/periods.ts`) and is kept with the data, the filters and the local day of the load, so the bars always match their labels. `lib/periods.ts` also adds the empty periods up to today and cuts the first and last bar to the range, so a click on a bar selects exactly the scrobbles it counts. `lib/chartScale.ts` picks round numbers for the axis.

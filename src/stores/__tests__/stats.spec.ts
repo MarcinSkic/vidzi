@@ -1,17 +1,20 @@
-import type { FilesPage, ScrobblesByPeriod, ScrobblesPage, TotalTime } from '@/types/scrobbles'
+import type { FilesPage, FoldersPage, ScrobblesByPeriod, ScrobblesPage, TotalTime } from '@/types/scrobbles'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { nextTick } from 'vue'
 import { toast } from 'vue-sonner'
 import { endOfLocalDayUtc, startOfLocalDayUtc } from '@/lib/filters'
-import { checkFileNameRegex, deleteScrobbles, getScrobbles, getScrobblesByFile, getScrobblesByPeriod, getTotalTime, updateScrobbles } from '@/services/tauri'
+import { checkFileRegex, deleteScrobbles, getScrobbles, getScrobblesByFile, getScrobblesByFolder, getScrobblesByPeriod, getTotalTime, updateScrobbles } from '@/services/tauri'
 import { useStatsStore } from '../stats'
+import { useThumbnailsStore } from '../thumbnails'
 
 vi.mock('@/services/tauri', () => ({
-  checkFileNameRegex: vi.fn(),
+  checkFileRegex: vi.fn(),
   deleteScrobbles: vi.fn(),
   updateScrobbles: vi.fn(),
   getScrobbles: vi.fn(),
   getScrobblesByFile: vi.fn(),
+  getScrobblesByFolder: vi.fn(),
   getScrobblesByPeriod: vi.fn(),
   getTotalTime: vi.fn(),
   logError: vi.fn(),
@@ -51,6 +54,21 @@ function historyPage(fileName: string, total = 250): ScrobblesPage {
   }
 }
 const filesPage: FilesPage = { items: [], total: 0 }
+function foldersPage(folder: string, total = 250): FoldersPage {
+  return {
+    items: [
+      {
+        folder,
+        fileCount: 1,
+        count: 2,
+        totalScrobbleDuration: 80,
+        thumbnailScrobbleId: null,
+      },
+    ],
+    total,
+    withoutFolder: 3,
+  }
+}
 const byPeriod: ScrobblesByPeriod = {
   periods: [
     { period: '2026', count: 3, totalScrobbleDuration: 240 },
@@ -83,9 +101,10 @@ describe('stats store', () => {
       getItem: (key: string) => stored.get(key) ?? null,
       setItem: (key: string, value: string) => stored.set(key, value),
     })
-    vi.mocked(checkFileNameRegex).mockReset().mockResolvedValue(null)
+    vi.mocked(checkFileRegex).mockReset().mockResolvedValue(null)
     vi.mocked(getScrobbles).mockReset().mockResolvedValue(historyPage('first'))
     vi.mocked(getScrobblesByFile).mockReset().mockResolvedValue(filesPage)
+    vi.mocked(getScrobblesByFolder).mockReset().mockResolvedValue(foldersPage('F:\\Anime'))
     vi.mocked(getScrobblesByPeriod).mockReset().mockResolvedValue(byPeriod)
     vi.mocked(getTotalTime).mockReset().mockResolvedValue(totalTime)
     vi.mocked(toast.error).mockReset()
@@ -101,9 +120,9 @@ describe('stats store', () => {
     await stats.setHistoryPagination({ pageIndex: 2, pageSize: 100 })
 
     vi.mocked(getScrobbles).mockResolvedValue(historyPage('filtered'))
-    await stats.applyFilters({ fileNameRegex: 'ep' })
+    await stats.applyFilters({ fileRegex: 'ep' })
 
-    expect(stats.filters).toEqual({ fileNameRegex: 'ep' })
+    expect(stats.filters).toEqual({ fileRegex: 'ep' })
     expect(stats.historyPagination.pageIndex).toBe(0)
     expect(stats.history.items[0]?.fileName).toBe('filtered')
     expect(stats.loadError).toBeNull()
@@ -114,7 +133,7 @@ describe('stats store', () => {
     await stats.setHistoryPagination({ pageIndex: 1, pageSize: 100 })
 
     vi.mocked(getScrobbles).mockRejectedValue('no such table: scrobbles')
-    await stats.applyFilters({ fileNameRegex: 'ep' })
+    await stats.applyFilters({ fileRegex: 'ep' })
 
     expect(stats.filters).toEqual({})
     expect(stats.historyPagination.pageIndex).toBe(1)
@@ -238,21 +257,21 @@ describe('stats store', () => {
 
   it('shows an invalid regex without loading, until it is valid', async () => {
     const stats = useStatsStore()
-    vi.mocked(checkFileNameRegex).mockResolvedValue('unclosed group')
-    await stats.applyFilters({ fileNameRegex: '(' })
+    vi.mocked(checkFileRegex).mockResolvedValue('unclosed group')
+    await stats.applyFilters({ fileRegex: '(' })
     // another field changes meanwhile
-    await stats.applyFilters({ fileNameRegex: '(', excludeImported: true })
+    await stats.applyFilters({ fileRegex: '(', excludeImported: true })
 
-    expect(stats.fileNameRegexError).toBe('unclosed group')
+    expect(stats.fileRegexError).toBe('unclosed group')
     expect(getScrobbles).not.toHaveBeenCalled()
     expect(stats.filters).toEqual({})
     expect(stats.loadError).toBeNull()
     expect(toast.error).not.toHaveBeenCalled()
 
-    vi.mocked(checkFileNameRegex).mockResolvedValue(null)
-    await stats.applyFilters({ fileNameRegex: '()', excludeImported: true })
-    expect(stats.fileNameRegexError).toBeNull()
-    expect(stats.filters).toEqual({ fileNameRegex: '()', excludeImported: true })
+    vi.mocked(checkFileRegex).mockResolvedValue(null)
+    await stats.applyFilters({ fileRegex: '()', excludeImported: true })
+    expect(stats.fileRegexError).toBeNull()
+    expect(stats.filters).toEqual({ fileRegex: '()', excludeImported: true })
   })
 
   it.each([
@@ -261,15 +280,15 @@ describe('stats store', () => {
   ])('ignores an older regex check that ends later: %s', async (_, olderResult) => {
     const stats = useStatsStore()
     const slow = deferred<string | null>()
-    vi.mocked(checkFileNameRegex).mockReturnValueOnce(slow.promise)
+    vi.mocked(checkFileRegex).mockReturnValueOnce(slow.promise)
 
-    const older = stats.applyFilters({ fileNameRegex: 'old' })
-    await stats.applyFilters({ fileNameRegex: 'new' })
+    const older = stats.applyFilters({ fileRegex: 'old' })
+    await stats.applyFilters({ fileRegex: 'new' })
     slow.resolve(olderResult)
     await older
 
-    expect(stats.fileNameRegexError).toBeNull()
-    expect(stats.filters).toEqual({ fileNameRegex: 'new' })
+    expect(stats.fileRegexError).toBeNull()
+    expect(stats.filters).toEqual({ fileRegex: 'new' })
     expect(getScrobbles).toHaveBeenCalledTimes(1)
   })
 
@@ -277,23 +296,23 @@ describe('stats store', () => {
     const stats = useStatsStore()
     // the same as the empty filters at the start
     await stats.applyFilters({
-      fileNameRegex: null,
+      fileRegex: null,
       fromDate: null,
       toDate: null,
       excludeImported: false,
     })
     expect(getScrobbles).not.toHaveBeenCalled()
 
-    await stats.applyFilters({ fileNameRegex: 'ep' })
+    await stats.applyFilters({ fileRegex: 'ep' })
     await stats.setHistoryPagination({ pageIndex: 4, pageSize: 100 })
     vi.mocked(getScrobbles).mockClear()
-    vi.mocked(checkFileNameRegex).mockResolvedValueOnce('unclosed group')
-    await stats.applyFilters({ fileNameRegex: 'ep(' })
-    await stats.applyFilters({ fileNameRegex: 'ep' })
+    vi.mocked(checkFileRegex).mockResolvedValueOnce('unclosed group')
+    await stats.applyFilters({ fileRegex: 'ep(' })
+    await stats.applyFilters({ fileRegex: 'ep' })
 
     expect(getScrobbles).not.toHaveBeenCalled()
     expect(stats.historyPagination.pageIndex).toBe(4)
-    expect(stats.fileNameRegexError).toBeNull()
+    expect(stats.fileRegexError).toBeNull()
   })
 
   it('loads unchanged filters again after a failure', async () => {
@@ -326,12 +345,12 @@ describe('stats store', () => {
 
   it('reports a check that could not be done', async () => {
     const stats = useStatsStore()
-    vi.mocked(checkFileNameRegex).mockResolvedValueOnce('unclosed group')
-    await stats.applyFilters({ fileNameRegex: '(' })
-    vi.mocked(checkFileNameRegex).mockRejectedValue('no answer')
-    await stats.applyFilters({ fileNameRegex: 'ep' })
+    vi.mocked(checkFileRegex).mockResolvedValueOnce('unclosed group')
+    await stats.applyFilters({ fileRegex: '(' })
+    vi.mocked(checkFileRegex).mockRejectedValue('no answer')
+    await stats.applyFilters({ fileRegex: 'ep' })
 
-    expect(stats.fileNameRegexError).toBeNull()
+    expect(stats.fileRegexError).toBeNull()
     expect(stats.loadError).toBe('no answer')
     expect(toast.error).toHaveBeenCalledTimes(1)
     expect(getScrobbles).not.toHaveBeenCalled()
@@ -501,14 +520,181 @@ describe('stats store', () => {
     vi.mocked(updateScrobbles).mockRejectedValueOnce('database error: locked')
     await expect(stats.editScrobbles(target, changes)).rejects.toBe('database error: locked')
     expect(getScrobbles).not.toHaveBeenCalled()
+    expect(useThumbnailsStore().version).toBe(0)
 
     vi.mocked(updateScrobbles).mockResolvedValueOnce(1)
     vi.mocked(getScrobbles).mockResolvedValue(historyPage('b.mkv'))
     expect(await stats.editScrobbles(target, changes)).toBe(1)
     expect(updateScrobbles).toHaveBeenLastCalledWith(target, changes)
+    expect(useThumbnailsStore().version).toBe(1)
     expect(stats.history.items[0]?.fileName).toBe('b.mkv')
-    for (const load of [getScrobblesByFile, getScrobblesByPeriod, getTotalTime])
+    for (const load of [
+      getScrobblesByFile,
+      getScrobblesByFolder,
+      getScrobblesByPeriod,
+      getTotalTime,
+    ])
       expect(load).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    [undefined, 'fullPath'],
+    ['drive', 'fullPath'],
+    ['name', 'name'],
+  ])('stored grouping %s means %s', async (value, grouping) => {
+    if (value !== undefined)
+      stored.set('folderGrouping', value)
+    const stats = useStatsStore()
+    expect(stats.folderGrouping).toBe(grouping)
+    await stats.refresh()
+    expect(getScrobblesByFolder).toHaveBeenLastCalledWith(
+      {},
+      grouping,
+      { pageIndex: 0, pageSize: 100 },
+      { column: 'count', direction: 'desc' },
+    )
+  })
+
+  it('changes the grouping together with its rows, from the first page, and stores it', async () => {
+    const stats = useStatsStore()
+    await stats.setFoldersPagination({ pageIndex: 1, pageSize: 100 })
+    const slow = deferred<FoldersPage>()
+    vi.mocked(getScrobblesByFolder).mockReturnValueOnce(slow.promise)
+
+    const grouping = stats.setFolderGrouping('name')
+    expect(stats.folderGrouping).toBe('fullPath')
+    slow.resolve(foldersPage('Anime'))
+    await grouping
+    await nextTick()
+
+    expect(stats.folderGrouping).toBe('name')
+    expect(stats.foldersPagination.pageIndex).toBe(0)
+    expect(stats.folders.items[0]?.folder).toBe('Anime')
+    expect(stored.get('folderGrouping')).toBe('name')
+    expect(getScrobbles).not.toHaveBeenCalled()
+    expect(getScrobblesByFile).not.toHaveBeenCalled()
+  })
+
+  it('keeps the grouping and the folders when loading only them fails', async () => {
+    const stats = useStatsStore()
+    await stats.refresh()
+    vi.mocked(getScrobblesByFolder).mockRejectedValueOnce('database is locked')
+    await stats.setFolderGrouping('name')
+    await nextTick()
+
+    expect(stats.folderGrouping).toBe('fullPath')
+    expect(stats.folders.items[0]?.folder).toBe('F:\\Anime')
+    expect(stored.has('folderGrouping')).toBe(false)
+    expect(stats.loadError).toBe('database is locked')
+    expect(stats.foldersError).toBeNull()
+  })
+
+  it('shows the first page of a new grouping when the pager is clicked while it loads', async () => {
+    const stats = useStatsStore()
+    await stats.setFoldersPagination({ pageIndex: 1, pageSize: 100 })
+    const grouping = stats.setFolderGrouping('name')
+    await stats.setFoldersPagination({ pageIndex: 2, pageSize: 100 })
+    await grouping
+
+    expect(stats.folderGrouping).toBe('name')
+    expect(stats.foldersPagination.pageIndex).toBe(0)
+  })
+
+  it('loads the other parts also when the folders fail, until they can be loaded', async () => {
+    const stats = useStatsStore()
+    await stats.setFoldersPagination({ pageIndex: 1, pageSize: 100 })
+    vi.mocked(getScrobblesByFolder).mockRejectedValueOnce('no such function: folder_path')
+    vi.mocked(getScrobbles).mockResolvedValue(historyPage('filtered'))
+    await stats.applyFilters({ excludeImported: true })
+
+    expect(stats.filters).toEqual({ excludeImported: true })
+    expect(stats.history.items[0]?.fileName).toBe('filtered')
+    expect(stats.loadError).toBeNull()
+    expect(stats.foldersError).toBe('no such function: folder_path')
+
+    // not about the folders
+    await stats.setHistoryPagination({ pageIndex: 1, pageSize: 100 })
+    expect(stats.foldersError).not.toBeNull()
+
+    // the same filters again, as a retry
+    await stats.applyFilters({ excludeImported: true })
+    expect(stats.foldersError).toBeNull()
+    expect(stats.foldersPagination.pageIndex).toBe(0)
+  })
+
+  it('keeps the grouping when its folders fail together with other parts', async () => {
+    const stats = useStatsStore()
+    await stats.refresh()
+    const slow = deferred<FoldersPage>()
+    vi.mocked(getScrobblesByFolder)
+      .mockReturnValueOnce(slow.promise)
+      .mockRejectedValueOnce('database is locked')
+
+    const grouping = stats.setFolderGrouping('name')
+    await stats.applyFilters({ excludeImported: true })
+    slow.resolve(foldersPage('Anime'))
+    await grouping
+    await nextTick()
+
+    expect(vi.mocked(getScrobblesByFolder).mock.lastCall?.[1]).toBe('name')
+    expect(stats.filters).toEqual({ excludeImported: true })
+    expect(stats.foldersError).toBe('database is locked')
+    expect(stats.folderGrouping).toBe('fullPath')
+    expect(stored.has('folderGrouping')).toBe(false)
+
+    // and can be chosen again
+    await stats.setFolderGrouping('name')
+    await nextTick()
+    expect(stats.foldersError).toBeNull()
+    expect(stats.folderGrouping).toBe('name')
+    expect(stored.get('folderGrouping')).toBe('name')
+  })
+
+  it('goes to the last page of folders when the one shown is gone', async () => {
+    const stats = useStatsStore()
+    await stats.setFoldersPagination({ pageIndex: 2, pageSize: 100 })
+    vi.mocked(getScrobblesByFolder)
+      .mockResolvedValueOnce({ items: [], total: 150, withoutFolder: 0 })
+      .mockResolvedValueOnce(foldersPage('last', 150))
+    await stats.refresh()
+
+    expect(stats.foldersPagination.pageIndex).toBe(1)
+    expect(stats.folders.items[0]?.folder).toBe('last')
+  })
+
+  it('moves the sorting of Files and Folders to the new measure in one load', async () => {
+    const stats = useStatsStore()
+    await stats.setFoldersSorting([
+      { id: 'count', desc: false },
+    ])
+    vi.mocked(getScrobblesByFolder).mockClear()
+    const slow = deferred<FilesPage>()
+    vi.mocked(getScrobblesByFile).mockReturnValueOnce(slow.promise)
+    const change = stats.setMeasure('time')
+    await nextTick()
+    // Neither is shown before the other.
+    expect(stats.foldersSorting[0]?.id).toBe('count')
+    slow.resolve(filesPage)
+    await change
+
+    expect(stats.filesSorting).toEqual([
+      { id: 'totalScrobbleDuration', desc: true },
+    ])
+    expect(stats.foldersSorting).toEqual([
+      { id: 'totalScrobbleDuration', desc: false },
+    ])
+    expect(getScrobblesByFile).toHaveBeenCalledOnce()
+    expect(getScrobblesByFolder).toHaveBeenCalledOnce()
+  })
+
+  it('does not reload Folders sorted by something else when the measure changes', async () => {
+    const stats = useStatsStore()
+    await stats.setFoldersSorting([
+      { id: 'fileCount', desc: true },
+    ])
+    await stats.setMeasure('time')
+    expect(stats.foldersSorting[0]?.id).toBe('fileCount')
+    expect(getScrobblesByFolder).toHaveBeenCalledOnce()
   })
 
   it('loads nothing when the deletion failed', async () => {

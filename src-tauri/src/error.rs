@@ -33,7 +33,7 @@ pub enum AppError {
 
     /// Patterns use the Rust `regex` syntax, which — unlike many regex engines — has no
     /// lookaround and no backreferences, so a pattern that works elsewhere can be rejected here.
-    #[error("invalid file name regex (lookaround and backreferences are not supported): {0}")]
+    #[error("invalid regex (lookaround and backreferences are not supported): {0}")]
     Regex(#[from] regex::Error),
 
     /// A CSV row that parsed but holds a value we cannot use (bad date, negative count…).

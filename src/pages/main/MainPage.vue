@@ -4,7 +4,7 @@ import type { SelectedRow } from './scrobbleSelection'
 import type { DayRange } from '@/lib/periods'
 import type { GroupedByFile } from '@/types/scrobbles'
 import { FolderOpen, ScrollText } from '@lucide/vue'
-import { computed, onMounted, ref, useTemplateRef } from 'vue'
+import { computed, nextTick, onMounted, ref, useTemplateRef } from 'vue'
 import { toast } from 'vue-sonner'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -15,9 +15,10 @@ import { getAppName, logError, openDataDir, openLogDir } from '@/services/tauri'
 import { useDiscordStore } from '@/stores/discord'
 import { useStatsStore } from '@/stores/stats'
 import { useStatusStore } from '@/stores/status'
+import { useThumbnailsStore } from '@/stores/thumbnails'
 import { useUpdateStore } from '@/stores/update'
 import AddFolderDialog from './AddFolderDialog.vue'
-import { filesColumns, historyColumns } from './columns'
+import { createFilesColumns, historyColumns } from './columns'
 import CsvImportButton from './CsvImportButton.vue'
 import DataTable from './DataTable.vue'
 import { daySummary } from './daySummary'
@@ -27,11 +28,13 @@ import EditMenuItems from './EditMenuItems.vue'
 import EditScrobblesDialog from './EditScrobblesDialog.vue'
 import FileAnilistDialog from './FileAnilistDialog.vue'
 import FiltersForm from './FiltersForm.vue'
+import FoldersTab from './FoldersTab.vue'
 import MeasureSwitch from './MeasureSwitch.vue'
 import PeriodChart from './PeriodChart.vue'
 import ScrobbleMenu from './ScrobbleMenu.vue'
 import StatusCard from './StatusCard.vue'
 import ThemeSwitch from './ThemeSwitch.vue'
+import ThumbnailPopup from './ThumbnailPopup.vue'
 import TotalTime from './TotalTime.vue'
 import UpdateAlert from './UpdateAlert.vue'
 
@@ -39,6 +42,7 @@ const statusStore = useStatusStore()
 const stats = useStatsStore()
 const updateStore = useUpdateStore()
 const discordStore = useDiscordStore()
+const thumbnailsStore = useThumbnailsStore()
 
 const appName = ref('Vidzi')
 const filtersForm = useTemplateRef('filtersForm')
@@ -48,6 +52,9 @@ const addFolderDialog = useTemplateRef('addFolderDialog')
 const editDialog = useTemplateRef('editDialog')
 const deleteDialog = useTemplateRef('deleteDialog')
 
+/** The selected list: History, Files or Folders. */
+const listTab = ref<string | number>('history')
+const filesColumns = createFilesColumns(fileName => void showInHistory(fileName))
 const filesColumnsWithBars = computed(() => filesColumns(stats.measure, stats.files.items))
 // Sorted by anything else, the days would be mixed.
 const isHistoryByDay = computed(() => stats.historySorting[0]?.id === 'playedAt')
@@ -58,6 +65,7 @@ onMounted(() => {
   void stats.start()
   void updateStore.start()
   void discordStore.start()
+  void thumbnailsStore.start()
 })
 
 async function loadAppName(): Promise<void> {
@@ -88,7 +96,7 @@ function editAnilist(path: string, opener: HTMLElement | null = null): void {
   fileAnilistDialog.value?.open(path)
 }
 
-function addFolder(folders: string[], opener: HTMLElement): void {
+function addFolder(folders: string[], opener: HTMLElement | null = null): void {
   dialogOpener = opener
   addFolderDialog.value?.open(folders)
 }
@@ -109,18 +117,24 @@ function fileRow(file: GroupedByFile): SelectedRow {
 }
 
 /**
- * To the button that opened the dialog, unless it is gone or the player has gone on to a file without
- * a possible entry. Otherwise to the selected tab, the inner one if there is one: it is always there,
- * and focusing any other tab would switch to it.
+ * The inner one if there is one. It is always there, and focusing any other tab would switch to it.
  */
-function returnFocus(): void {
-  const isOpenerUsable = dialogOpener?.isConnected && dialogOpener.getAttribute('aria-disabled') !== 'true'
+function selectedTab(): HTMLElement | undefined {
   const selectedTabs: HTMLElement[] = [
     ...mainTabs.value?.$el.querySelectorAll('[role=tab][data-state=active]') ?? [],
   ]
+  return selectedTabs.filter(tab => tab.checkVisibility()).at(-1)
+}
+
+/**
+ * To the button that opened the dialog, unless it is gone or the player has gone on to a file without
+ * a possible entry. Otherwise to the selected tab.
+ */
+function returnFocus(): void {
+  const isOpenerUsable = dialogOpener?.isConnected && dialogOpener.getAttribute('aria-disabled') !== 'true'
   const target = isOpenerUsable
     ? dialogOpener
-    : selectedTabs.filter(tab => tab.checkVisibility()).at(-1)
+    : selectedTab()
   target?.focus({ preventScroll: true })
 }
 
@@ -128,8 +142,20 @@ function returnFocus(): void {
 async function onPeriodSelected(days: DayRange | null): Promise<void> {
   await filtersForm.value?.setDays(days?.from, days?.to)
   // Nothing was loaded, and the message under the field can be off screen.
-  if (stats.fileNameRegexError !== null)
-    toast.error('Fix the file name regex first; until then the chart cannot change.')
+  if (stats.fileRegexError !== null)
+    toast.error('Fix the path or file name regex first; until then the chart cannot change.')
+}
+
+/** The plays of one file, from its name in Files. */
+async function showInHistory(fileName: string): Promise<void> {
+  await filtersForm.value?.setFileName(fileName)
+  // Nothing was loaded, so History would show the plays of other files. The error is already shown.
+  if (stats.loadError !== null)
+    return
+  listTab.value = 'history'
+  await nextTick()
+  // The clicked name is gone. With scrolling: it could be far below the beginning of History.
+  selectedTab()?.focus()
 }
 
 // Typed handlers: the generic DataTable emits the TanStack state for the store actions.
@@ -197,13 +223,16 @@ function onFilesSorting(next: SortingState): void {
           <!-- `wide`: the table is at most 1152px wide and the chart is to the right of it. -->
           <div class="grid grid-cols-[minmax(0,1fr)] gap-4 wide:grid-cols-[minmax(0,1fr)_400px] wide:items-start wide:gap-6">
             <PeriodChart class="wide:order-2" @select="onPeriodSelected" />
-            <Tabs default-value="history">
+            <Tabs v-model="listTab">
               <TabsList>
                 <TabsTrigger value="history">
                   History
                 </TabsTrigger>
                 <TabsTrigger value="files">
                   Files
+                </TabsTrigger>
+                <TabsTrigger value="folders">
+                  Folders
                 </TabsTrigger>
               </TabsList>
               <TabsContent value="history">
@@ -225,6 +254,7 @@ function onFilesSorting(next: SortingState): void {
                     <ScrobbleMenu
                       :scrobble="row"
                       @edit-anilist="editAnilist"
+                      @add-folder="addFolder"
                       @edit="editRow({ kind: 'scrobble', scrobble: row })"
                       @delete="deleteRow({ kind: 'scrobble', scrobble: row })"
                     />
@@ -249,6 +279,9 @@ function onFilesSorting(next: SortingState): void {
                   </template>
                 </DataTable>
               </TabsContent>
+              <TabsContent value="folders">
+                <FoldersTab />
+              </TabsContent>
             </Tabs>
           </div>
         </div>
@@ -258,6 +291,7 @@ function onFilesSorting(next: SortingState): void {
       </TabsContent>
     </Tabs>
 
+    <ThumbnailPopup />
     <FileAnilistDialog ref="fileAnilistDialog" @return-focus="returnFocus" />
     <AddFolderDialog ref="addFolderDialog" @return-focus="returnFocus" />
     <EditScrobblesDialog ref="editDialog" @return-focus="returnFocus" />

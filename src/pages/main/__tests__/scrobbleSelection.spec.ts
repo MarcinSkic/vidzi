@@ -59,8 +59,15 @@ describe('targetOf', () => {
 })
 
 describe('canFiltersSplitFile', () => {
-  it('is false for the file name alone', () => {
-    expect(canFiltersSplitFile({ fileNameRegex: 'H', excludeImported: false })).toBe(false)
+  it('is true for every filter, also a regex, which can match only some of the paths', () => {
+    expect(canFiltersSplitFile({})).toBe(false)
+    expect(canFiltersSplitFile({
+      fileRegex: null,
+      fromDate: null,
+      toDate: null,
+      excludeImported: false,
+    })).toBe(false)
+    expect(canFiltersSplitFile({ fileRegex: 'H' })).toBe(true)
     expect(canFiltersSplitFile({ fromDate: '2026-12-01T00:00:00.000Z' })).toBe(true)
     expect(canFiltersSplitFile({ excludeImported: true })).toBe(true)
   })

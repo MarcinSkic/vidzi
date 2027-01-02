@@ -9,14 +9,14 @@ export interface CalendarDay {
 
 /** What the filter form edits; converted to the command's `Filters` by `toFilters`. */
 export interface FilterForm {
-  fileNameRegex: string
+  fileRegex: string
   fromDay: CalendarDay | undefined
   toDay: CalendarDay | undefined
   excludeImported: boolean
 }
 
 export const EMPTY_FILTER_FORM: FilterForm = {
-  fileNameRegex: '',
+  fileRegex: '',
   fromDay: undefined,
   toDay: undefined,
   excludeImported: false,
@@ -34,17 +34,25 @@ export function endOfLocalDayUtc(day: CalendarDay): string {
 
 /** Whether both select the same rows; a missing field is the same as an empty one. */
 export function areFiltersEqual(a: Filters, b: Filters): boolean {
-  return (a.fileNameRegex ?? null) === (b.fileNameRegex ?? null)
+  return (a.fileRegex ?? null) === (b.fileRegex ?? null)
     && (a.fromDate ?? null) === (b.fromDate ?? null)
     && (a.toDate ?? null) === (b.toDate ?? null)
     && (a.excludeImported ?? false) === (b.excludeImported ?? false)
 }
 
+/**
+ * The text as a pattern that matches exactly it. The same characters as `regex::escape` in Rust, which
+ * runs the filter; that crate rejects a backslash before a letter with no special meaning.
+ */
+export function escapeForRegex(text: string): string {
+  return text.replace(/[\\.+*?()|[\]{}^$#&\-~]/g, String.raw`\$&`)
+}
+
 export function toFilters(form: FilterForm): Filters {
   return {
-    fileNameRegex: form.fileNameRegex.trim() === ''
+    fileRegex: form.fileRegex.trim() === ''
       ? null
-      : form.fileNameRegex,
+      : form.fileRegex,
     fromDate: form.fromDay
       ? startOfLocalDayUtc(form.fromDay)
       : null,

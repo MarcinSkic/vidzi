@@ -159,6 +159,11 @@ impl ListedFile {
         file_name.to_lowercase() == self.full_name.to_lowercase()
     }
 
+    /// The entry that counts for the file.
+    pub fn into_anilist(self) -> Option<AnilistEntry> {
+        self.anilist
+    }
+
     /// Everything the templates can use. The name, also the one taken apart by the regex, is the one
     /// from the location. The caller has to know that `title` is about this file.
     pub fn fields(&self, title: Option<String>, names: &mut NameParser) -> Fields {
@@ -278,6 +283,37 @@ pub fn normalise_folder(path: &str) -> Option<String> {
 /// The path of a file in the form it is stored in: `\` only. `None` when it is not one of a file.
 pub fn normalise_file(path: &str) -> Option<String> {
     Some(join_parts(&file_parts(path)?))
+}
+
+/// The folder that the file is directly in, written as in [`normalise_folder`]: `F:\Anime`, `F:\`
+/// or `\\nas\films`. `None` when `path` is not one of a file. Unlike `file_parts` it accepts a name
+/// without an extension: this is for statistics, where nothing private can get out.
+pub fn folder_of_file(path: &str) -> Option<String> {
+    Some(join_parts(&folder_parts(path)?))
+}
+
+/// Only the last part of [`folder_of_file`]: `Anime`, but the whole `F:\` for a file directly on a
+/// drive, which has no folder with a name.
+pub fn folder_name_of_file(path: &str) -> Option<String> {
+    let parts = folder_parts(path)?;
+    match parts.as_slice() {
+        [drive] => Some(join_parts(std::slice::from_ref(drive))),
+        _ => parts.last().cloned(),
+    }
+}
+
+fn folder_parts(path: &str) -> Option<Vec<String>> {
+    if path.ends_with(['\\', '/']) {
+        return None;
+    }
+    let mut parts = path_parts(path)?;
+    // Takes off the file name. At least the drive is left: a path of only a drive ends with `\`.
+    parts.pop();
+    match parts.as_slice() {
+        // `\\nas\a.mkv`: a server holds shares, not files, so this is not a path of a file.
+        [root, _server] if root == r"\\" => None,
+        _ => Some(parts),
+    }
 }
 
 /// The opposite of `path_parts`.
@@ -521,6 +557,38 @@ mod tests {
         check_hidden(r"F:\Anime\Show 1.5\", r"F:\Anime");
         check_hidden(r"F:\Anime\.mkv", r"F:\Anime");
         check_hidden(r"F:\Anime\Show.", r"F:\Anime");
+    }
+
+    #[test]
+    fn folder_of_a_file() {
+        for (path, folder, name) in [
+            (r"F:\Anime\Żółw\a.mkv", r"F:\Anime\Żółw", "Żółw"),
+            ("F:/Anime//Żółw/a.mkv", r"F:\Anime\Żółw", "Żółw"),
+            (r"F:\Anime\without extension", r"F:\Anime", "Anime"),
+            (r"F:\a.mkv", r"F:\", r"F:\"),
+            (r"\\nas\films\a.mkv", r"\\nas\films", "films"),
+            (r"\\nas\films\Anime\a.mkv", r"\\nas\films\Anime", "Anime"),
+        ] {
+            assert_eq!(folder_of_file(path).as_deref(), Some(folder), "{path}");
+            assert_eq!(folder_name_of_file(path).as_deref(), Some(name), "{path}");
+        }
+        for path in [
+            "",
+            "a.mkv",
+            "F:",
+            r"F:\",
+            r"F:a.mkv",
+            r"F:\Anime\",
+            r"F:\Anime\..\a.mkv",
+            r"\\nas",
+            r"\\nas\a.mkv",
+            r"\\?\F:\Anime\a.mkv",
+            "file:///home/user/a.mkv",
+            "https://example.com/films/a.mkv",
+        ] {
+            assert_eq!(folder_of_file(path), None, "{path}");
+            assert_eq!(folder_name_of_file(path), None, "{path}");
+        }
     }
 
     #[test]

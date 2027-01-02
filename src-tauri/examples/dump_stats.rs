@@ -45,7 +45,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--regex" => filters.file_name_regex = Some(value(&mut args, "--regex")?),
+            "--regex" => filters.file_regex = Some(value(&mut args, "--regex")?),
             "--from" => filters.from_date = Some(local_arg(&mut args, "--from")?),
             "--to" => filters.to_date = Some(local_arg(&mut args, "--to")?),
             "--exclude-imported" => filters.exclude_imported = Some(true),

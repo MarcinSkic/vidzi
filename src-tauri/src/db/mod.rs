@@ -19,6 +19,7 @@ use rusqlite::{Connection, OpenFlags};
 use rusqlite_migration::{M, Migrations};
 use tauri::{AppHandle, Emitter, Manager};
 
+use crate::discord::presence::{folder_name_of_file, folder_of_file, path_key};
 use crate::error::AppError;
 use crate::settings::Settings;
 
@@ -255,6 +256,31 @@ pub fn register_functions(conn: &Connection) -> Result<(), AppError> {
             // `get` turns the second argument into a Rust value; NULL text → NULL result.
             let text: Option<String> = ctx.get(1)?;
             Ok(text.map(|text| regex.is_match(&text)))
+        },
+    )?;
+    // For grouping by folder; see `FolderGrouping` in `scrobbles.rs`.
+    register_text_function(conn, "folder_path", folder_of_file)?;
+    register_text_function(conn, "folder_name", folder_name_of_file)?;
+    register_text_function(conn, "path_key", path_key)?;
+    // SQLite's own `lower` and `NOCASE` know only ASCII: for them `Ż` and `ż` differ.
+    register_text_function(conn, "unicode_lower", |text| Some(text.to_lowercase()))?;
+    Ok(())
+}
+
+/// Makes a Rust function from text to text callable in SQL. NULL in gives NULL out, and so does
+/// `None`. `fn(…)` is the type of a plain function, or of a closure that captures nothing.
+fn register_text_function(
+    conn: &Connection,
+    name: &str,
+    function: fn(&str) -> Option<String>,
+) -> Result<(), AppError> {
+    conn.create_scalar_function(
+        name,
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        move |ctx| {
+            let text: Option<String> = ctx.get(0)?;
+            Ok(text.and_then(|text| function(&text)))
         },
     )?;
     Ok(())
@@ -646,6 +672,32 @@ mod tests {
         assert!(matches("OP\\d", "0377. Witch Hat Atelier OP1.mkv"));
         assert!(!matches("op\\d", "0377. Witch Hat Atelier OP1.mkv"));
         assert!(matches("^0377", "0377. Witch Hat Atelier OP1.mkv"));
+    }
+
+    #[test]
+    fn text_functions_pass_null_through_and_know_polish_letters() {
+        let conn = open_in_memory();
+        let result = |sql: &str| -> Option<String> {
+            conn.query_row(&format!("SELECT {sql}"), [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(
+            result(r"folder_path('F:\Żółw\a.mkv')").as_deref(),
+            Some(r"F:\Żółw")
+        );
+        assert_eq!(
+            result(r"folder_name('F:\Żółw\a.mkv')").as_deref(),
+            Some("Żółw")
+        );
+        assert_eq!(
+            result(r"path_key('F:/Żółw/A.mkv')").as_deref(),
+            Some(r"f:\żółw\a.mkv")
+        );
+        assert_eq!(result("unicode_lower('ŻÓŁW')").as_deref(), Some("żółw"));
+        for function in ["folder_path", "folder_name", "path_key", "unicode_lower"] {
+            assert_eq!(result(&format!("{function}(NULL)")), None, "{function}");
+        }
+        assert_eq!(result("folder_path('a.mkv')"), None);
     }
 
     #[test]

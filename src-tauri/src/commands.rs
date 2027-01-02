@@ -17,8 +17,9 @@ use crate::db::editing::{self, ScrobbleChanges, ScrobbleTarget, TargetSummary};
 use crate::db::filters::{self, Filters};
 use crate::db::paging::{PageRequest, PageResult};
 use crate::db::scrobbles::{
-    self, DEFAULT_FILES_SORT, DEFAULT_HISTORY_SORT, FilesSort, GroupedByFile, HistoryPage,
-    HistorySort, Period, ScrobblesByPeriod, TotalTime,
+    self, DEFAULT_FILES_SORT, DEFAULT_FOLDERS_SORT, DEFAULT_HISTORY_SORT, FilesSort,
+    FolderGrouping, FoldersPage, FoldersSort, GroupedByFile, HistoryPage, HistorySort, Period,
+    ScrobblesByPeriod, TotalTime,
 };
 use crate::db::{self, csv_import, with_db};
 use crate::discord::preview::FolderPreview;
@@ -169,6 +170,23 @@ pub async fn get_scrobbles_by_file(
     .await
 }
 
+/// One page of the statistics per folder. Without `sort`: most played first.
+#[tauri::command]
+pub async fn get_scrobbles_by_folder(
+    app: AppHandle,
+    filters: Filters,
+    grouping: FolderGrouping,
+    page: Option<PageRequest>,
+    sort: Option<FoldersSort>,
+) -> Result<FoldersPage, AppError> {
+    let page = page.unwrap_or_default();
+    let sort = sort.unwrap_or(DEFAULT_FOLDERS_SORT);
+    with_db(&app, move |conn| {
+        scrobbles::group_by_folder_page(conn, &filters, grouping, sort, page)
+    })
+    .await
+}
+
 /// Total video length and total watched time of the matching scrobbles.
 #[tauri::command]
 pub async fn get_total_time(app: AppHandle, filters: Filters) -> Result<TotalTime, AppError> {
@@ -188,11 +206,11 @@ pub async fn get_scrobbles_by_period(
     .await
 }
 
-/// What is wrong with a file name regex; `None` (`null` in the window) when it is valid.
+/// What is wrong with the regex of the filters; `None` (`null` in the window) when it is valid.
 /// `async` only to stay off the main thread: some patterns take a while to compile.
 #[tauri::command]
-pub async fn check_file_name_regex(pattern: String) -> Option<String> {
-    filters::file_name_regex_error(&pattern)
+pub async fn check_file_regex(pattern: String) -> Option<String> {
+    filters::file_regex_error(&pattern)
 }
 
 /// How many scrobbles an edit or a deletion would reach, and whether they share a title.

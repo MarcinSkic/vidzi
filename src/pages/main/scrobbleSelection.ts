@@ -55,9 +55,12 @@ export function chosenEntries(row: SelectedRow, summary: TargetSummary, includes
     .map(entry => ({ ...entry, count: 1, renamable }))
 }
 
-/** Whether the filters can leave out some plays of a file; the name alone never splits them. */
+/**
+ * Whether the filters can leave out some plays of a file. A regex can, too: it also matches paths, and
+ * plays with the same file name can have different ones, or none.
+ */
 export function canFiltersSplitFile(filters: Filters): boolean {
-  return Boolean(filters.fromDate || filters.toDate || filters.excludeImported)
+  return Boolean(filters.fileRegex || filters.fromDate || filters.toDate || filters.excludeImported)
 }
 
 export function initialDraft(row: SelectedRow, summary: TargetSummary): ScrobbleDraft {

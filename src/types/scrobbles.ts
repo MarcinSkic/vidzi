@@ -35,6 +35,12 @@ export const scrobbleModelSchema = z.object({
 })
 export type ScrobbleModel = z.infer<typeof scrobbleModelSchema>
 
+/**
+ * The newest scrobble of the group with the path of a file, whose thumbnail stands for the group;
+ * `null` = none has one.
+ */
+const thumbnailScrobbleIdSchema = z.guid().nullable()
+
 export const groupedByFileSchema = z.object({
   fileName: z.string(),
   /** Average length of the file, ignoring unknown lengths. */
@@ -42,8 +48,21 @@ export const groupedByFileSchema = z.object({
   totalScrobbleDuration: fractionalSecondsSchema,
   repeatCount: z.number().int().nonnegative(),
   count: z.number().int().nonnegative(),
+  thumbnailScrobbleId: thumbnailScrobbleIdSchema,
 })
 export type GroupedByFile = z.infer<typeof groupedByFileSchema>
+
+/** The files directly in one folder, without its subfolders. */
+export const groupedByFolderSchema = z.object({
+  /** Its path or only its name, as asked for with `FolderGrouping`. */
+  folder: z.string(),
+  /** Different files, by their paths. */
+  fileCount: z.number().int().positive(),
+  count: z.number().int().positive(),
+  totalScrobbleDuration: fractionalSecondsSchema,
+  thumbnailScrobbleId: thumbnailScrobbleIdSchema,
+})
+export type GroupedByFolder = z.infer<typeof groupedByFolderSchema>
 
 /** A file with its own AniList entry among the chosen scrobbles. */
 export const ownEntrySchema = z.object({
@@ -114,3 +133,9 @@ export type ScrobblesPage = z.infer<typeof scrobblesPageSchema>
 
 export const filesPageSchema = pageResultSchema(groupedByFileSchema)
 export type FilesPage = z.infer<typeof filesPageSchema>
+
+export const foldersPageSchema = pageResultSchema(groupedByFolderSchema).extend({
+  /** Matching scrobbles in no folder: streams, discs, and those without a path. */
+  withoutFolder: z.number().int().nonnegative(),
+})
+export type FoldersPage = z.infer<typeof foldersPageSchema>

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { EMPTY_FILTER_FORM, endOfLocalDayUtc, startOfLocalDayUtc, toFilters } from '../filters'
+import { EMPTY_FILTER_FORM, endOfLocalDayUtc, escapeForRegex, startOfLocalDayUtc, toFilters } from '../filters'
 
 const day = { year: 2026, month: 3, day: 29 }
 
@@ -17,10 +17,37 @@ describe('local day → UTC', () => {
   })
 })
 
+describe('escapeForRegex', () => {
+  it('escapes the same characters as Rust, and no others', () => {
+    expect(escapeForRegex(String.raw`\.+*?()|[]{}^$#&-~`))
+      .toBe(String.raw`\\\.\+\*\?\(\)\|\[\]\{\}\^\$\#\&\-\~`)
+    // Rust rejects e.g. `\ż` and gives `\d` another meaning.
+    expect(escapeForRegex(' Zażółć_01, 進撃!\'@%=;/:"<> ')).toBe(' Zażółć_01, 進撃!\'@%=;/:"<> ')
+  })
+
+  it.each([
+    '[Group] Show - 01 (1080p) [A1B2].mkv',
+    ' spaces at the ends ',
+    'R&B #1 ~live~ {x} a+b=c^2 $5?.mp3',
+    'C:\\d\\w',
+    'Zażółć 進撃の巨人 🎵.flac',
+    '',
+  ])('matches only the name itself: "%s"', (name) => {
+    const pattern = new RegExp(`^${escapeForRegex(name)}$`)
+    expect(pattern.test(name)).toBe(true)
+    expect(pattern.test(`x${name}`)).toBe(false)
+    expect(pattern.test(`${name}x`)).toBe(false)
+  })
+
+  it('does not let a dot match another character', () => {
+    expect(new RegExp(`^${escapeForRegex('a.mkv')}$`).test('a_mkv')).toBe(false)
+  })
+})
+
 describe('toFilters', () => {
   it('sends nulls for an empty form', () => {
     expect(toFilters(EMPTY_FILTER_FORM)).toEqual({
-      fileNameRegex: null,
+      fileRegex: null,
       fromDate: null,
       toDate: null,
       excludeImported: false,
@@ -28,13 +55,13 @@ describe('toFilters', () => {
   })
 
   it('treats a whitespace-only regex as no filter but sends a real one unchanged', () => {
-    expect(toFilters({ ...EMPTY_FILTER_FORM, fileNameRegex: '   ' }).fileNameRegex).toBeNull()
-    expect(toFilters({ ...EMPTY_FILTER_FORM, fileNameRegex: ' ep 01' }).fileNameRegex).toBe(' ep 01')
+    expect(toFilters({ ...EMPTY_FILTER_FORM, fileRegex: '   ' }).fileRegex).toBeNull()
+    expect(toFilters({ ...EMPTY_FILTER_FORM, fileRegex: ' ep 01' }).fileRegex).toBe(' ep 01')
   })
 
   it('converts both days and the checkbox', () => {
     const filters = toFilters({
-      fileNameRegex: '',
+      fileRegex: '',
       fromDay: day,
       toDay: day,
       excludeImported: true,

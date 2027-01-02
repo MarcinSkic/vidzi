@@ -3,6 +3,7 @@ mod commands;
 pub mod db;
 mod discord;
 pub mod error;
+mod image_cache;
 pub mod media_source;
 pub mod mpv;
 pub mod paths;
@@ -12,10 +13,12 @@ pub mod scrobbler;
 pub mod settings;
 pub mod status;
 mod text;
+mod thumbnails;
 pub mod time;
 mod tray;
 mod updater;
 pub mod vlc;
+mod windows_thumbnails;
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -36,6 +39,7 @@ use crate::paths::AppDirs;
 use crate::scrobbler::service::ScrobblerHandle;
 use crate::settings::{LogLevel, Settings};
 use crate::status::StatusState;
+use crate::thumbnails::Thumbnails;
 use crate::updater::UpdaterState;
 
 /// Label of the only window, as declared in `tauri.conf.json` (`app.windows`). The window has
@@ -67,14 +71,27 @@ pub fn run() {
         }))
         // The native file picker for the CSV import; the window calls it through the JS API.
         .plugin(tauri_plugin_dialog::init())
+        // The pictures in the lists. Asynchronous: this closure runs on the main thread, so it only
+        // starts a task. `move` gives the task the request and the `responder`, which it calls when
+        // the picture is ready.
+        .register_asynchronous_uri_scheme_protocol(
+            thumbnails::PROTOCOL,
+            |context, request, responder| {
+                let app = context.app_handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    responder.respond(thumbnails::respond(&app, &request).await);
+                });
+            },
+        )
         // What the window may `invoke` (see `commands.rs`).
         .invoke_handler(tauri::generate_handler![
             commands::get_status,
             commands::get_scrobbles,
             commands::get_scrobbles_by_file,
+            commands::get_scrobbles_by_folder,
             commands::get_total_time,
             commands::get_scrobbles_by_period,
-            commands::check_file_name_regex,
+            commands::check_file_regex,
             commands::get_target_summary,
             commands::update_scrobbles,
             commands::delete_scrobbles,
@@ -221,6 +238,8 @@ fn init(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     // `manage` hands the value over to Tauri (it moves in); commands get it back later
     // through `State<…>`. `Mutex` because commands may run on several threads at once.
     app.manage(Mutex::new(conn));
+
+    app.manage(Thumbnails::start(dirs.images_dir())?);
 
     let status = StatusState::new(
         loaded.warnings.clone(),
