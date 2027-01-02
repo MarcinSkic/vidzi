@@ -52,11 +52,13 @@ const {
   changes,
   hasChanges,
   fileNameError,
+  locationError,
   effects,
   entriesLabel,
   start,
   setFileName,
   setLocation,
+  setReplacesLocations,
   toggleLink,
 } = useScrobbleDraft(() => ({
   summary: selection.value?.summary ?? null,
@@ -65,11 +67,12 @@ const {
   config: discord.config,
 }))
 
-const canSave = computed(() => !isWorking.value && hasChanges.value && fileNameError.value === null)
+const canSave = computed(() => !isWorking.value && hasChanges.value
+  && fileNameError.value === null && locationError.value === null)
 
 async function open(row: SelectedRow): Promise<void> {
   if (await openDialog(row) && selection.value !== null)
-    start(row, selection.value.summary)
+    start(selection.value.row, selection.value.summary)
 }
 
 async function chooseFile(): Promise<void> {
@@ -139,7 +142,12 @@ function focusFirstField(): void {
             <div class="flex flex-col gap-1.5">
               <Label :for="`${id}-location`">Path</Label>
               <div v-if="hasSeveralLocations" class="flex items-center gap-2">
-                <Checkbox :id="`${id}-replace-locations`" v-model="draft.shouldReplaceLocations" :disabled="isWorking" />
+                <Checkbox
+                  :id="`${id}-replace-locations`"
+                  :model-value="draft.shouldReplaceLocations"
+                  :disabled="isWorking"
+                  @update:model-value="setReplacesLocations($event === true)"
+                />
                 <Label :for="`${id}-replace-locations`" class="font-normal">
                   These scrobbles have different paths; replace all of them
                 </Label>
@@ -154,12 +162,17 @@ function focusFirstField(): void {
                   spellcheck="false"
                   autocomplete="off"
                   :placeholder="keepsLocations ? 'Different paths' : 'No path'"
+                  :aria-invalid="locationError !== null"
+                  :aria-describedby="locationError !== null ? `${id}-location-error` : undefined"
                   @update:model-value="setLocation(String($event))"
                 />
                 <Button type="button" variant="outline" :disabled="keepsLocations || isWorking" @click="chooseFile">
                   Choose…
                 </Button>
               </div>
+              <p v-if="locationError !== null" :id="`${id}-location-error`" class="text-xs text-destructive">
+                {{ locationError }}
+              </p>
               <p v-if="keepsLocations && hasLink && draft.isLinked" class="text-xs text-muted-foreground">
                 A new file name also changes the end of each path; the folders stay.
               </p>

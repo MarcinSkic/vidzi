@@ -3,7 +3,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { toast } from 'vue-sonner'
 import { endOfLocalDayUtc, startOfLocalDayUtc } from '@/lib/filters'
-import { checkFileNameRegex, deleteScrobbles, getScrobbles, getScrobblesByFile, getScrobblesByPeriod, getTotalTime } from '@/services/tauri'
+import { checkFileNameRegex, deleteScrobbles, getScrobbles, getScrobblesByFile, getScrobblesByPeriod, getTotalTime, updateScrobbles } from '@/services/tauri'
 import { useStatsStore } from '../stats'
 
 vi.mock('@/services/tauri', () => ({
@@ -473,6 +473,42 @@ describe('stats store', () => {
     expect(stats.historyPagination.pageIndex).toBe(1)
     expect(stats.history.items[0]?.fileName).toBe('last.mkv')
     expect(stats.isLoading).toBe(false)
+  })
+
+  it('goes to the first page when nothing is left', async () => {
+    const stats = useStatsStore()
+    await stats.setHistoryPagination({ pageIndex: 2, pageSize: 100 })
+    vi.mocked(getScrobbles).mockResolvedValue({ items: [], total: 0, days: [] })
+    await stats.setFilesPagination({ pageIndex: 1, pageSize: 100 })
+    await stats.refresh()
+
+    expect(stats.historyPagination.pageIndex).toBe(0)
+    expect(stats.filesPagination.pageIndex).toBe(0)
+    expect(vi.mocked(getScrobbles).mock.lastCall?.[1]).toMatchObject({ pageIndex: 0 })
+    expect(stats.isLoading).toBe(false)
+  })
+
+  it('reloads everything after an edit, but not after a failed one', async () => {
+    const stats = useStatsStore()
+    const target = { kind: 'one', id: scrobble.id } as const
+    const changes = {
+      fileName: 'b.mkv',
+      title: null,
+      location: null,
+      renameInPath: false,
+      updateAnilist: true,
+    }
+    vi.mocked(updateScrobbles).mockRejectedValueOnce('database error: locked')
+    await expect(stats.editScrobbles(target, changes)).rejects.toBe('database error: locked')
+    expect(getScrobbles).not.toHaveBeenCalled()
+
+    vi.mocked(updateScrobbles).mockResolvedValueOnce(1)
+    vi.mocked(getScrobbles).mockResolvedValue(historyPage('b.mkv'))
+    expect(await stats.editScrobbles(target, changes)).toBe(1)
+    expect(updateScrobbles).toHaveBeenLastCalledWith(target, changes)
+    expect(stats.history.items[0]?.fileName).toBe('b.mkv')
+    for (const load of [getScrobblesByFile, getScrobblesByPeriod, getTotalTime])
+      expect(load).toHaveBeenCalledOnce()
   })
 
   it('loads nothing when the deletion failed', async () => {

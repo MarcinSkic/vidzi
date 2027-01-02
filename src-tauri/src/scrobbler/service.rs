@@ -256,7 +256,9 @@ async fn save_waiting(
         // Expected when the user deletes the scrobble that is playing: the engine does not know and
         // keeps sending its watched time.
         if matches!(error, AppError::ScrobbleNotFound(_)) {
-            log::info!("Watched time not saved, the scrobble was deleted: {error}");
+            log::info!(
+                "Watched time not saved, perhaps the scrobble was deleted in the window: {error}"
+            );
         } else {
             log::error!("Cannot save, giving up: {error}; {}", write.describe());
         }

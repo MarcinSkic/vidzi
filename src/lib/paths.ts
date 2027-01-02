@@ -1,7 +1,7 @@
-// The rules of `discord/presence.rs` for paths, which must give the same answers here. The window uses
-// them to tell in advance what Rust would refuse, to find the entry of a file (to edit or remove it),
-// to see whether an entry is used elsewhere, and to count the files of a folder. What may be saved
-// and shown is still decided by Rust.
+// The rules of `discord/presence.rs` for paths, and at the end those of `media_source.rs` for addresses.
+// Both must give the same answers here. The window uses them to tell in advance what Rust would refuse,
+// to find the entry of a file (to edit or remove it), to see whether an entry is used elsewhere, and
+// to count the files of a folder. What may be saved and shown is still decided by Rust.
 
 /** Characters that no file or folder name on Windows contains. */
 const FORBIDDEN_IN_NAMES = /[<>:"|?*]/
@@ -100,4 +100,55 @@ export function isFileInFolder(path: string, folder: string): boolean {
   const start = pathParts(folder)
   return fileNameOf(path) !== null && file !== null && start !== null
     && file.length > start.length && startsWith(file, start)
+}
+
+/** What `recognise` in `media_source.rs` takes for a stream or a disc. */
+const MEDIA_SCHEMES = new Set([
+  'http',
+  'https',
+  'rtsp',
+  'rtmp',
+  'mms',
+  'udp',
+  'rtp',
+  'cdda',
+  'dvd',
+  'bluray',
+])
+
+/**
+ * `file:///F:/a%20b.mkv` → `F:\a b.mkv`, as `recognise` saves it. `null` for anything else and for an
+ * address that is not a path on Windows.
+ */
+export function fileUrlToPath(address: string): string | null {
+  const text = address.trim()
+  // A bare `#` or `?` ends the path of a URL, so the rest of a name would be lost.
+  if (!/^file:/i.test(text) || /[?#]/.test(text))
+    return null
+  try {
+    // Without a login, which Rust removes.
+    const url = new URL(text.replace(/^(file:\/\/)[^/]*@/i, '$1'))
+    // A `%` that encodes nothing is an ordinary character.
+    const path = decodeURIComponent(url.pathname.replace(/%(?![0-9a-f]{2})/gi, '%25')).replaceAll('/', '\\')
+    if (url.hostname !== '')
+      return `\\\\${url.hostname}${path}`
+    return /^\\[a-z]:\\/i.test(path)
+      ? path.slice(1)
+      : null
+  }
+  catch {
+    // Not a valid address, or its encoded characters are not text.
+    return null
+  }
+}
+
+/** Whether Rust would save it as the path of a scrobble: a full path of a file or a known address. */
+export function canBeLocation(text: string): boolean {
+  const location = text.trim()
+  const path = fileUrlToPath(location) ?? location
+  // Not `//nas`, which `pathParts` takes, but `recognise` does not.
+  if (/^(?:[a-z]:[\\/]|\\\\)/i.test(path))
+    return !/[\\/]$/.test(path) && pathParts(path) !== null
+  const [scheme, ...rest] = location.split(':')
+  return rest.length > 0 && MEDIA_SCHEMES.has((scheme ?? '').toLowerCase())
 }

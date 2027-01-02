@@ -1,13 +1,15 @@
 import type { ScrobbleDraft, SelectedRow } from './scrobbleSelection'
 import type { DiscordConfig } from '@/types/discord'
 import type { OwnEntry, TargetSummary } from '@/types/scrobbles'
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { canBeLocation } from '@/lib/paths'
 import { entryEffects, entryEffectsLabel } from './entryEffects'
-import { canBeFileName, isFilePath, withFileName, withLocation, withToggledLink } from './pathLink'
+import { canBeFileName, hasOtherNameInPath, isFilePath, withFileName, withHonestLink, withLocation, withToggledLink } from './pathLink'
 import { changesOf, initialDraft } from './scrobbleSelection'
 
 const EMPTY_DRAFT: ScrobbleDraft = {
   fileName: '',
+  ownName: '',
   title: '',
   location: '',
   isLinked: false,
@@ -28,11 +30,18 @@ interface Choice {
 export function useScrobbleDraft(choice: () => Choice) {
   const initial = ref(EMPTY_DRAFT)
   const draft = ref(EMPTY_DRAFT)
+  /** The path without what the user typed or chose in its field: the initial one, or renamed by the chain. */
+  const untypedLocation = ref('')
 
   const hasSeveralTitles = computed(() => choice().isWidest && (choice().summary?.hasSeveralTitles ?? false))
   const hasSeveralLocations = computed(() => choice().isWidest && (choice().summary?.hasSeveralLocations ?? false))
   /** There is no one path to edit: they differ, and the user has not asked to replace them. */
   const keepsLocations = computed(() => hasSeveralLocations.value && !draft.value.shouldReplaceLocations)
+
+  const hasTypedLocation = computed(() => {
+    const location = draft.value.location.trim()
+    return location !== untypedLocation.value.trim() && location !== initial.value.location.trim()
+  })
 
   /** Nothing to link in a stream, on a disc and without a path. */
   const hasLink = computed(() => keepsLocations.value
@@ -57,20 +66,66 @@ export function useScrobbleDraft(choice: () => Choice) {
       : null
   })
 
+  // Only about a path that would be saved: an old one is not a mistake of the user.
+  const locationError = computed(() => {
+    const { location } = changes.value
+    if (location === null || canBeLocation(location))
+      return null
+    if (location !== '')
+      return 'Enter the full path of a file, e.g. F:\\Anime\\a.mkv, or an address, e.g. https://example.com/a.mkv.'
+    // One common path can be removed.
+    return hasSeveralLocations.value
+      ? 'Enter a path for all of them. Different paths cannot be removed together.'
+      : null
+  })
+
   const effects = computed(() => entryEffects(choice().ownEntries, { ...changes.value, updateAnilist: true }, choice().config))
-  const entriesLabel = computed(() => entryEffectsLabel(effects.value))
+  const entriesLabel = computed(() => locationError.value === null
+    ? entryEffectsLabel(effects.value)
+    : null)
+
+  // "Also change…" shows the field of the path in another way. At once (`sync`), so that nothing can
+  // see or save the state in between.
+  watch(hasSeveralLocations, (isSeveral) => {
+    draft.value = isSeveral
+      // A path that is already typed would otherwise be left out without a word.
+      ? { ...draft.value, shouldReplaceLocations: hasTypedLocation.value }
+      : withHonestLink(draft.value)
+  }, { flush: 'sync' })
 
   function start(row: SelectedRow, summary: TargetSummary): void {
     initial.value = initialDraft(row, summary)
     draft.value = { ...initial.value }
+    untypedLocation.value = initial.value.location
   }
 
   function setFileName(fileName: string): void {
-    draft.value = withFileName(draft.value, fileName)
+    const isTyped = hasTypedLocation.value
+    // A path that is not shown and has another name stays, as such paths do in Rust.
+    const isPathLeftOut = keepsLocations.value && hasOtherNameInPath(draft.value)
+    draft.value = isPathLeftOut
+      ? { ...draft.value, fileName, ownName: fileName }
+      : withFileName(draft.value, fileName)
+    if (!isTyped)
+      untypedLocation.value = draft.value.location
   }
 
   function setLocation(location: string): void {
     draft.value = withLocation(draft.value, location)
+  }
+
+  function setReplacesLocations(shouldReplaceLocations: boolean): void {
+    if (shouldReplaceLocations) {
+      draft.value = withHonestLink({ ...draft.value, shouldReplaceLocations })
+      return
+    }
+    // What was typed in the path goes away, together with the name that came from it.
+    const isTyped = hasTypedLocation.value
+    draft.value = {
+      ...draft.value,
+      shouldReplaceLocations,
+      ...(isTyped && { location: untypedLocation.value, fileName: draft.value.ownName }),
+    }
   }
 
   function toggleLink(): void {
@@ -89,11 +144,13 @@ export function useScrobbleDraft(choice: () => Choice) {
     changes,
     hasChanges,
     fileNameError,
+    locationError,
     effects,
     entriesLabel,
     start,
     setFileName,
     setLocation,
+    setReplacesLocations,
     toggleLink,
   }
 }

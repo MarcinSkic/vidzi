@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { fileNameOf, foldersOf, isFileInFolder, isSamePath } from '../paths'
+import { canBeLocation, fileNameOf, fileUrlToPath, foldersOf, isFileInFolder, isSamePath } from '../paths'
 
 // The cases of the tests in `discord/presence.rs`, which has to give the same answers.
 
@@ -109,5 +109,66 @@ describe('foldersOf', () => {
     ['https://example.com/a.mkv', []],
   ])('%s', (path, expected) => {
     expect(foldersOf(path)).toEqual(expected)
+  })
+})
+
+// The cases of the tests in `media_source.rs`.
+describe('fileUrlToPath', () => {
+  it.each([
+    ['file:///F:/a%20b.mkv', 'F:\\a b.mkv'],
+    ['FILE:///F:/a.mkv', 'F:\\a.mkv'],
+    [
+      'file:///F:/Za%C5%BC%C3%B3%C5%82%C4%87%20folder/b%20%2B%20c%20%231%20100%25.mp4',
+      'F:\\Zażółć folder\\b + c #1 100%.mp4',
+    ],
+    ['file:///F:/100%.mp4', 'F:\\100%.mp4'],
+    ['file://nas/share/My%20film.mkv', '\\\\nas\\share\\My film.mkv'],
+    ['file:///F:/Anime/', 'F:\\Anime\\'],
+    ['file:///home/a.mkv', null],
+    ['file:///F:/a#1.mkv', null],
+    ['file:///F:/%FF.mkv', null],
+    ['https://example.com/a.mkv', null],
+    ['F:\\a.mkv', null],
+  ])('%s', (address, path) => {
+    expect(fileUrlToPath(address)).toBe(path)
+  })
+})
+
+// The cases of `unusable_paths_and_names_change_nothing` and `source_follows_the_path` in `db/editing.rs`.
+describe('canBeLocation', () => {
+  it.each([
+    'F:\\Anime\\a.mkv',
+    ' E:/a.mkv ',
+    '\\\\nas\\films\\a.mkv',
+    'file:///F:/a%20b.mkv',
+    'https://user:secret@example.com/a/',
+    'RTSP://example.com/a',
+    'udp://@239.0.0.1:1234',
+    'cdda:///H:/',
+    'dvd:///D:/',
+    'bluray:///D:/',
+  ])('%s can', (location) => {
+    expect(canBeLocation(location)).toBe(true)
+  })
+
+  it.each([
+    '',
+    'a.mkv',
+    'F:a.mkv',
+    'F:\\a?.mkv',
+    'F:\\Anime\\..\\a.mkv',
+    'F:\\Anime\\a.mkv\\',
+    'F:\\',
+    'F:/Anime/',
+    '\\\\nas\\films/',
+    '\\\\nas',
+    '//nas/films/a.mkv',
+    'file:///F:/Anime/',
+    'file:///F:/',
+    'file:///home/a.mkv',
+    'ftp://example.com/a.mkv',
+    'https',
+  ])('%s cannot', (location) => {
+    expect(canBeLocation(location)).toBe(false)
   })
 })

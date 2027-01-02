@@ -36,14 +36,14 @@ function toPageRequest(pagination: PaginationState): PageRequest {
 
 /**
  * The last page when the loaded one is past the end, e.g. after its only row was deleted; `null`
- * when the page is fine.
+ * when the page is fine. An empty list has only the first page.
  */
 function lastPageIfPastEnd(pagination: PaginationState, page: { items: unknown[], total: number }): PaginationState | null {
-  if (page.items.length > 0 || page.total === 0 || pagination.pageIndex === 0)
+  if (page.items.length > 0 || pagination.pageIndex === 0)
     return null
   return {
     ...pagination,
-    pageIndex: Math.ceil(page.total / pagination.pageSize) - 1,
+    pageIndex: Math.max(0, Math.ceil(page.total / pagination.pageSize) - 1),
   }
 }
 

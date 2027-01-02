@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { canBeFileName, nameInPath, withFileName, withLocation, withToggledLink } from '../pathLink'
+import { canBeFileName, nameInPath, withFileName, withHonestLink, withLocation, withToggledLink } from '../pathLink'
 
-const linked = { fileName: 'a.mkv', location: 'F:\\Anime\\a.mkv', isLinked: true }
+const linked = {
+  fileName: 'a.mkv',
+  ownName: 'a.mkv',
+  location: 'F:\\Anime\\a.mkv',
+  isLinked: true,
+}
 
 describe('nameInPath', () => {
   it('is the end of a path of a file', () => {
@@ -26,7 +31,12 @@ describe('closed chain', () => {
 
   it('survives a name that is emptied or has a slash while typing', () => {
     const typed = ['', 'x', 'x\\', 'x\\y', 'x', 'x.mkv'].reduce(withFileName, linked)
-    expect(typed).toEqual({ ...linked, fileName: 'x.mkv', location: 'F:\\Anime\\x.mkv' })
+    expect(typed).toEqual({
+      ...linked,
+      fileName: 'x.mkv',
+      ownName: 'x.mkv',
+      location: 'F:\\Anime\\x.mkv',
+    })
   })
 
   it('takes the name from the path, but not from an empty one or a folder', () => {
@@ -35,6 +45,42 @@ describe('closed chain', () => {
     const folder = withLocation(linked, 'G:\\New\\')
     expect(folder.fileName).toBe('a.mkv')
     expect(withFileName(folder, 'c.mkv').location).toBe('G:\\New\\c.mkv')
+  })
+})
+
+describe('path typed key by key with a closed chain', () => {
+  /** Every beginning of the text, as it grows in the field. */
+  const keys = (text: string) => Array.from(text, (_, index) => text.slice(0, index + 1))
+  const type = (fields: typeof linked, text: string) => keys(text).reduce(withLocation, fields)
+  const erase = (fields: typeof linked) => [
+    '',
+    ...keys(fields.location),
+  ].reverse().slice(1).reduce(withLocation, fields)
+
+  it('gives the old name for a folder and the new one for a file', () => {
+    const folder = type(erase(linked), 'G:\\New\\')
+    expect(folder).toEqual({ ...linked, location: 'G:\\New\\' })
+    expect(type(erase(linked), 'G:\\New\\b.mkv').fileName).toBe('b.mkv')
+  })
+
+  it('gives the old name after it is erased, also in several edits', () => {
+    expect(erase(linked)).toEqual({ ...linked, location: '' })
+    expect(erase(type(erase(linked), 'G:\\New\\b.mkv')).fileName).toBe('a.mkv')
+  })
+
+  it('gives a name typed by hand in between', () => {
+    const renamed = withFileName(type(erase(linked), 'G:\\New\\b.mkv'), 'c.mkv')
+    expect(renamed.location).toBe('G:\\New\\c.mkv')
+    expect(erase(renamed).fileName).toBe('c.mkv')
+  })
+})
+
+describe('withHonestLink', () => {
+  it('opens the chain only when the path ends with another name', () => {
+    expect(withHonestLink(linked).isLinked).toBe(true)
+    expect(withHonestLink({ ...linked, location: 'F:\\Anime\\' }).isLinked).toBe(true)
+    expect(withHonestLink({ ...linked, location: '' }).isLinked).toBe(true)
+    expect(withHonestLink({ ...linked, fileName: 'b.mkv' }).isLinked).toBe(false)
   })
 })
 
@@ -47,7 +93,7 @@ describe('open chain', () => {
   })
 
   it('takes the name from the path when closed again', () => {
-    expect(withToggledLink(withFileName(unlinked, 'b.mkv'))).toEqual(linked)
+    expect(withToggledLink(withFileName(unlinked, 'b.mkv'))).toMatchObject({ fileName: 'a.mkv', location: linked.location, isLinked: true })
   })
 })
 

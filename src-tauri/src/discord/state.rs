@@ -356,7 +356,9 @@ mod tests {
     use std::sync::mpsc::Receiver;
 
     use super::*;
-    use crate::db::scrobbles::ScrobbleModel;
+    use crate::db::editing::{self, ScrobbleChanges, ScrobbleTarget};
+    use crate::db::filters::Filters;
+    use crate::db::scrobbles::{self, ScrobbleModel};
     use crate::db::{open, open_in_memory};
     use crate::discord::name_parts::DEFAULT_PATTERN;
     use crate::media_source::SourceKind;
@@ -676,6 +678,61 @@ mod tests {
         assert_eq!(state.snapshot(), before);
         assert_eq!(discord::load(&conn).unwrap(), before);
         assert!(sent(&receiver).is_empty());
+    }
+
+    /// The scrobbles change first, so they have to be taken back as well.
+    #[test]
+    fn scrobbles_and_their_entry_change_together_or_not_at_all() {
+        let mut conn = open_in_memory();
+        let (state, _receiver) = state(&conn);
+        add(&state, &mut conn, &[r"F:\Anime"]).unwrap();
+        let mut saved = Scrobble::new("a1.mkv".to_string(), None, false, None, None);
+        saved.location = some(r"F:\Anime\a1.mkv");
+        saved.source = Some(SourceKind::File);
+        scrobbles::insert(&conn, &saved).unwrap();
+        let entry = AnilistEntry {
+            id: 1,
+            title: "Opening".to_string(),
+            cover_url: None,
+        };
+        let to_file =
+            |conn: &Connection| discord::set_file_anilist(conn, r"F:\Anime\a1.mkv", entry);
+        state.save_lists(&mut conn, to_file).unwrap();
+        let before = state.snapshot();
+
+        let edit = |conn: &mut Connection| {
+            let target = ScrobbleTarget::One {
+                id: saved.id.clone(),
+            };
+            let changes = ScrobbleChanges {
+                location: some(r"F:\Anime\b1.mkv"),
+                update_anilist: true,
+                ..ScrobbleChanges::default()
+            };
+            state.save_lists(conn, |conn| editing::update(conn, &target, &changes))
+        };
+        let location = |conn: &Connection| {
+            let rows = scrobbles::list(conn, &Filters::default()).unwrap();
+            rows[0].location.clone()
+        };
+
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER refuse BEFORE INSERT ON discord_files
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .unwrap();
+        assert!(edit(&mut conn).is_err());
+        assert_eq!(location(&conn), some(r"F:\Anime\a1.mkv"));
+        assert_eq!(state.snapshot().files, before.files);
+        assert_eq!(discord::load(&conn).unwrap(), before);
+
+        conn.execute_batch("DROP TRIGGER refuse").unwrap();
+        assert!(edit(&mut conn).unwrap().has_changed_entries);
+        assert_eq!(location(&conn), some(r"F:\Anime\b1.mkv"));
+        let files = state.snapshot().files;
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, r"F:\Anime\b1.mkv");
+        assert_eq!(files[0].anilist.id, 1);
     }
 
     #[test]

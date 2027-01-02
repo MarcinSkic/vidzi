@@ -13,6 +13,9 @@ interface Selection {
   summary: TargetSummary
 }
 
+/** Grows with every click, for both dialogs together: only the last one may open its dialog. */
+let latestOpening = 0
+
 /** What the dialogs for editing and for deleting scrobbles have in common. */
 export function useScrobbleDialog() {
   const isOpen = ref(false)
@@ -43,13 +46,21 @@ export function useScrobbleDialog() {
   /** Whether the AniList entries of files change too; asked only when there are any. */
   const changesEntries = ref(true)
 
-  /** Opens only once the number of scrobbles is known. Resolves with whether it has opened. */
+  /**
+   * Opens only once the number of scrobbles is known, and only if nothing else was chosen in the
+   * meantime. Resolves with whether it has opened.
+   */
   async function open(row: SelectedRow): Promise<boolean> {
+    const opening = ++latestOpening
     try {
       const summary = await getTargetSummary(widestTarget(row))
+      if (opening !== latestOpening)
+        return false
       selection.value = { row, summary }
     }
     catch (error) {
+      if (opening !== latestOpening)
+        return false
       logError('Counting the chosen scrobbles failed')
       toast.error(`Could not read the scrobbles: ${errorMessage(error)}`)
       return false

@@ -127,7 +127,7 @@ describe('chosenEntries', () => {
     path: 'F:\\a.mkv',
     count: 3,
     total: 4,
-    canRenameInPath: true,
+    renamable: 3,
   }
   const other = { ...entry, path: 'G:\\a.mkv' }
   const all = {
@@ -136,13 +136,18 @@ describe('chosenEntries', () => {
   }
   const row: SelectedRow = {
     kind: 'scrobble',
-    scrobble: { ...scrobble, location: 'f:\\A.mkv' },
+    scrobble: { ...scrobble, fileName: 'A.mkv', location: 'f:\\A.mkv' },
   }
 
   it('has only the file of a single scrobble', () => {
     expect(chosenEntries(row, all, false)).toEqual([
-      { ...entry, count: 1 },
+      { ...entry, count: 1, renamable: 1 },
     ])
+    const renamed: SelectedRow = {
+      kind: 'scrobble',
+      scrobble: { ...row.scrobble, fileName: 'b.mkv' },
+    }
+    expect(chosenEntries(renamed, all, false)[0]?.renamable).toBe(0)
     expect(chosenEntries(row, all, true)).toEqual([entry, other])
     expect(chosenEntries(filesRow, all, false)).toEqual([entry, other])
   })

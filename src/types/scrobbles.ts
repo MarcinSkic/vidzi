@@ -51,7 +51,8 @@ export const ownEntrySchema = z.object({
   /** Its scrobbles among the chosen ones, and in the whole history. */
   count: z.number().int().positive(),
   total: z.number().int().nonnegative(),
-  canRenameInPath: z.boolean(),
+  /** Those of `count` whose path ends exactly with the file name, so `renameInPath` changes it. */
+  renamable: z.number().int().nonnegative(),
 })
 export type OwnEntry = z.infer<typeof ownEntrySchema>
 

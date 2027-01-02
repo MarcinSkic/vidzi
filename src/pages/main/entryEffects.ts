@@ -1,7 +1,7 @@
 import type { DiscordConfig } from '@/types/discord'
 import type { ScrobbleChanges } from '@/types/query'
 import type { OwnEntry } from '@/types/scrobbles'
-import { fileNameOf, isFileInFolder, isSamePath } from '@/lib/paths'
+import { fileNameOf, fileUrlToPath, isFileInFolder, isSamePath } from '@/lib/paths'
 
 /** What an edit would do with the AniList entries of single files. */
 export interface EntryEffects {
@@ -18,8 +18,8 @@ export interface EntryEffects {
 /** The path that the file of an entry gets; the same one when it does not change. */
 function newPathOf(entry: OwnEntry, changes: ScrobbleChanges): string {
   if (changes.location !== null)
-    return changes.location
-  if (!changes.renameInPath || changes.fileName === null || !entry.canRenameInPath)
+    return fileUrlToPath(changes.location) ?? changes.location
+  if (!changes.renameInPath || changes.fileName === null || entry.renamable === 0)
     return entry.path
   return `${entry.path.slice(0, entry.path.lastIndexOf('\\') + 1)}${changes.fileName}`
 }
@@ -40,7 +40,11 @@ export function entryEffects(entries: OwnEntry[], changes: ScrobbleChanges, conf
     const newPath = newPathOf(entry, changes)
     if (isSamePath(newPath, entry.path))
       continue
-    const isOldPathFree = entry.count >= entry.total
+    // A new name leaves the paths that do not end with the old one.
+    const changed = changes.location === null
+      ? entry.renamable
+      : entry.count
+    const isOldPathFree = changed >= entry.total
     const getsEntry = fileNameOf(newPath) !== null && !taken.some(path => isSamePath(path, newPath))
     if (getsEntry) {
       taken.push(newPath)

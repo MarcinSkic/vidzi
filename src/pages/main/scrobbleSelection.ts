@@ -45,10 +45,14 @@ export function targetOf(row: SelectedRow, includesMatching: boolean): ScrobbleT
 export function chosenEntries(row: SelectedRow, summary: TargetSummary, includesMatching: boolean): OwnEntry[] {
   if (row.kind === 'file' || includesMatching)
     return summary.ownEntries
-  const { location } = row.scrobble
+  const { fileName, location } = row.scrobble
+  // The numbers in the summary are about all the matching scrobbles, not about this one.
+  const renamable = location?.endsWith(`\\${fileName}`)
+    ? 1
+    : 0
   return summary.ownEntries
     .filter(entry => location !== null && isSamePath(entry.path, location))
-    .map(entry => ({ ...entry, count: 1 }))
+    .map(entry => ({ ...entry, count: 1, renamable }))
 }
 
 /** Whether the filters can leave out some plays of a file; the name alone never splits them. */
@@ -63,6 +67,7 @@ export function initialDraft(row: SelectedRow, summary: TargetSummary): Scrobble
   const fileName = fileNameOfRow(row)
   return {
     fileName,
+    ownName: fileName,
     title: title ?? '',
     location: location ?? '',
     isLinked: location === null

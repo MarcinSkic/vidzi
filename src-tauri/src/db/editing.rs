@@ -82,7 +82,8 @@ pub struct OwnEntry {
     pub count: i64,
     /// In the whole database. When all of them change, nothing needs the entry here any more.
     pub total: i64,
-    pub can_rename_in_path: bool,
+    /// Those of `count` whose path ends exactly with the file name, so `rename_in_path` changes it.
+    pub renamable: i64,
 }
 
 /// What an edit or a deletion did.
@@ -133,8 +134,7 @@ impl NewValues {
         // For a blank text both are `None`.
         let (location, source) = recognise(changes.location.as_deref().unwrap_or_default());
         let is_usable = match source {
-            // Also refuses characters that no file name has, and `..`.
-            Some(SourceKind::File) => location.as_deref().and_then(path_key).is_some(),
+            Some(SourceKind::File) => location.as_deref().is_some_and(is_file_path),
             Some(_) => true,
             None => location.is_none(),
         };
@@ -160,6 +160,12 @@ impl NewValues {
             Value::from(self.file_name.clone()),
         ]
     }
+}
+
+/// Also refuses characters that no file name has, and `..`. `path_key` ignores a slash at the end,
+/// but such a path is one of a folder or of a whole drive.
+fn is_file_path(location: &str) -> bool {
+    !location.ends_with(['\\', '/']) && path_key(location).is_some()
 }
 
 fn target_where(target: &ScrobbleTarget) -> Result<WhereClause, AppError> {
@@ -193,7 +199,7 @@ fn target_where(target: &ScrobbleTarget) -> Result<WhereClause, AppError> {
 fn summary_sql(clause: &WhereClause) -> String {
     format!(
         "SELECT location, COUNT(*), MIN(COALESCE(title, '')), MAX(COALESCE(title, '')),
-                MAX(COALESCE({ENDS_WITH_NAME}, 0))
+                SUM(COALESCE({ENDS_WITH_NAME}, 0))
          FROM scrobbles{}
          GROUP BY location",
         clause.sql
@@ -215,22 +221,22 @@ pub fn summary(conn: &Connection, target: &ScrobbleTarget) -> Result<TargetSumma
     while let Some(row) = rows.next()? {
         let location: Option<String> = row.get(0)?;
         let count_here: i64 = row.get(1)?;
-        let can_rename_here: bool = row.get(4)?;
+        let renamable_here: i64 = row.get(4)?;
         count += count_here;
         // The first and the last in order: the same one when there is only one.
         titles.insert(row.get(2)?);
         titles.insert(row.get(3)?);
-        can_rename_in_path |= can_rename_here;
+        can_rename_in_path |= renamable_here > 0;
         if let Some((key, file)) = entry_of(location.as_deref(), &entries) {
             // Two spellings of one path are two rows here, but one file.
             let entry = own.entry(key).or_insert_with(|| OwnEntry {
                 path: file.path.clone(),
                 count: 0,
                 total: 0,
-                can_rename_in_path: false,
+                renamable: 0,
             });
             entry.count += count_here;
-            entry.can_rename_in_path |= can_rename_here;
+            entry.renamable += renamable_here;
         }
         locations.push(location);
     }
@@ -245,19 +251,22 @@ pub fn summary(conn: &Connection, target: &ScrobbleTarget) -> Result<TargetSumma
 
     let has_several_titles = titles.len() > 1;
     let has_several_locations = locations.len() > 1;
+    let title = if titles.len() == 1 {
+        titles.into_iter().next().filter(|title| !title.is_empty())
+    } else {
+        None
+    };
+    let location = if locations.len() == 1 {
+        // `flatten`, because the only one may itself be `None`: no path.
+        locations.into_iter().next().flatten()
+    } else {
+        None
+    };
     Ok(TargetSummary {
         count,
-        title: titles
-            .into_iter()
-            .next()
-            .filter(|title| !has_several_titles && !title.is_empty()),
+        title,
         has_several_titles,
-        // `flatten`: no scrobble at all and one without a path give the same.
-        location: locations
-            .into_iter()
-            .next()
-            .flatten()
-            .filter(|_| !has_several_locations),
+        location,
         has_several_locations,
         can_rename_in_path,
         own_entries,
@@ -430,11 +439,13 @@ fn move_entries(conn: &Connection, moved: Vec<MovedEntry>) -> Result<bool, AppEr
     for entry in moved {
         if let Some(path) = entry.new_path
             && let Some(key) = path_key(&path)
-            // `insert` says whether it was not there yet.
-            && taken.insert(key)
         {
-            discord::insert_file(conn, &path, entry.file.anilist.id)?;
-            has_changed = true;
+            // `insert` says whether it was not there yet.
+            let is_free = taken.insert(key);
+            if is_free {
+                discord::insert_file(conn, &path, entry.file.anilist.id)?;
+                has_changed = true;
+            }
         }
         if !still_used.contains_key(&entry.old_key) {
             discord::delete_file(conn, &entry.file.path)?;
@@ -480,8 +491,10 @@ fn count_by_key<'a>(
     Ok(counts)
 }
 
-/// The name at the end of a path, whichever slash is before it.
+/// The name at the end of a path, whichever slash is before it. Slashes after it do not count, as in
+/// `path_key`: an older scrobble may have such a path.
 fn last_part(path: &str) -> &str {
+    let path = path.trim_end_matches(['\\', '/']);
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
@@ -760,24 +773,43 @@ mod tests {
         let all = summary(&conn, &file(NAME, Filters::default())).unwrap();
         assert_eq!((all.count, all.location), (6, None));
         assert!(all.has_several_locations && all.can_rename_in_path);
-        let entry = |count| OwnEntry {
+        // The third play has the name in other letters, so its path does not end with the saved one.
+        let entry = |count, renamable| OwnEntry {
             path: r"F:\Anime\ŻÓŁĆ 1.mkv".to_string(),
             count,
             total: 3,
-            can_rename_in_path: true,
+            renamable,
         };
-        assert_eq!(all.own_entries, [entry(3)]);
+        assert_eq!(all.own_entries, [entry(3, 2)]);
 
         let first = summary(&conn, &one("1")).unwrap();
         assert_eq!(first.location.as_deref(), Some(r"F:\Anime\ŻÓŁĆ 1.mkv"));
         assert!(!first.has_several_locations);
-        assert_eq!(first.own_entries, [entry(1)]);
+        assert_eq!(first.own_entries, [entry(1, 1)]);
 
         // Neither without a path nor in a stream is there anything to rename.
         for id in ["5", "6"] {
             let summary = summary(&conn, &one(id)).unwrap();
             assert!(!summary.can_rename_in_path && summary.own_entries.is_empty());
         }
+    }
+
+    /// Such a path cannot be typed in the window, but it may be in the database already.
+    #[test]
+    fn saved_path_with_a_slash_at_the_end_is_counted() {
+        let conn = paths();
+        conn.execute(
+            r"UPDATE scrobbles SET location = 'F:\Anime\ŻÓŁĆ 1.mkv\' WHERE id = '3'",
+            [],
+        )
+        .unwrap();
+        let first = summary(&conn, &one("1")).unwrap();
+        assert_eq!(first.own_entries[0].total, 3);
+
+        let target = file(NAME, Filters::default());
+        update(&conn, &target, &rename_with_path("a.mkv")).unwrap();
+        let old = (r"F:\Anime\ŻÓŁĆ 1.mkv".to_string(), 1);
+        assert!(entries(&conn).contains(&old), "the third still needs it");
     }
 
     #[test]
@@ -910,7 +942,19 @@ mod tests {
     #[test]
     fn unusable_paths_and_names_change_nothing() {
         let conn = paths();
-        for location in ["a.mkv", r"F:a.mkv", r"F:\a?.mkv", r"F:\Anime\..\a.mkv"] {
+        for location in [
+            "a.mkv",
+            r"F:a.mkv",
+            r"F:\a?.mkv",
+            r"F:\Anime\..\a.mkv",
+            r"F:\Anime\a.mkv\",
+            r"F:\Anime\",
+            r"F:\",
+            "F:/Anime/",
+            r"\\nas\films/",
+            "file:///F:/Anime/",
+            "file:///F:/",
+        ] {
             let result = update(&conn, &one("1"), &move_to(location));
             assert!(
                 matches!(result, Err(AppError::InvalidLocation)),
