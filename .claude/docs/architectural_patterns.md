@@ -14,7 +14,7 @@ One process: a Tauri app with a tray icon, one window (hidden until asked for) a
 2. `AppDirs::resolve` — the config, data and log directories, created if missing.
 3. `settings::load`, then `start_logging` (the settings decide the level).
 4. `db::open` — refuses an old database, runs migrations.
-5. `StatusState`, `DiscordState` (reads its tables, starts the Discord thread), then `tray::create`, whose menu shows both states. `Thumbnails` comes before them and starts its threads.
+5. `StatusState`, `DiscordState` (reads its tables, starts the Discord task), then `tray::create`, whose menu shows both states. `Thumbnails` comes before them and starts its threads.
 6. `scrobbler::service::start` — nothing polls if an earlier step failed. Then `SettingsState`, with the settings and the path of the database that was opened.
 7. Removal of stale start-up error files, the window-state plugin, then the window (`"create": false` in `tauri.conf.json`, built by `create_main_window`). It comes after the rest, so every command finds its state.
 8. `updater::start`, in release builds only.
@@ -229,7 +229,7 @@ The entry of a file belongs to the path, so a moved file has to get it again. It
 
 **The scrobble gets the entry too** (`entry_for_scrobble`), by the same rules, but also while Discord is off, and only when `file_name` is the last part of `location`; see the write queue above.
 
-**The state** (`state.rs`): `DiscordState` holds the user's choices, the status of the playing scrobble and the sender to the thread behind one lock. So a change is applied to what plays at once, without waiting for an event of the players: a poll of a VLC that hangs takes 5 s. `db/discord.rs` reads and writes the tables `discord_folders` (`path`, `anilist_id`, `name_regex`: NULL = the default pattern, empty = none, `line1`, `line2`: NULL = no second line, `thumbnail_source`: NULL = as in the settings; only for the lists in the window, not for Discord), `discord_files` (`path`, `anilist_id`), `anilist_entries` (`id` from AniList, `title`, `cover_url`, `fetched_at` = the last save) and `discord_settings` (one row, `enabled`, `pause_minutes`); paths are compared in Rust, by the rules of `presence.rs`, because `NOCASE` knows only ASCII.
+**The state** (`state.rs`): `DiscordState` holds the user's choices, the status of the playing scrobble and the sender to the Discord task behind one lock. So a change is applied to what plays at once, without waiting for an event of the players: a poll of a VLC that hangs takes 5 s. `db/discord.rs` reads and writes the tables `discord_folders` (`path`, `anilist_id`, `name_regex`: NULL = the default pattern, empty = none, `line1`, `line2`: NULL = no second line, `thumbnail_source`: NULL = as in the settings; only for the lists in the window, not for Discord), `discord_files` (`path`, `anilist_id`), `anilist_entries` (`id` from AniList, `title`, `cover_url`, `fetched_at` = the last save) and `discord_settings` (one row, `enabled`, `pause_minutes`); paths are compared in Rust, by the rules of `presence.rs`, because `NOCASE` knows only ASCII.
 
 - A change goes to the database first, then to memory. Changes of the folders and files update both while holding the app's connection, so the order is the same in both.
 - **Switching off** works in memory at once, also when the save fails; the error is returned and "off" lasts until the next start. Requests are numbered and only the newest is written and applied, so "on" never overrides a later "off".
@@ -242,13 +242,17 @@ The entry of a file belongs to the path, so a moved file has to get it again. It
 - At most one correction per 5 s, because Discord takes about 5 updates in 20 s. One that comes too soon is not remembered as sent, so the next round of the loop finds the difference again.
 - A pause (#32): Discord cannot stop the bar, so the activity stays without the times, with "Paused" at the end of the second line (`Content::paused`; only on Discord, not in the window), and after `pause_minutes` (default 2, 0 = at once) it is removed. The time counts from `Playback::Paused { since }`, the first answer of the player with the pause, which `Tracker::shown_playback` gives. The loop runs at least once a second also during a pause, so each round checks whether the time is over. Stopped, closed or a problem (`Playback::Nothing`) removes it at once.
 
-**The thread** (`client.rs`): the calls of `discord-rich-presence` block without a time limit, so they run on a `std::thread`, which gets only what `Sent` lets through, over a channel. Nobody waits for it, also at exit. It connects only when there is something to show.
+**The task** (`client.rs`) gets only what `Sent` lets through, over a channel. Nobody waits for it, also at exit. It connects only when there is something to show. `pipe.rs` is its transport: it opens the first of the pipes `discord-ipc-0`…`9` that lets us in, and `exchange` sends one message and reads the whole answer.
 
 - Something to show → connect if needed, send, read the answer. Nothing → close the connection, which removes the activity.
-- Every 15 s without news: a ping, or another attempt to connect, which sends the same times, as they do not get old. Any error drops the connection until the next round.
-- The handshake is sent by hand, because the crate's `connect` does not notice a refused application id; and the answer to `set_activity` has to be read by us.
-- Log: Discord not running is `debug`, a refusal is one `warn` per cause. Only codes are logged, never the text, the address of the cover or Discord's message, which could quote it.
-- If Discord hangs in the middle of a call, the last text stays until Discord answers or either app ends.
+- Every 15 s without news: a ping, or another attempt to connect, which sends the same times, as they do not get old.
+- Discord may never answer, so an exchange has a limit of 5 s, from the write to the last byte of the answer. An answer announced as longer than 1 MiB is refused before the memory for it is taken.
+- Any error drops the connection, and so does an interrupted exchange: a late answer would be taken for the next one. `try_show` takes the connection out and puts it back only after a success.
+- The task listens to the channel also while it waits for Discord (`show_and_listen`). "Show nothing" and the end of the app close the connection at once. Another file does not: it is sent right after the exchange, however that ends. Only the newest message counts.
+- No answer on a connection that worked before: one more attempt at once, with a new connection, then every 15 s. No answer on a new connection, or any other error: the next round.
+- Log: Discord not running and a bad answer are `debug`, a refusal is one `warn` per cause. No answer is a `warn` with the step (handshake, activity, ping), repeated only when Discord has worked in the meantime. Only codes and steps are logged, never the text, the address of the cover or Discord's message, which could quote it; the errors of `pipe.rs` leave out those of serde for the same reason.
+- Known limit: tokio cancels an unfinished read when a pipe is dropped, but not an unfinished write, which would keep the connection open. Our messages are small and fit in the buffer of the pipe, so a write does not wait for Discord.
+- The tests talk to a stand-in on a real pipe with a random name (`FakeDiscord` in `pipe.rs`), never to `discord-ipc-*`.
 
 ## Pictures in the lists — `thumbnails.rs`, `image_cache.rs`, `windows_thumbnails/`
 

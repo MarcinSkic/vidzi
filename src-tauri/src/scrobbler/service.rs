@@ -203,8 +203,8 @@ async fn run(
             tracker.warnings(),
         );
     }
-    // Tells the Discord thread to end, before the last save, which may take a while. Not waited
-    // for: if Discord hangs, the end of the process closes the connection anyway.
+    // Tells the Discord task to end, before the last save, which may take a while. Not waited for:
+    // it closes the connection at once, also when Discord hangs.
     discord.stop();
 
     log::info!("Scrobbler stopping, flushing the current scrobbles");
