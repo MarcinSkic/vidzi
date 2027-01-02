@@ -4,12 +4,11 @@ import { ref, useTemplateRef } from 'vue'
 import { toast } from 'vue-sonner'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
-import { Label } from '@/components/ui/label'
-import { Switch } from '@/components/ui/switch'
 import { errorMessage } from '@/lib/errors'
 import { logError, pickFolders } from '@/services/tauri'
 import { useDiscordStore } from '@/stores/discord'
 import DiscordFolderRow from './DiscordFolderRow.vue'
+import LabeledSwitch from './LabeledSwitch.vue'
 import PauseMinutesField from './PauseMinutesField.vue'
 
 const discord = useDiscordStore()
@@ -65,19 +64,12 @@ async function removeFolder(path: string): Promise<void> {
 <template>
   <div v-if="discord.config" class="flex max-w-3xl flex-col gap-6">
     <div class="flex flex-col gap-2">
-      <div class="flex items-center gap-3">
-        <!-- Green when on, hollow when off: the default colours look filled in both states. -->
-        <Switch
-          id="discord-enabled"
-          class="data-[state=checked]:bg-green-600 data-[state=checked]:[&>span]:bg-white data-[state=unchecked]:border-muted-foreground data-[state=unchecked]:bg-transparent data-[state=unchecked]:[&>span]:bg-muted-foreground"
-          aria-describedby="discord-explanation"
-          :model-value="discord.config.enabled"
-          @update:model-value="setEnabled"
-        />
-        <Label for="discord-enabled">Show on Discord</Label>
-        <!-- Hidden from screen readers: the switch says it already. -->
-        <span aria-hidden="true" class="text-sm text-muted-foreground">{{ discord.config.enabled ? 'On' : 'Off' }}</span>
-      </div>
+      <LabeledSwitch
+        label="Show on Discord"
+        described-by="discord-explanation"
+        :model-value="discord.config.enabled"
+        @update:model-value="setEnabled"
+      />
       <p id="discord-explanation" class="text-sm text-muted-foreground">
         While a file plays, your Discord profile shows one or two lines of text, made from the name of
         the file, its title, or the anime from AniList that you choose for the folder, with its cover.

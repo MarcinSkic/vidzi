@@ -8,6 +8,7 @@ const folder = {
   nameRegex: '',
   line1: '{{ anilist or file }}',
   line2: '',
+  thumbnailSource: null,
 }
 
 describe('discordConfigSchema', () => {
@@ -29,6 +30,7 @@ describe('discordConfigSchema', () => {
           path: '\\\\server\\share',
           anilist: entry,
           line2: 'Episode {{ index }}',
+          thumbnailSource: 'cover',
         },
         {
           ...folder,
@@ -59,6 +61,8 @@ describe('discordConfigSchema', () => {
     expect(isAccepted({ ...folder, nameRegex: null })).toBe(false)
     expect(isAccepted({ ...folder, line1: undefined })).toBe(false)
     expect(isAccepted({ ...folder, line2: null })).toBe(false)
+    expect(isAccepted({ ...folder, thumbnailSource: undefined })).toBe(false)
+    expect(isAccepted({ ...folder, thumbnailSource: 'poster' })).toBe(false)
   })
 
   it.each([

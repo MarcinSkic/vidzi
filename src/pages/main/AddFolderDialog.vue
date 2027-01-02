@@ -32,6 +32,7 @@ const folder = computed<DiscordFolder>(() => ({
   nameRegex: discord.config?.defaultNameRegex ?? '',
   line1: FOLDER_PRESETS[0]?.line1 ?? '',
   line2: '',
+  thumbnailSource: null,
 }))
 
 function open(choices: string[]): void {

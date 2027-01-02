@@ -37,19 +37,25 @@ pub struct VlcClient {
 }
 
 impl VlcClient {
-    pub fn new(port: u16, password: String) -> Result<Self, AppError> {
+    /// The HTTP part, which does not depend on the settings. Apart from `new`, because only this can
+    /// fail: a changed port or password then always gives a working `VlcClient`.
+    pub fn build_http() -> Result<reqwest::Client, AppError> {
         let http = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
             // VLC is on localhost; a proxy from HTTP_PROXY etc. must not get in the way.
             .no_proxy()
             .build()?;
-        Ok(Self {
+        Ok(http)
+    }
+
+    pub fn new(http: reqwest::Client, port: u16, password: String) -> Self {
+        Self {
             http,
             base_url: format!("http://localhost:{port}/requests"),
             password,
             locations: LocationCache::default(),
-        })
+        }
     }
 
     /// Asks VLC for its status once and adds the address of the file. Never fails: every outcome
@@ -202,7 +208,11 @@ mod tests {
                 .unwrap();
             }
         });
-        let mut client = VlcClient::new(port, "password".to_string()).unwrap();
+        let mut client = VlcClient::new(
+            VlcClient::build_http().unwrap(),
+            port,
+            "password".to_string(),
+        );
         // Not `localhost`: Windows may first try IPv6, where nobody listens.
         client.base_url = format!("http://127.0.0.1:{port}/requests");
         (client, received)

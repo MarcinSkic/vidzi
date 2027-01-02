@@ -9,17 +9,18 @@ pub mod filters;
 pub mod paging;
 pub mod scrobbles;
 
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use regex::Regex;
 use rusqlite::functions::FunctionFlags;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 use rusqlite_migration::{M, Migrations};
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::discord::presence::{folder_name_of_file, folder_of_file, path_key};
+use crate::discord::presence::{folder_name_of_file, folder_of_file, normalise_folder, path_key};
 use crate::error::AppError;
 use crate::settings::Settings;
 
@@ -148,6 +149,11 @@ const MIGRATION_STEPS: &[M] = &[
         "ALTER TABLE discord_settings ADD COLUMN pause_minutes INTEGER NOT NULL DEFAULT 2
             CHECK (pause_minutes BETWEEN 0 AND 1440);",
     ),
+    // v8 (#12) — which picture the lists show for the files of a folder. NULL = as in the settings.
+    M::up(
+        "ALTER TABLE discord_folders ADD COLUMN thumbnail_source TEXT
+            CHECK (thumbnail_source IN ('cover', 'file'));",
+    ),
 ];
 
 pub const MIGRATIONS: Migrations = Migrations::from_slice(MIGRATION_STEPS);
@@ -193,6 +199,75 @@ pub fn db_path(settings: &Settings, default_file: &Path) -> PathBuf {
     }
 }
 
+/// Checks a `dbPath` chosen in the window, because the app would not start with a wrong one. Returns
+/// it in the form to be saved (`\` only). A file that does not exist yet is fine, as long as its
+/// folder does: the next start creates it. Whether we may write there is known only after trying, so
+/// such a file is created for a moment. An existing one is not changed.
+pub fn check_new_path(path: &Path) -> Result<PathBuf, AppError> {
+    let text = path.to_str().ok_or(AppError::InvalidDbPath)?;
+    if text.ends_with(['\\', '/']) {
+        return Err(AppError::InvalidDbPath);
+    }
+    // Made for folders, but a file must be named by the same rules.
+    let path = PathBuf::from(normalise_folder(text).ok_or(AppError::InvalidDbPath)?);
+
+    match std::fs::metadata(&path) {
+        Ok(metadata) if metadata.is_dir() => Err(AppError::DbPathIsFolder),
+        Ok(_) => {
+            check_existing(&path)?;
+            // Without writing anything. SQLite would open a read-only file too, and then no scrobble
+            // could be saved.
+            OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .map_err(AppError::DbPathNotWritable)?;
+            Ok(path)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if !path.parent().is_some_and(Path::is_dir) {
+                return Err(AppError::DbFolderNotFound);
+            }
+            // `create_new` fails when the file is there after all, so only our own one is removed.
+            // It is closed at once, because nothing keeps it.
+            File::create_new(&path).map_err(AppError::DbPathNotWritable)?;
+            std::fs::remove_file(&path).map_err(AppError::DbPathNotWritable)?;
+            Ok(path)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Whether [`open`] will accept this file.
+fn check_existing(path: &Path) -> Result<(), AppError> {
+    let conn = open_read_only(path).map_err(|error| match error {
+        AppError::Db(error) if error.sqlite_error_code() == Some(ErrorCode::NotADatabase) => {
+            AppError::NotVidziDatabase
+        }
+        other => other,
+    })?;
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version > MIGRATION_STEPS.len() as i64 {
+        return Err(AppError::NewerSchema);
+    }
+    // A database of another program must not get our tables. An empty file is a valid empty database.
+    let (has_tables, has_scrobbles): (bool, bool) = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master),
+                EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'scrobbles')",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let is_ours = if version == 0 {
+        !has_tables
+    } else {
+        has_scrobbles
+    };
+    if is_ours {
+        Ok(())
+    } else {
+        Err(AppError::NotVidziDatabase)
+    }
+}
+
 /// Opens (or creates) the app database: registers `REGEXP`, refuses an old-format database
 /// and brings the schema up to date.
 pub fn open(path: &Path) -> Result<Connection, AppError> {
@@ -204,7 +279,8 @@ pub fn open(path: &Path) -> Result<Connection, AppError> {
 }
 
 /// Opens an existing database without any chance of writing to it (no migration either).
-/// Used by the `dump_stats` example; an old-format file gets the same clear error as in the app.
+/// Used by the `dump_stats` example and for a new `dbPath`; an old-format file gets the same clear
+/// error as in the app.
 pub fn open_read_only(path: &Path) -> Result<Connection, AppError> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     ensure_not_legacy(&conn)?;
@@ -313,7 +389,7 @@ mod tests {
     #[test]
     fn fresh_database_gets_the_newest_schema() {
         let conn = open_in_memory();
-        assert_eq!(user_version(&conn), 7);
+        assert_eq!(user_version(&conn), 8);
 
         let columns: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info('scrobbles') ORDER BY cid")
@@ -414,7 +490,7 @@ mod tests {
         assert_eq!(user_version(&conn), 1);
 
         migrate(&mut conn).unwrap();
-        assert_eq!(user_version(&conn), 7);
+        assert_eq!(user_version(&conn), 8);
         let rows = scrobbles::list(&conn, &filters::Filters::default()).unwrap();
         let a = scrobbles::ScrobbleModel {
             id: "0a1b2c3d-0000-0000-0000-000000000001".into(),
@@ -455,7 +531,7 @@ mod tests {
         )
         .unwrap();
         migrate(&mut conn).unwrap();
-        assert_eq!(user_version(&conn), 7);
+        assert_eq!(user_version(&conn), 8);
         let after = scrobbles::list(&conn, &filters::Filters::default()).unwrap();
         let expected = scrobbles::ScrobbleModel {
             id: "0a1b2c3d-0000-0000-0000-000000000001".into(),
@@ -487,7 +563,7 @@ mod tests {
         .unwrap();
 
         migrate(&mut conn).unwrap();
-        assert_eq!(user_version(&conn), 7);
+        assert_eq!(user_version(&conn), 8);
         let config = discord::load(&conn).unwrap();
         assert!(!config.enabled);
         assert_eq!(config.pause_minutes, 2);
@@ -497,6 +573,7 @@ mod tests {
             name_regex: config.default_name_regex.clone(),
             line1: line1.to_string(),
             line2: String::new(),
+            thumbnail_source: None,
         };
         let expected = [
             folder(r"F:\Films", "{{ anilist or file }}"),
@@ -521,7 +598,7 @@ mod tests {
         .unwrap();
 
         migrate(&mut conn).unwrap();
-        assert_eq!(user_version(&conn), 7);
+        assert_eq!(user_version(&conn), 8);
         let config = discord::load(&conn).unwrap();
         assert!(!config.enabled && config.files.is_empty());
         let rows: Vec<(&str, &str)> = config
@@ -569,7 +646,7 @@ mod tests {
         .unwrap();
 
         migrate(&mut conn).unwrap();
-        assert_eq!(user_version(&conn), 7);
+        assert_eq!(user_version(&conn), 8);
         let config = discord::load(&conn).unwrap();
         let season = AnilistEntry {
             id: 1,
@@ -583,6 +660,7 @@ mod tests {
                 name_regex: regex.to_string(),
                 line1: line1.to_string(),
                 line2: line2.to_string(),
+                thumbnail_source: None,
             }
         };
         let default_regex = config.default_name_regex.as_str();
@@ -608,6 +686,41 @@ mod tests {
     }
 
     #[test]
+    fn migration_from_v7_leaves_the_picture_of_a_folder_to_the_settings() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        MIGRATIONS.to_version(&mut conn, 7).unwrap();
+        conn.execute_batch(
+            r"INSERT INTO discord_folders (path, name_regex, line1, line2)
+                VALUES ('F:\a', '', '{{ file }}', NULL), ('F:\b', '', '{{ title }}', 'x');",
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        assert_eq!(user_version(&conn), 8);
+        let nulls: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM discord_folders WHERE thumbnail_source IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(nulls, 2);
+        let folder = |path: &str, line1: &str, line2: &str| discord::DiscordFolder {
+            path: path.to_string(),
+            anilist: None,
+            name_regex: String::new(),
+            line1: line1.to_string(),
+            line2: line2.to_string(),
+            thumbnail_source: None,
+        };
+        let expected = [
+            folder(r"F:\a", "{{ file }}", ""),
+            folder(r"F:\b", "{{ title }}", "x"),
+        ];
+        assert_eq!(discord::load_folders(&conn).unwrap(), expected);
+    }
+
+    #[test]
     fn discord_tables_accept_only_known_values() {
         let conn = open_in_memory();
         for sql in [
@@ -615,6 +728,7 @@ mod tests {
             "INSERT INTO discord_folders (path, line1) VALUES ('F:', '')",
             // an entry that does not exist
             "INSERT INTO discord_folders (path, line1, anilist_id) VALUES ('F:', 'a', 1)",
+            "INSERT INTO discord_folders (path, line1, thumbnail_source) VALUES ('F:', 'a', 'Cover')",
             "INSERT INTO discord_files VALUES ('F:\\a.mkv', 1)",
             "INSERT INTO discord_files VALUES ('F:\\a.mkv', NULL)",
             "INSERT INTO discord_settings (id) VALUES (2)",
@@ -716,6 +830,111 @@ mod tests {
         assert_eq!(db_path(&settings, default_file), Path::new(r"D:\other.db"));
         settings.db_path = Some(PathBuf::new());
         assert_eq!(db_path(&settings, default_file), default_file);
+    }
+
+    #[test]
+    fn a_new_path_needs_an_existing_folder_and_a_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_str().unwrap();
+        for path in [
+            "tracker.db",
+            r"data\tracker.db",
+            r"C:tracker.db",
+            r"\tracker.db",
+            "",
+            &format!(r"{folder}\..\tracker.db"),
+            &format!(r"{folder}\new\"),
+            &format!(r"{folder}\a?.db"),
+            &format!(r"{folder}\a:b.db"),
+        ] {
+            let result = check_new_path(Path::new(path));
+            assert!(matches!(result, Err(AppError::InvalidDbPath)), "{path}");
+        }
+        assert!(matches!(
+            check_new_path(dir.path()),
+            Err(AppError::DbPathIsFolder)
+        ));
+        assert!(matches!(
+            check_new_path(&dir.path().join("missing").join("tracker.db")),
+            Err(AppError::DbFolderNotFound)
+        ));
+
+        let new = dir.path().join("Żółć.db");
+        assert_eq!(check_new_path(&new).unwrap(), new);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_new_path_accepts_only_databases_that_will_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = |name: &str| check_new_path(&dir.path().join(name));
+        // Makes a database with plain SQLite, so without our schema.
+        let create = |name: &str, sql: &str| {
+            let conn = Connection::open(dir.path().join(name)).unwrap();
+            conn.execute_batch(sql).unwrap();
+        };
+
+        drop(open(&dir.path().join("good.db")).unwrap());
+        let before = std::fs::read(dir.path().join("good.db")).unwrap();
+        check("good.db").unwrap();
+        let after = std::fs::read(dir.path().join("good.db")).unwrap();
+        assert!(before == after);
+
+        let read_only = dir.path().join("read_only.db");
+        drop(open(&read_only).unwrap());
+        let before = std::fs::read(&read_only).unwrap();
+        let normal = std::fs::metadata(&read_only).unwrap().permissions();
+        let mut locked = normal.clone();
+        locked.set_readonly(true);
+        std::fs::set_permissions(&read_only, locked).unwrap();
+        let error = check("read_only.db").unwrap_err();
+        // so that the directory can be removed after the test
+        std::fs::set_permissions(&read_only, normal).unwrap();
+        assert!(matches!(error, AppError::DbPathNotWritable(_)), "{error}");
+        assert!(!error.to_string().contains("read_only"), "{error}");
+        assert!(std::fs::read(&read_only).unwrap() == before);
+
+        let mut older = Connection::open(dir.path().join("older.db")).unwrap();
+        MIGRATIONS.to_version(&mut older, 1).unwrap();
+        check("older.db").unwrap();
+        assert_eq!(user_version(&older), 1);
+
+        std::fs::write(dir.path().join("empty.db"), "").unwrap();
+        check("empty.db").unwrap();
+
+        for (name, content) in [
+            ("short.txt", "text".to_string()),
+            ("long.txt", "text".repeat(1000)),
+        ] {
+            std::fs::write(dir.path().join(name), content).unwrap();
+            assert!(
+                matches!(check(name), Err(AppError::NotVidziDatabase)),
+                "{name}"
+            );
+        }
+        create("other.db", "CREATE TABLE cats (name TEXT);");
+        create(
+            "other_v1.db",
+            "CREATE TABLE cats (name TEXT); PRAGMA user_version = 1;",
+        );
+        for name in ["other.db", "other_v1.db"] {
+            assert!(
+                matches!(check(name), Err(AppError::NotVidziDatabase)),
+                "{name}"
+            );
+        }
+
+        create(
+            "legacy.db",
+            r#"CREATE TABLE "__EFMigrationsHistory" ("MigrationId" TEXT);"#,
+        );
+        assert!(matches!(check("legacy.db"), Err(AppError::LegacySchema)));
+
+        let newer = open(&dir.path().join("newer.db")).unwrap();
+        newer
+            .pragma_update(None, "user_version", MIGRATION_STEPS.len() as i64 + 1)
+            .unwrap();
+        assert!(matches!(check("newer.db"), Err(AppError::NewerSchema)));
     }
 
     #[test]

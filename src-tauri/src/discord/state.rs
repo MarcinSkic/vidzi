@@ -114,8 +114,8 @@ impl DiscordState {
         self.lock().config.clone()
     }
 
-    /// Called by the scrobbler after every event of the players. They come every few seconds at most,
-    /// also during a pause, so nothing else has to watch for the end of the time after a pause.
+    /// Called by the scrobbler in every round, at least once a second, also during a pause. So nothing
+    /// else has to watch for the end of the time after a pause.
     pub fn update(&self, status: Option<&StatusUpdate>, playback: Playback) {
         let mut inner = self.lock();
         inner.status = status.cloned();
@@ -432,6 +432,7 @@ mod tests {
             name_regex: DEFAULT_PATTERN.to_string(),
             line1: line1.to_string(),
             line2: String::new(),
+            thumbnail_source: None,
         }
     }
 

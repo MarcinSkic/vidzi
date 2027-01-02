@@ -99,6 +99,8 @@ pub fn preview(
         name_regex: form.name_regex,
         line1: form.line1,
         line2: form.line2,
+        // Only for the lists, so it changes nothing here.
+        thumbnail_source: form.thumbnail_source,
     };
     result.files = preview_files(names, folder, &own_files, &renderer);
     Ok(result)
@@ -167,6 +169,7 @@ mod tests {
             name_regex: name_regex.to_string(),
             line1: line1.to_string(),
             line2: line2.to_string(),
+            thumbnail_source: None,
         }
     }
 

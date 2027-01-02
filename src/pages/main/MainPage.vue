@@ -13,6 +13,7 @@ import { errorMessage } from '@/lib/errors'
 import { formatLocalDay } from '@/lib/time'
 import { getAppName, logError, openDataDir, openLogDir } from '@/services/tauri'
 import { useDiscordStore } from '@/stores/discord'
+import { useSettingsStore } from '@/stores/settings'
 import { useStatsStore } from '@/stores/stats'
 import { useStatusStore } from '@/stores/status'
 import { useThumbnailsStore } from '@/stores/thumbnails'
@@ -32,6 +33,7 @@ import FoldersTab from './FoldersTab.vue'
 import MeasureSwitch from './MeasureSwitch.vue'
 import PeriodChart from './PeriodChart.vue'
 import ScrobbleMenu from './ScrobbleMenu.vue'
+import SettingsTab from './SettingsTab.vue'
 import StatusCard from './StatusCard.vue'
 import ThemeSwitch from './ThemeSwitch.vue'
 import ThumbnailPopup from './ThumbnailPopup.vue'
@@ -42,6 +44,7 @@ const statusStore = useStatusStore()
 const stats = useStatsStore()
 const updateStore = useUpdateStore()
 const discordStore = useDiscordStore()
+const settingsStore = useSettingsStore()
 const thumbnailsStore = useThumbnailsStore()
 
 const appName = ref('Vidzi')
@@ -65,6 +68,7 @@ onMounted(() => {
   void stats.start()
   void updateStore.start()
   void discordStore.start()
+  void settingsStore.start()
   void thumbnailsStore.start()
 })
 
@@ -197,7 +201,7 @@ function onFilesSorting(next: SortingState): void {
 
     <StatusCard @edit-anilist="editAnilist" @add-folder="addFolder" />
 
-    <!-- Hidden, not unmounted: the filters, sorting and pages stay when the user comes back. -->
+    <!-- Hidden, not unmounted: the filters, sorting, pages and texts not saved yet stay when the user comes back. -->
     <Tabs ref="mainTabs" default-value="statistics" :unmount-on-hide="false">
       <TabsList>
         <TabsTrigger value="statistics">
@@ -205,6 +209,9 @@ function onFilesSorting(next: SortingState): void {
         </TabsTrigger>
         <TabsTrigger value="discord">
           Discord
+        </TabsTrigger>
+        <TabsTrigger value="settings">
+          Settings
         </TabsTrigger>
       </TabsList>
       <TabsContent value="statistics" class="mt-4">
@@ -288,6 +295,9 @@ function onFilesSorting(next: SortingState): void {
       </TabsContent>
       <TabsContent value="discord" class="mt-4">
         <DiscordTab />
+      </TabsContent>
+      <TabsContent value="settings" class="mt-4">
+        <SettingsTab />
       </TabsContent>
     </Tabs>
 

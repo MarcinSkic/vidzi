@@ -21,6 +21,7 @@ use crate::discord::state::DiscordState;
 use crate::error::AppError;
 use crate::image_cache::{Answer, Image, ImageCache};
 use crate::media_source::SourceKind;
+use crate::settings::{SettingsState, ThumbnailSource};
 use crate::windows_thumbnails::WindowsThumbnails;
 
 /// Name of the protocol. On Windows the address is `http://thumb.localhost/<id of the scrobble>`.
@@ -57,7 +58,8 @@ impl Thumbnails {
 
     /// The first source that has a picture. The next one is asked only when there is none for good: in
     /// place of a cover still to be downloaded the window would keep the thumbnail of Windows. Without
-    /// any picture it asks again later.
+    /// any picture it asks again later. With the thumbnail of Windows first, one that takes too long
+    /// counts as none, so the cover takes its place until the picture is loaded again.
     async fn load(&self, sources: Vec<ImageSource>) -> Option<Image> {
         for source in sources {
             let image = match source {
@@ -103,8 +105,9 @@ async fn find_image(app: &AppHandle, id: String) -> Option<Image> {
         .inspect_err(|error| log::warn!("Cannot look up a thumbnail: {error}"))
         .ok()??;
     let config = app.state::<DiscordState>().snapshot();
+    let preferred = app.state::<SettingsState>().thumbnail_source();
     thumbnails
-        .load(sources(&row, &config.folders, &config.files))
+        .load(sources(&row, &config.folders, &config.files, preferred))
         .await
 }
 
@@ -116,11 +119,13 @@ fn scrobble_id(path: &str) -> Option<String> {
 }
 
 /// Where to look for the picture of a scrobble, the best place first. Nowhere for a scrobble that is
-/// not of a file in a folder (#24).
+/// not of a file in a folder (#24). `preferred` is the choice in the settings; the folder that decides
+/// about the entry of the file can have its own.
 fn sources(
     row: &ThumbnailRow,
     folders: &[DiscordFolder],
     files: &[DiscordFile],
+    preferred: ThumbnailSource,
 ) -> Vec<ImageSource> {
     let location = match &row.location {
         Some(location) if row.source == Some(SourceKind::File) => location,
@@ -129,9 +134,14 @@ fn sources(
     if folder_of_file(location).is_none() {
         return Vec::new();
     }
+    let listed = find_file(location, folders, files);
+    let preferred = listed
+        .as_ref()
+        .and_then(|file| file.thumbnail_source())
+        .unwrap_or(preferred);
     // The entry that the file has now goes before the one saved with the scrobble, which the user may
     // have corrected since. It decides also without a cover: the old one could be of another anime.
-    let current = find_file(location, folders, files).and_then(|file| file.into_anilist());
+    let current = listed.and_then(|file| file.into_anilist());
     let cover_url = match current {
         Some(entry) => entry.cover_url,
         None => row.saved_cover_url.clone(),
@@ -142,12 +152,16 @@ fn sources(
     }
     // The shell of Windows does not know `/` in a path.
     let path = PathBuf::from(location.replace('/', "\\"));
-    sources.push(ImageSource::WindowsThumbnail(path));
+    let of_file = ImageSource::WindowsThumbnail(path);
+    match preferred {
+        ThumbnailSource::Cover => sources.push(of_file),
+        ThumbnailSource::File => sources.insert(0, of_file),
+    }
     sources
 }
 
-/// Another AniList entry changes the picture of the same scrobble, so a kept one may be used only after
-/// asking here (`no-cache`). `ETag` stands for the content: when the window already has the same one,
+/// Another AniList entry or another choice of pictures changes the one of the same scrobble, so a
+/// kept one may be used only after asking here (`no-cache`). `ETag` stands for the content: when the window already has the same one,
 /// it gets a 304 without the bytes. This is not enough for a picture that is on the page already, which
 /// WebView2 does not load again: `stores/thumbnails.ts` makes it do so by changing `?v=` in the address.
 fn to_response(image: Option<Image>, request_headers: &HeaderMap) -> Response<Vec<u8>> {
@@ -206,6 +220,7 @@ mod tests {
             name_regex: String::new(),
             line1: "{{ file }}".to_string(),
             line2: String::new(),
+            thumbnail_source: None,
         }
     }
 
@@ -259,8 +274,53 @@ mod tests {
         for (index, (row, folders, files, cover)) in cases.into_iter().enumerate() {
             let mut expected: Vec<ImageSource> = cover.map(remote).into_iter().collect();
             expected.push(windows(PATH));
-            assert_eq!(sources(row, &folders, &files), expected, "case {index}");
+            let found = sources(row, &folders, &files, ThumbnailSource::Cover);
+            assert_eq!(found, expected, "case {index}");
         }
+    }
+
+    #[test]
+    fn folder_decides_about_the_order_and_otherwise_the_settings() {
+        use ThumbnailSource::{Cover, File};
+        let row = row(Some(SourceKind::File), Some(PATH), Some("cover"));
+        let choosing = |path: &str, choice: Option<ThumbnailSource>| DiscordFolder {
+            path: path.to_string(),
+            thumbnail_source: choice,
+            ..folder(None)
+        };
+        let outer = |choice| choosing(r"F:\Anime", choice);
+        let inner = |choice| choosing(r"F:\Anime\Show", choice);
+        // (settings, folders, expected to be first)
+        let cases = [
+            (Cover, vec![], Cover),
+            // a file outside the folders on the list
+            (File, vec![], File),
+            (File, vec![choosing(r"F:\Films", Some(Cover))], File),
+            (File, vec![outer(None)], File),
+            (File, vec![outer(Some(Cover))], Cover),
+            (Cover, vec![outer(Some(File))], File),
+            // the deepest folder decides, also when it leaves the choice to the settings
+            (Cover, vec![outer(Some(Cover)), inner(Some(File))], File),
+            (Cover, vec![outer(Some(File)), inner(None)], Cover),
+        ];
+        for (index, (settings, folders, first)) in cases.into_iter().enumerate() {
+            let expected = match first {
+                Cover => [remote("cover"), windows(PATH)],
+                File => [windows(PATH), remote("cover")],
+            };
+            assert_eq!(
+                sources(&row, &folders, &[], settings),
+                expected,
+                "case {index}"
+            );
+        }
+
+        // a file with its own entry still goes by its folder
+        let files = [own(entry(1, Some("own")))];
+        assert_eq!(
+            sources(&row, &[outer(Some(File))], &files, Cover),
+            [windows(PATH), remote("own")]
+        );
     }
 
     #[test]
@@ -278,7 +338,11 @@ mod tests {
         ] {
             let row = row(source, location, Some("saved"));
             let folders = [folder(Some(entry(1, Some("folder"))))];
-            assert_eq!(sources(&row, &folders, &[]), [], "{source:?} {location:?}");
+            assert_eq!(
+                sources(&row, &folders, &[], ThumbnailSource::File),
+                [],
+                "{source:?} {location:?}"
+            );
         }
     }
 
@@ -311,10 +375,45 @@ mod tests {
         assert!(thumbnails.load(sources("b")).await.is_some());
     }
 
+    #[tokio::test]
+    async fn cover_replaces_a_missing_thumbnail_only_when_it_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.mkv");
+        std::fs::write(&path, "a").unwrap();
+        let start = |has_thumbnail: bool| Thumbnails {
+            images: ImageCache::new(dir.path().join("images")).unwrap(),
+            windows: WindowsThumbnails::start_with(move || {
+                Some(move |_: &Path| has_thumbnail.then(|| b"BM".to_vec()))
+            }),
+            lookups: Semaphore::new(MAX_LOOKUPS),
+        };
+        let sources = || {
+            vec![
+                ImageSource::WindowsThumbnail(path.clone()),
+                remote("http://127.0.0.1/a"),
+            ]
+        };
+        // the cover still to come is not waited for when the file has its picture
+        let with_thumbnail = start(true);
+        let _other_download = with_thumbnail.images.hold_downloads().await;
+        assert!(with_thumbnail.load(sources()).await.is_some());
+
+        let without_thumbnail = start(false);
+        let other_download = without_thumbnail.images.hold_downloads().await;
+        tokio::time::pause();
+        assert_eq!(without_thumbnail.load(sources()).await, None);
+        tokio::time::resume();
+        drop(other_download);
+        assert_eq!(without_thumbnail.load(sources()).await, None);
+    }
+
     #[test]
     fn path_for_windows_has_backslashes() {
         let row = row(Some(SourceKind::File), Some("//nas/share/a.mkv"), None);
-        assert_eq!(sources(&row, &[], &[]), [windows(r"\\nas\share\a.mkv")]);
+        assert_eq!(
+            sources(&row, &[], &[], ThumbnailSource::Cover),
+            [windows(r"\\nas\share\a.mkv")]
+        );
     }
 
     #[test]

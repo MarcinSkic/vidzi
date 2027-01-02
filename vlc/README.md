@@ -6,9 +6,11 @@ Vidzi asks VLC what it plays through VLC's own Web interface. That is enough for
 
 1. In VLC open Tools > Preferences and choose "All" under "Show settings".
 2. Go to Interface > Main interfaces and tick "Web".
-3. Go to Interface > Main interfaces > Lua and set the password of "Lua HTTP". It must be the same as `vlcPassword` in Vidzi's `settings.json` (`password` unless you changed it).
-4. The HTTP port must be the same as `vlcPort` in Vidzi's `settings.json`. VLC uses 8080 and Vidzi 9080 unless you change one of them. To find the port in VLC, search the preferences for `HTTP server port`.
+3. Go to Interface > Main interfaces > Lua and set the password of "Lua HTTP". It must be the same as "VLC password" in the Settings tab of Vidzi (`password` unless you changed it).
+4. The HTTP port must be the same as "VLC port" in the Settings tab of Vidzi. VLC uses 8080 and Vidzi 9080 unless you change one of them. To find the port in VLC, search the preferences for `HTTP server port`.
 5. Save and restart VLC.
+
+In Vidzi a new port or password works at once. Both are also in its file `%APPDATA%\me.skic.vidzi\settings.json`, as `vlcPort` and `vlcPassword`; after changing them there, restart Vidzi.
 
 With several windows open, only the one opened first is tracked. When you close it, the next one takes over.
 

@@ -1,6 +1,7 @@
 //! Decides when to warn about player windows that run but are not tracked. Pure: it gets the
 //! counted processes and how many windows the `Tracker` follows.
 
+use crate::media_source::Player;
 use crate::processes::PlayerProcesses;
 
 /// The warning about skipped windows needs this many checks in a row. One is not enough: a window
@@ -48,6 +49,18 @@ impl Untracked {
         // At once, not at the next check. When the last pipe is gone the old result of the check
         // must not come back either.
         self.mpv_without_a_pipe = false;
+    }
+
+    /// This player was turned off in the settings. Turned on again, it starts from nothing.
+    pub fn forget(&mut self, player: Player) {
+        match player {
+            Player::Vlc => self.vlc = SkippedWindows::default(),
+            Player::Mpv => {
+                self.any_mpv_pipe = false;
+                self.mpv_without_a_pipe = false;
+                self.mpv = SkippedWindows::default();
+            }
+        }
     }
 
     pub fn check(&mut self, processes: PlayerProcesses, tracked: TrackedWindows) {

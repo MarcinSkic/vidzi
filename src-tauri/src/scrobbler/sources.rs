@@ -3,9 +3,13 @@
 //! window. And one that counts the running players. Each waits only for its own player, so a
 //! slow or closed one does not cost the others any watched time. They only report; what the
 //! answers mean is decided in `scrobbler::tracker`.
+//!
+//! [`Sources`] starts and ends them as the settings say. VLC's web interface, the VLC windows with our
+//! script, mpv and the counting of processes each have their own channel. Closing one ends its
+//! tasks, and nothing that waited in it can bring back a player that was turned off.
 
 use std::collections::HashMap;
-use std::future::Future;
+use std::future::{Future, pending};
 use std::io::ErrorKind;
 use std::time::Duration;
 
@@ -18,6 +22,7 @@ use super::tracker::{Event, SourceId};
 use crate::mpv::client::{MpvClient, SHARED_PIPE, list_windows};
 use crate::player::PlayerPoll;
 use crate::processes;
+use crate::settings::{Password, Settings};
 use crate::vlc::client::VlcClient;
 use crate::vlc::pipe::{PIPE_NAME, VlcPipe, VlcWindow};
 
@@ -39,18 +44,142 @@ const SHARED_PIPE_REST: Duration = Duration::from_millis(500);
 /// Short, because a window may be waiting.
 const VLC_PIPE_RETRY: Duration = Duration::from_secs(1);
 
-/// Starts all the tasks; must be called inside the async runtime. They end by themselves once
-/// the receiver is closed or dropped.
-pub fn start(vlc: VlcClient) -> UnboundedReceiver<Event> {
+/// The receiving end of every channel; `None` = turned off. The tasks end by themselves once theirs
+/// is closed or dropped.
+pub struct Sources {
+    http: reqwest::Client,
+    /// Another one in the tests, so that they do not meet a running Vidzi.
+    vlc_pipe_name: String,
+    /// What the channels below were opened for.
+    settings: Settings,
+    vlc_web: Option<UnboundedReceiver<Event>>,
+    vlc_windows: Option<UnboundedReceiver<Event>>,
+    mpv: Option<UnboundedReceiver<Event>>,
+    processes: Option<UnboundedReceiver<Event>>,
+}
+
+impl Sources {
+    /// Nothing is polled until the first [`Sources::apply`].
+    pub fn new(http: reqwest::Client) -> Self {
+        Self {
+            http,
+            vlc_pipe_name: PIPE_NAME.to_string(),
+            settings: Settings {
+                track_vlc: false,
+                track_mpv: false,
+                ..Settings::default()
+            },
+            vlc_web: None,
+            vlc_windows: None,
+            mpv: None,
+            processes: None,
+        }
+    }
+
+    /// Starts and ends only what these settings change; the other tasks do not notice. Returns what
+    /// still waited in the closed channels: answers from before the change, which count as usual.
+    /// Must be called inside the async runtime.
+    pub fn apply(&mut self, new: &Settings) -> Vec<Event> {
+        let old = std::mem::replace(&mut self.settings, new.clone());
+        let mut waiting = Vec::new();
+
+        if web_access(&old) != web_access(new) {
+            waiting.extend(close(&mut self.vlc_web));
+            if new.track_vlc {
+                let password = new.vlc_password.0.clone();
+                let vlc = VlcClient::new(self.http.clone(), new.vlc_port, password);
+                self.vlc_web = Some(open(|events| keep_polling(SourceId::VlcWeb, vlc, events)));
+            }
+        }
+        if old.track_vlc != new.track_vlc {
+            waiting.extend(close(&mut self.vlc_windows));
+            if new.track_vlc {
+                let pipe_name = self.vlc_pipe_name.clone();
+                self.vlc_windows = Some(open(|events| accept_vlc_windows(pipe_name, events)));
+            }
+        }
+        if old.track_mpv != new.track_mpv {
+            waiting.extend(close(&mut self.mpv));
+            if new.track_mpv {
+                self.mpv = Some(open(watch_windows));
+            }
+        }
+        let any_before = old.track_vlc || old.track_mpv;
+        let any_now = new.track_vlc || new.track_mpv;
+        if any_before != any_now {
+            waiting.extend(close(&mut self.processes));
+            if any_now {
+                self.processes = Some(open(watch_processes));
+            }
+        }
+        waiting
+    }
+
+    /// The next event of any player; waits for ever when all of them are turned off. Nothing is lost
+    /// when the waiting is interrupted.
+    pub async fn next(&mut self) -> Event {
+        tokio::select! {
+            event = receive(&mut self.vlc_web) => event,
+            event = receive(&mut self.vlc_windows) => event,
+            event = receive(&mut self.mpv) => event,
+            event = receive(&mut self.processes) => event,
+        }
+    }
+
+    /// The app is closing: ends all the tasks and returns what still waited.
+    pub fn stop(&mut self) -> Vec<Event> {
+        let mut waiting = close(&mut self.vlc_web);
+        waiting.extend(close(&mut self.vlc_windows));
+        waiting.extend(close(&mut self.mpv));
+        waiting.extend(close(&mut self.processes));
+        waiting
+    }
+}
+
+/// Where to ask the web interface of VLC, `None` = not at all.
+fn web_access(settings: &Settings) -> Option<(u16, &Password)> {
+    settings
+        .track_vlc
+        .then_some((settings.vlc_port, &settings.vlc_password))
+}
+
+/// Starts a task with the sending end of a new channel.
+fn open<F>(task: impl FnOnce(UnboundedSender<Event>) -> F) -> UnboundedReceiver<Event>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     // Without a limit on purpose: every answer is one counted second, so none may be lost or
     // hold up its task while the receiver waits for a locked database. It is a few small
     // messages per second, and the receiver never waits longer than seconds.
     let (events, receiver) = unbounded_channel();
-    tokio::spawn(keep_polling(SourceId::VlcWeb, vlc, events.clone()));
-    tokio::spawn(accept_vlc_windows(PIPE_NAME.to_string(), events.clone()));
-    tokio::spawn(watch_windows(events.clone()));
-    tokio::spawn(watch_processes(events));
+    tokio::spawn(task(events));
     receiver
+}
+
+/// Ends the tasks of a channel, as their next send fails, and returns what still waited in it.
+fn close(channel: &mut Option<UnboundedReceiver<Event>>) -> Vec<Event> {
+    let mut waiting = Vec::new();
+    // `take` leaves `None` in its place.
+    if let Some(mut events) = channel.take() {
+        events.close();
+        while let Ok(event) = events.try_recv() {
+            waiting.push(event);
+        }
+    }
+    waiting
+}
+
+/// The next event of one channel. Waits for ever when it is turned off.
+async fn receive(channel: &mut Option<UnboundedReceiver<Event>>) -> Event {
+    if let Some(events) = channel {
+        if let Some(event) = events.recv().await {
+            return event;
+        }
+        // Normally the tasks end only after their channel, so this is one that panicked.
+        log::error!("A task that polls the players has ended by itself");
+        *channel = None;
+    }
+    pending().await
 }
 
 /// What a polling task needs from a player. A trait, so the tests can use their own players.
@@ -102,7 +231,7 @@ async fn keep_polling(
     }
 }
 
-/// `false` = nobody listens: the app is closing.
+/// `false` = nobody listens: the app is closing or the player was turned off.
 fn report(events: &UnboundedSender<Event>, source: &SourceId, poll: PlayerPoll) -> bool {
     let event = Event::Poll {
         source: source.clone(),
@@ -113,7 +242,7 @@ fn report(events: &UnboundedSender<Event>, source: &SourceId, poll: PlayerPoll) 
 }
 
 /// The first tick comes after one whole period (a plain `interval` ticks at once).
-fn every(period: Duration) -> Interval {
+pub(super) fn every(period: Duration) -> Interval {
     let mut interval = tokio::time::interval_at(Instant::now() + period, period);
     // After a stall (sleep, a slow poll) continue one period later instead of firing the missed
     // ticks in a burst — the engine counts ticks as seconds.
@@ -144,7 +273,7 @@ async fn accept_vlc_windows(pipe_name: String, events: UnboundedSender<Event>) {
             }
         }
     };
-    // This task itself sends nothing, so it would not notice otherwise that the app is closing.
+    // This task itself sends nothing, so it would not notice otherwise that nobody listens.
     tokio::select! {
         () = accept_all => {}
         () = events.closed() => {}
@@ -152,20 +281,21 @@ async fn accept_vlc_windows(pipe_name: String, events: UnboundedSender<Event>) {
 }
 
 /// Tries until it succeeds. The name is taken when another Vidzi runs, e.g. the development one;
-/// everything else works meanwhile.
+/// everything else works meanwhile. Warns only after the second attempt: when VLC is turned off and on
+/// again in the settings, the old connections may need a moment to close.
 async fn open_vlc_pipe(name: &str) -> VlcPipe {
-    let mut open_failed = false;
+    let mut failures = 0;
     loop {
         match VlcPipe::open(name) {
             Ok(pipe) => return pipe,
             Err(error) => {
-                if !open_failed {
+                failures += 1;
+                if failures == 2 {
                     log::warn!(
                         "Cannot open the pipe {name}, so VLC windows with our script are not \
                          tracked until it is free (is another Vidzi running?): {error}"
                     );
                 }
-                open_failed = true;
                 tokio::time::sleep(VLC_PIPE_RETRY).await;
             }
         }
@@ -189,17 +319,22 @@ async fn track_vlc_window(
         log::error!("Tracking the VLC window {number} failed: {error}");
         report(&events, &source, PlayerPoll::Unreachable);
     }
-    log::info!("The VLC window {number} is closed");
+    log::info!("The VLC window {number} is closed or no longer tracked");
 }
 
-/// Like [`keep_polling`], but without its own clock: the window sends a line once a second.
+/// Like [`keep_polling`], but without its own clock: the window sends a line once a second. Ends at
+/// once when nobody listens any more, because as long as a window is connected, the pipe cannot be
+/// opened anew.
 async fn keep_receiving(
     source: SourceId,
     mut window: impl PlayerClient,
     events: UnboundedSender<Event>,
 ) {
     loop {
-        let poll = window.poll().await;
+        let poll = tokio::select! {
+            poll = window.poll() => poll,
+            () = events.closed() => return,
+        };
         let is_last = poll == PlayerPoll::Unreachable;
         if !report(&events, &source, poll) || is_last {
             return;
@@ -235,7 +370,7 @@ async fn track_window(name: String, events: UnboundedSender<Event>) -> WindowEnd
     };
     log::info!("Tracking the mpv window {name}");
     keep_polling(SourceId::Mpv(name.clone()), client, events).await;
-    log::info!("The mpv window {name} is closed");
+    log::info!("The mpv window {name} is closed or no longer tracked");
     WindowEnd::Closed
 }
 
@@ -424,7 +559,7 @@ mod tests {
     // minute passes at once.
     #[tokio::test(start_paused = true)]
     async fn hung_source_does_not_stop_the_other() {
-        let (sender, mut events) = unbounded_channel();
+        let (sender, events) = unbounded_channel();
         tokio::spawn(keep_polling(SourceId::VlcWeb, Hung, sender.clone()));
         let started = Instant::now();
         let window = tokio::spawn(keep_polling(mpv("1"), Plays { second: 0 }, sender));
@@ -433,7 +568,7 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::from_secs(64));
 
         let mut tracker = Tracker::new(settings());
-        tracker.finish(&mut events);
+        tracker.finish(close(&mut Some(events)));
         let scrobbles = inserts(&tracker);
         assert_eq!(scrobbles.len(), 1);
         assert_eq!(scrobbles[0].player, Some(Player::Mpv));
@@ -562,6 +697,227 @@ mod tests {
             }
         }
         assert!(events.recv().await.is_none());
+    }
+
+    /// Settings with a port where nobody listens.
+    fn tracking(vlc: bool, mpv: bool) -> Settings {
+        Settings {
+            track_vlc: vlc,
+            track_mpv: mpv,
+            vlc_port: 1,
+            ..Settings::default()
+        }
+    }
+
+    /// Everything is turned on, but the test itself is the one who sends.
+    struct Fake {
+        sources: Sources,
+        vlc_web: UnboundedSender<Event>,
+        vlc_windows: UnboundedSender<Event>,
+        mpv: UnboundedSender<Event>,
+        processes: UnboundedSender<Event>,
+    }
+
+    fn fake_sources() -> Fake {
+        let mut sources = Sources::new(VlcClient::build_http().unwrap());
+        sources.vlc_pipe_name = unique_name();
+        sources.settings = tracking(true, true);
+        let channel = |place: &mut Option<UnboundedReceiver<Event>>| {
+            let (sender, receiver) = unbounded_channel();
+            *place = Some(receiver);
+            sender
+        };
+        Fake {
+            vlc_web: channel(&mut sources.vlc_web),
+            vlc_windows: channel(&mut sources.vlc_windows),
+            mpv: channel(&mut sources.mpv),
+            processes: channel(&mut sources.processes),
+            sources,
+        }
+    }
+
+    fn poll(source: SourceId, poll: PlayerPoll) -> Event {
+        Event::Poll {
+            source,
+            at: Utc::now(),
+            poll,
+        }
+    }
+
+    /// What the loop in `service.rs` does.
+    fn apply(sources: &mut Sources, tracker: &mut Tracker, settings: &Settings) {
+        for event in sources.apply(settings) {
+            tracker.handle(event);
+        }
+        tracker.set_tracked(settings.track_vlc, settings.track_mpv);
+    }
+
+    #[tokio::test]
+    async fn only_the_tasks_that_a_setting_is_about_are_changed() {
+        let mut fake = fake_sources();
+        let mut settings = tracking(true, true);
+        settings.percentage_required_to_scrobble = 0.5;
+        settings.save_date = false;
+        settings.db_path = Some("other.db".into());
+        fake.sources.apply(&settings);
+        assert!(!fake.vlc_web.is_closed());
+
+        settings.vlc_password = Password("other".to_string());
+        fake.sources.apply(&settings);
+        assert!(fake.vlc_web.is_closed());
+        assert!(fake.sources.vlc_web.is_some());
+        assert!(!fake.vlc_windows.is_closed() && !fake.mpv.is_closed());
+
+        settings.track_vlc = false;
+        fake.sources.apply(&settings);
+        assert!(fake.vlc_windows.is_closed());
+        assert!(fake.sources.vlc_web.is_none() && fake.sources.vlc_windows.is_none());
+        assert!(!fake.mpv.is_closed() && !fake.processes.is_closed());
+        // no web interface to ask, so a port changes nothing
+        settings.vlc_port = 2;
+        fake.sources.apply(&settings);
+        assert!(fake.sources.vlc_web.is_none());
+
+        settings.track_mpv = false;
+        fake.sources.apply(&settings);
+        assert!(fake.mpv.is_closed() && fake.processes.is_closed());
+    }
+
+    #[tokio::test]
+    async fn at_the_start_only_what_is_turned_on_is_opened() {
+        let mut sources = Sources::new(VlcClient::build_http().unwrap());
+        sources.vlc_pipe_name = unique_name();
+        assert!(sources.apply(&tracking(false, false)).is_empty());
+        assert!(sources.vlc_web.is_none() && sources.vlc_windows.is_none());
+        assert!(sources.mpv.is_none() && sources.processes.is_none());
+        sources.apply(&tracking(true, false));
+        assert!(sources.vlc_web.is_some() && sources.vlc_windows.is_some());
+        assert!(sources.mpv.is_none() && sources.processes.is_some());
+    }
+
+    #[tokio::test]
+    async fn new_port_in_the_middle_of_a_play_gives_one_scrobble_with_the_whole_time() {
+        let mut fake = fake_sources();
+        let mut tracker = Tracker::new(settings());
+        for second in 0..=30 {
+            let event = poll(SourceId::VlcWeb, playing("a.mkv", second));
+            fake.vlc_web.send(event).unwrap();
+            // the last ones still wait when the port changes
+            if second < 28 {
+                tracker.handle(fake.sources.next().await);
+            }
+        }
+        let mut changed = tracking(true, true);
+        changed.vlc_port = 2;
+        apply(&mut fake.sources, &mut tracker, &changed);
+        let late = poll(SourceId::VlcWeb, PlayerPoll::Unreachable);
+        assert!(fake.vlc_web.send(late).is_err(), "the old task must end");
+
+        // in place of the new client
+        let (sender, receiver) = unbounded_channel();
+        fake.sources.vlc_web = Some(receiver);
+        for second in 31..=60 {
+            let event = poll(SourceId::VlcWeb, playing("a.mkv", second));
+            sender.send(event).unwrap();
+        }
+        tracker.finish(fake.sources.stop());
+        let scrobbles = inserts(&tracker);
+        assert_eq!(scrobbles.len(), 1);
+        assert_eq!(scrobbles[0].scrobble_duration, Some(60.0));
+    }
+
+    #[tokio::test]
+    async fn what_waited_counts_but_does_not_bring_a_turned_off_player_back() {
+        let mut fake = fake_sources();
+        let mut tracker = Tracker::new(settings());
+        for second in 0..=50 {
+            let event = poll(mpv("1"), playing("a.mkv", second));
+            fake.mpv.send(event).unwrap();
+        }
+        let event = poll(SourceId::VlcWeb, playing("b.mkv", 0));
+        fake.vlc_web.send(event).unwrap();
+        apply(&mut fake.sources, &mut tracker, &tracking(true, false));
+        let scrobbles = inserts(&tracker);
+        assert_eq!(scrobbles.len(), 1);
+        assert_eq!(scrobbles[0].scrobble_duration, Some(50.0));
+        assert!(tracker.shown().unwrap().current_scrobble.is_none());
+
+        let late = poll(mpv("1"), playing("a.mkv", 51));
+        assert!(fake.mpv.send(late).is_err());
+        // what waited for the other player is still there
+        tracker.handle(fake.sources.next().await);
+        let shown = tracker.shown().unwrap().current_scrobble.unwrap();
+        assert_eq!(shown.file_name, "b.mkv");
+        assert!(tracker.others().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stop_takes_in_what_waits_in_every_channel() {
+        let mut fake = fake_sources();
+        let mut tracker = Tracker::new(settings());
+        fake.vlc_windows.send(Event::VlcWindowConnected(1)).unwrap();
+        for second in 0..=50 {
+            let event = poll(SourceId::VlcWindow(1), playing("a.mkv", second));
+            fake.vlc_windows.send(event).unwrap();
+            let event = poll(mpv("1"), playing("b.mkv", second));
+            fake.mpv.send(event).unwrap();
+        }
+        fake.processes
+            .send(Event::Processes(Default::default()))
+            .unwrap();
+        tracker.finish(fake.sources.stop());
+        assert_eq!(inserts(&tracker).len(), 2);
+        for sender in [&fake.vlc_web, &fake.vlc_windows, &fake.mpv, &fake.processes] {
+            assert!(sender.is_closed());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ended_task_does_not_end_the_others() {
+        let mut fake = fake_sources();
+        drop(fake.vlc_web);
+        fake.mpv.send(Event::MpvWindows { any: true }).unwrap();
+        let event = fake.sources.next().await;
+        assert!(matches!(event, Event::MpvWindows { any: true }));
+        let minute = Duration::from_secs(60);
+        let next = tokio::time::timeout(minute, fake.sources.next()).await;
+        assert!(next.is_err());
+    }
+
+    /// Real pipes: turned off and at once on again, while a window plays.
+    #[tokio::test]
+    async fn vlc_windows_can_connect_again_after_vlc_was_off() {
+        let mut fake = fake_sources();
+        let name = fake.sources.vlc_pipe_name.clone();
+        let mut tracker = Tracker::new(settings());
+        apply(&mut fake.sources, &mut tracker, &tracking(false, false));
+        apply(&mut fake.sources, &mut tracker, &tracking(true, false));
+        let mut window = connect(&name).await;
+        for second in 0..=50 {
+            let line = line("a.mkv", second);
+            window.write_all(line.as_bytes()).await.unwrap();
+        }
+        while tracker.shown().is_none() || inserts(&tracker).is_empty() {
+            tracker.handle(fake.sources.next().await);
+        }
+
+        let started = Instant::now();
+        apply(&mut fake.sources, &mut tracker, &tracking(false, false));
+        apply(&mut fake.sources, &mut tracker, &tracking(true, false));
+        // The window is silent, and still its connection ends at once.
+        while window.write_all(b"{}\n").await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(window);
+        let _again = connect(&name).await;
+        loop {
+            if let Event::VlcWindowConnected(number) = fake.sources.next().await {
+                assert_eq!(number, 1);
+                break;
+            }
+        }
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert_eq!(inserts(&tracker).len(), 1);
     }
 
     fn names(names: &[&str]) -> Vec<String> {

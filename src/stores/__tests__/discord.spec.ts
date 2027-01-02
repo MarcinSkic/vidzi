@@ -39,6 +39,7 @@ const on: DiscordConfig = {
       nameRegex: 'E(\\d+)',
       line1: '{{ anilist or file }}',
       line2: '',
+      thumbnailSource: null,
     },
   ],
   files: [],
@@ -52,6 +53,7 @@ const form: FolderForm = {
   nameRegex: '',
   line1: '{{ anilist }}',
   line2: '',
+  thumbnailSource: 'file',
 }
 
 describe('useDiscordStore', () => {

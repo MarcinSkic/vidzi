@@ -38,6 +38,7 @@ use uuid::Uuid;
 use crate::db::scrobbles::{Scrobble, ScrobbleModel};
 use crate::media_source::{self, Player};
 use crate::player::{PlaybackState, PlayerPoll, PlayerSnapshot};
+use crate::settings::Settings;
 
 /// Seconds between polls. `current_duration` grows by this much per counted poll.
 ///
@@ -50,13 +51,24 @@ const TOTAL_DURATION_QUEUE_CAPACITY: usize = 7;
 /// a killed process or a Windows logoff loses at most this many seconds.
 pub const DURATION_CHECKPOINT_SECS: i64 = 20;
 
-/// The settings the engine needs (copied out of `Settings` once at start).
+/// The settings the engine needs. They may be different at every step; a change never takes back a
+/// scrobble already saved.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineSettings {
     pub percentage_required_to_scrobble: f64,
     /// For live broadcasts, instead of the percentage.
     pub live_minutes_required_to_scrobble: f64,
     pub save_date: bool,
+}
+
+impl From<&Settings> for EngineSettings {
+    fn from(settings: &Settings) -> Self {
+        Self {
+            percentage_required_to_scrobble: settings.percentage_required_to_scrobble,
+            live_minutes_required_to_scrobble: settings.live_minutes_required_to_scrobble,
+            save_date: settings.save_date,
+        }
+    }
 }
 
 /// What the service should do after a step.
@@ -237,7 +249,7 @@ impl Engine {
         }
 
         // First, because it may tell that this is a broadcast, which has no length.
-        self.refresh_unsaved(snapshot);
+        self.refresh_unsaved(snapshot, settings);
         self.measure_length(snapshot);
         self.remember_position(snapshot, now);
 
@@ -408,9 +420,9 @@ impl Engine {
         }
     }
 
-    /// Until the insert, the scrobble follows what the player reports; after it, the row stays as
-    /// written (no extra database update for these fields).
-    fn refresh_unsaved(&mut self, snapshot: &PlayerSnapshot) {
+    /// Until the insert, the scrobble follows what the player reports and the current settings; after
+    /// it, the row stays as written (no extra database update for these fields).
+    fn refresh_unsaved(&mut self, snapshot: &PlayerSnapshot, settings: &EngineSettings) {
         if self.saved {
             return;
         }
@@ -426,6 +438,8 @@ impl Engine {
             scrobble.title = Some(title.clone());
         }
         take_location(scrobble, snapshot);
+        // `saveDate` may be changed in the middle of a play. The date is always the start of the play.
+        scrobble.played_at = settings.save_date.then_some(scrobble.created_at);
     }
 
     /// B2(b): every `DURATION_CHECKPOINT_SECS` after the insert, store the watched time with the
@@ -901,6 +915,30 @@ mod tests {
         let inserted = inserts(&effects);
         assert_eq!(inserted.len(), 1);
         assert_eq!(inserted[0].played_at, None);
+    }
+
+    #[test]
+    fn save_date_changed_before_the_save_counts_for_this_play() {
+        for (before, after) in [(true, false), (false, true)] {
+            let mut run = Run::new();
+            let start = run.now;
+            run.settings.save_date = before;
+            run.play(FILE, 64.0, 0, 44);
+            run.settings.save_date = after;
+            let saved = run.play(FILE, 64.0, 45, 45);
+            let inserted = inserts(&saved);
+            assert_eq!(inserted.len(), 1);
+            // the start of the play, not the moment of the change or of the save
+            assert_eq!(inserted[0].played_at, after.then_some(start));
+            assert_eq!(inserted[0].created_at, start);
+
+            // after the save the scrobble stays as it was written
+            run.settings.save_date = before;
+            let rest = run.play(FILE, 64.0, 46, 50);
+            assert!(inserts(&rest).is_empty());
+            let shown = last_status(&rest).current_scrobble.unwrap();
+            assert_eq!(shown.played_at.is_some(), after);
+        }
     }
 
     #[test]

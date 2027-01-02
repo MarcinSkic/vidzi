@@ -37,7 +37,7 @@ use crate::discord::client::DiscordPresence;
 use crate::discord::state::DiscordState;
 use crate::paths::AppDirs;
 use crate::scrobbler::service::ScrobblerHandle;
-use crate::settings::{LogLevel, Settings};
+use crate::settings::{LogLevel, Settings, SettingsState};
 use crate::status::StatusState;
 use crate::thumbnails::Thumbnails;
 use crate::updater::UpdaterState;
@@ -96,6 +96,8 @@ pub fn run() {
             commands::update_scrobbles,
             commands::delete_scrobbles,
             commands::import_csv,
+            commands::get_settings,
+            commands::save_setting,
             commands::open_data_dir,
             commands::open_log_dir,
             commands::get_update_status,
@@ -211,13 +213,12 @@ fn init(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
         Err(error) => {
             // The log level comes from the settings we could not read, so start logging at
             // the default level: the refusal then reaches the log file as well.
-            app.handle()
-                .plugin(log_plugin(Settings::default().log_level))?;
+            start_logging(app.handle(), Settings::default().log_level)?;
             return Err(error.into());
         }
     };
 
-    app.handle().plugin(log_plugin(loaded.settings.log_level))?;
+    start_logging(app.handle(), loaded.settings.log_level)?;
     log::info!(
         "Settings: {}; logs: {}",
         dirs.settings_file().display(),
@@ -258,7 +259,12 @@ fn init(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     tray::create(app, &tooltip, has_updater)?;
     let scrobbler = scrobbler::service::start(app.handle(), &loaded.settings, status, discord)?;
     app.manage(scrobbler);
-    app.manage(loaded);
+    app.manage(SettingsState::new(
+        dirs.settings_file(),
+        loaded.settings,
+        db_path,
+        dirs.default_db_file(),
+    ));
 
     remove_stale_startup_errors(&dirs.logs, &std::env::temp_dir());
     // Before the window, which it restores when that is built. Not in `run` with the other
@@ -338,20 +344,35 @@ pub(crate) fn window_state_flags() -> StateFlags {
     StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED
 }
 
+/// The level can be changed later with `log::set_max_level`, see `SettingsState`.
+fn start_logging(app: &AppHandle, level: LogLevel) -> Result<(), tauri::Error> {
+    app.plugin(log_plugin())?;
+    // After the plugin, which sets its own level.
+    log::set_max_level(level.to_level_filter());
+    Ok(())
+}
+
+/// Whether a message gets to the log at this level. Our own messages are checked by the `log` macros
+/// already, but those from the window come straight to the logger.
+fn is_logged(metadata: &log::Metadata, max_level: log::LevelFilter) -> bool {
+    metadata.level() <= max_level
+}
+
 /// File logging in `app_log_dir()`, plus the console in debug builds.
-fn log_plugin<R: Runtime>(level: LogLevel) -> TauriPlugin<R> {
-    let level = level.to_level_filter();
-    // The HTTP client logs every poll's connection at debug, drowning our own debug output.
-    // `min`: at most `warn` for it, but never more than the user's level (`off` stays off).
-    let http_level = level.min(log::LevelFilter::Warn);
+fn log_plugin<R: Runtime>() -> TauriPlugin<R> {
     let mut builder = tauri_plugin_log::Builder::new()
         .clear_targets()
         .target(Target::new(TargetKind::LogDir {
             file_name: Some(LOG_FILE_NAME.to_string()),
         }))
-        .level(level)
-        .level_for("reqwest", http_level)
-        .level_for("hyper_util", http_level)
+        // The plugin cannot change its level later, so it lets everything through, and the filter
+        // asks for the current one every time.
+        .level(log::LevelFilter::Trace)
+        .filter(|metadata| is_logged(metadata, log::max_level()))
+        // The HTTP client logs every poll's connection at debug, drowning our own debug output.
+        // Both limits count, so with `off` it is silent too.
+        .level_for("reqwest", log::LevelFilter::Warn)
+        .level_for("hyper_util", log::LevelFilter::Warn)
         .max_file_size(LOG_MAX_FILE_SIZE)
         .rotation_strategy(RotationStrategy::KeepSome(LOG_FILES_KEPT))
         .timezone_strategy(TimezoneStrategy::UseLocal);
@@ -375,5 +396,25 @@ pub(crate) fn show_main_window(app: &AppHandle) {
     let _ = window.set_focus();
     if let Err(error) = app.emit(WINDOW_SHOWN_EVENT, ()) {
         log::warn!("Cannot emit {WINDOW_SHOWN_EVENT}: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use log::{Level, LevelFilter, Metadata};
+
+    use super::*;
+
+    /// Also for messages of the window, which skip the check in the `log` macros.
+    #[test]
+    fn current_level_decides_what_is_logged() {
+        let is_logged = |level, max_level| {
+            let metadata = Metadata::builder().level(level).target("webview").build();
+            is_logged(&metadata, max_level)
+        };
+        assert!(!is_logged(Level::Error, LevelFilter::Off));
+        assert!(is_logged(Level::Warn, LevelFilter::Warn));
+        assert!(!is_logged(Level::Info, LevelFilter::Warn));
+        assert!(is_logged(Level::Debug, LevelFilter::Trace));
     }
 }

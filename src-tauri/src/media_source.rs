@@ -92,7 +92,7 @@ impl FromSql for Player {
 }
 
 /// The `CHECK`s of the table keep such values out, so this means a damaged or foreign database.
-fn unknown_value(column: &str, value: &str) -> FromSqlError {
+pub(crate) fn unknown_value(column: &str, value: &str) -> FromSqlError {
     FromSqlError::Other(format!("unknown {column} \"{value}\"").into())
 }
 

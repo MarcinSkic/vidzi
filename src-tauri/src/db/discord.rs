@@ -13,6 +13,7 @@ use crate::discord::presence::{
 };
 use crate::discord::template::{DEFAULT_LINE1, Renderer};
 use crate::error::AppError;
+use crate::settings::ThumbnailSource;
 use crate::time::format_utc;
 
 /// The longest time a paused file may stay on Discord: a day. Also in the `CHECK` of the table.
@@ -47,6 +48,9 @@ pub struct DiscordFolder {
     pub line1: String,
     /// Empty = no second line.
     pub line2: String,
+    /// Which picture the lists in the window show for its files. `None` = as in the settings. Discord
+    /// does not use it.
+    pub thumbnail_source: Option<ThumbnailSource>,
 }
 
 /// What the window sends about one folder, to be saved or previewed.
@@ -57,6 +61,7 @@ pub struct FolderForm {
     pub name_regex: String,
     pub line1: String,
     pub line2: String,
+    pub thumbnail_source: Option<ThumbnailSource>,
 }
 
 /// A file with its own AniList entry, which goes before the one of its folder.
@@ -89,7 +94,7 @@ pub fn load(conn: &Connection) -> Result<DiscordConfig, AppError> {
 
 pub fn load_folders(conn: &Connection) -> Result<Vec<DiscordFolder>, AppError> {
     let mut statement = conn.prepare(
-        "SELECT f.path, f.name_regex, f.line1, f.line2, e.id, e.title, e.cover_url
+        "SELECT f.path, f.name_regex, f.line1, f.line2, e.id, e.title, e.cover_url, f.thumbnail_source
          FROM discord_folders f LEFT JOIN anilist_entries e ON e.id = f.anilist_id",
     )?;
     let mut folders = statement
@@ -112,6 +117,7 @@ pub fn load_folders(conn: &Connection) -> Result<Vec<DiscordFolder>, AppError> {
                 name_regex: name_regex.unwrap_or_else(|| DEFAULT_PATTERN.to_string()),
                 line1: row.get(2)?,
                 line2: line2.unwrap_or_default(),
+                thumbnail_source: row.get(7)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -203,14 +209,16 @@ pub fn set_folder(conn: &Connection, path: &str, form: FolderForm) -> Result<(),
     // A blank one would show nothing anyway.
     let line2 = (!form.line2.trim().is_empty()).then_some(form.line2);
     conn.execute(
-        "UPDATE discord_folders SET anilist_id = ?2, name_regex = ?3, line1 = ?4, line2 = ?5
+        "UPDATE discord_folders SET anilist_id = ?2, name_regex = ?3, line1 = ?4, line2 = ?5,
+             thumbnail_source = ?6
          WHERE path = ?1",
         params![
             folder.path,
             entry.map(|entry| entry.id),
             own_regex,
             form.line1,
-            line2
+            line2,
+            form.thumbnail_source
         ],
     )?;
     Ok(())
@@ -404,6 +412,7 @@ mod tests {
             name_regex: DEFAULT_PATTERN.to_string(),
             line1: line1.to_string(),
             line2: String::new(),
+            thumbnail_source: None,
         };
         let expected = [
             folder(r"F:\New", DEFAULT_LINE1),
@@ -463,6 +472,7 @@ mod tests {
             name_regex: DEFAULT_PATTERN.to_string(),
             line1: line1.to_string(),
             line2: String::new(),
+            thumbnail_source: None,
         }
     }
 
@@ -487,6 +497,7 @@ mod tests {
             name_regex: r"(?<type>OP|ED)(\d+)".to_string(),
             line1: "{{ anilist }}".to_string(),
             line2: "{{ type }} {{ index }}".to_string(),
+            thumbnail_source: Some(ThumbnailSource::File),
         };
         set_folder(&conn, "f:/anime/", form.clone()).unwrap();
         let mut expected = DiscordFolder {
@@ -495,15 +506,18 @@ mod tests {
             name_regex: form.name_regex.clone(),
             line1: form.line1.clone(),
             line2: form.line2.clone(),
+            thumbnail_source: Some(ThumbnailSource::File),
         };
         assert_eq!(load_folders(&conn).unwrap(), [expected.clone()]);
 
-        // without the entry and the second line
+        // without the entry, the second line and the picture
         form.anilist = None;
+        form.thumbnail_source = None;
         form.line2 = "  ".to_string();
         set_folder(&conn, r"F:\Anime", form).unwrap();
         expected.anilist = None;
         expected.line2 = String::new();
+        expected.thumbnail_source = None;
         assert_eq!(load_folders(&conn).unwrap(), [expected]);
         let line2: Option<String> = conn
             .query_row("SELECT line2 FROM discord_folders", [], |row| row.get(0))
@@ -570,6 +584,7 @@ mod tests {
                 name_regex: pattern.to_string(),
                 line1: line1.to_string(),
                 line2: line2.to_string(),
+                thumbnail_source: None,
             };
             set_folder(&conn, path, form).unwrap_err()
         };
@@ -733,7 +748,8 @@ mod tests {
             },
             "nameRegex": "",
             "line1": "{{ anilist }}",
-            "line2": "{{ file }}"
+            "line2": "{{ file }}",
+            "thumbnailSource": "cover"
         }))
         .unwrap();
         set_folder(&conn, r"F:\c", form).unwrap();
@@ -749,7 +765,8 @@ mod tests {
                         "anilist": null,
                         "nameRegex": DEFAULT_PATTERN,
                         "line1": "{{ anilist or file }}",
-                        "line2": ""
+                        "line2": "",
+                        "thumbnailSource": null
                     },
                     {
                         "path": r"F:\c",
@@ -760,7 +777,8 @@ mod tests {
                         },
                         "nameRegex": "",
                         "line1": "{{ anilist }}",
-                        "line2": "{{ file }}"
+                        "line2": "{{ file }}",
+                        "thumbnailSource": "cover"
                     }
                 ],
                 "files": [

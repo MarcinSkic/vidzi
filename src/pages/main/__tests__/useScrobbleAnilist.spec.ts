@@ -19,6 +19,7 @@ const config: DiscordConfig = {
       nameRegex: '',
       line1: '{{ anilist or file }}',
       line2: '',
+      thumbnailSource: null,
     },
   ],
   files: [],

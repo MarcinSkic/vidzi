@@ -9,6 +9,7 @@ use crate::anilist::AnilistEntry;
 use crate::db::discord::{DiscordConfig, DiscordFile, DiscordFolder};
 use crate::db::scrobbles::{Scrobble, ScrobbleModel};
 use crate::media_source::SourceKind;
+use crate::settings::ThumbnailSource;
 use crate::text::{cut_to_utf16, utf16_len};
 
 /// Discord refuses a shorter or a longer text. Counted in UTF-16 code units.
@@ -162,6 +163,11 @@ impl ListedFile {
     /// The entry that counts for the file.
     pub fn into_anilist(self) -> Option<AnilistEntry> {
         self.anilist
+    }
+
+    /// Which picture its folder wants in the lists. `None` = as in the settings.
+    pub fn thumbnail_source(&self) -> Option<ThumbnailSource> {
+        self.folder.thumbnail_source
     }
 
     /// Everything the templates can use. The name, also the one taken apart by the regex, is the one
@@ -409,6 +415,7 @@ mod tests {
             name_regex: DEFAULT_PATTERN.to_string(),
             line1: line1.to_string(),
             line2: String::new(),
+            thumbnail_source: None,
         }
     }
 
@@ -706,6 +713,7 @@ mod tests {
                 cover_url: Some(COVER.to_string()),
             }),
             line2: "Episode {{ index }}".to_string(),
+            thumbnail_source: None,
             ..folder(path, ANILIST)
         }
     }

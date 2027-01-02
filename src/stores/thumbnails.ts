@@ -5,22 +5,32 @@ import { onScopeDispose, ref, watch } from 'vue'
 import { errorMessage } from '@/lib/errors'
 import { logError, onWindowFocused, onWindowShown } from '@/services/tauri'
 import { useDiscordStore } from './discord'
+import { useSettingsStore } from './settings'
 
 /** Missing pictures are asked for again at most this often. */
 export const RETRY_INTERVAL_MS = 60_000
 
 /**
- * What decides about the pictures, as text: which entry each folder and file has, and its cover. The
- * folders count also without an entry, because the entry of a file works only inside one of them.
+ * What decides about the pictures besides the settings, as text: which entry each folder and file has,
+ * its cover, and the choice of the folder. The folders count also without an entry, because the entry
+ * of a file works only inside one of them.
  */
-function entriesKey(config: DiscordConfig | null): string | null {
-  return config && JSON.stringify([config.folders, config.files].map(list =>
-    list.map(({ path, anilist }) => [path, anilist?.id, anilist?.coverUrl])))
+function picturesKey({ folders, files }: DiscordConfig): string {
+  return JSON.stringify([
+    folders.map(({ path, anilist, thumbnailSource }) => [
+      path,
+      anilist?.id,
+      anilist?.coverUrl,
+      thumbnailSource,
+    ]),
+    files.map(({ path, anilist }) => [path, anilist.id, anilist.coverUrl]),
+  ])
 }
 
 /** When the pictures of scrobbles in the lists have to be loaded again. The pictures are in `RowThumbnail`. */
 export const useThumbnailsStore = defineStore('thumbnails', () => {
   const discord = useDiscordStore()
+  const settings = useSettingsStore()
 
   /** A part of every address; a new one loads all pictures again. */
   const version = ref(0)
@@ -36,11 +46,17 @@ export const useThumbnailsStore = defineStore('thumbnails', () => {
     version.value++
   }
 
-  watch(() => entriesKey(discord.config), (_, previous) => {
-    // The first settings are those that Rust has used from the beginning.
-    if (previous !== null)
-      reloadAll()
-  })
+  // Apart, because the two come from Rust separately.
+  for (const deciding of [
+    () => discord.config && picturesKey(discord.config),
+    () => settings.current && settings.current.thumbnailSource,
+  ]) {
+    watch(deciding, (_, previous) => {
+      // The first one is what Rust has used from the beginning.
+      if (previous !== null)
+        reloadAll()
+    })
+  }
 
   /** When the user comes back to the window: meanwhile a drive could have been connected. */
   function retryMissing(): void {
